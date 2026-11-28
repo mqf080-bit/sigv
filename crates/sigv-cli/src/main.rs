@@ -1,15 +1,20 @@
-//! Fast zero-GPU CLI client (`sigv`) speaking JSON-Lines over `$SIGV_RUNTIME_DIR/cli.sock`.
+//! Fast zero-GPU CLI client (`sigv`) speaking JSON-Lines over `$SIGV_RUNTIME_DIR/cli.sock`
+//! plus standalone offline tools (`sigv chroma`, `sigv motion`, `sigv config`).
 
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 
 use clap::{Parser, Subcommand};
-use sigv_config::runtime_dir;
+use sigv_chroma::{
+    ChromaMaterial, ChromaPolarity, ChromaScheme, ChromaTuning, extract_from_path,
+};
+use sigv_config::{SigvConfig, config_dir, runtime_dir};
 use sigv_ipc::{CLI_SOCKET_NAME, CliRequest, CliResponse};
+use sigv_motion::{MotionEdge, MotionPersonality, MotionSpec};
 
 #[derive(Debug, Parser)]
-#[command(name = "sigv", about = "Control client for sigv-daemon")]
+#[command(name = "sigv", about = "Control client and utility toolkit for SIGV")]
 struct Args {
     /// Override SIGV runtime socket directory (defaults to $SIGV_RUNTIME_DIR).
     #[arg(long)]
@@ -31,6 +36,8 @@ enum Command {
     Status,
     /// Alias for printing Zero-Idle render metrics.
     Metrics,
+    /// Query current workspaces and focused window from active compositor backend.
+    Workspaces,
     /// Toggle a layer surface (bar, control, inbox, media, tray, launcher, osd, notify).
     Toggle { surface: String },
     /// Focus a workspace index via the active compositor backend.
@@ -47,6 +54,35 @@ enum Command {
     Reload,
     /// Gracefully stop sigv-daemon.
     Shutdown,
+    /// Extract 6-color OKLCH chroma tokens from a wallpaper or album cover.
+    Chroma {
+        /// Path to PNG / JPEG / WebP image.
+        image: PathBuf,
+        /// Scheme name: vivid | adjacent | industrial | obsidian | chalk.
+        #[arg(long, default_value = "vivid")]
+        scheme: String,
+        /// Polarity: dark | light.
+        #[arg(long, default_value = "dark")]
+        polarity: String,
+        /// Material: blur | matte.
+        #[arg(long, default_value = "blur")]
+        material: String,
+    },
+    /// Export locked `sigv.motion-tokens/v1.0` JSON for a motion personality.
+    MotionExport {
+        /// Personality: expo | tactical | sculptural | zero.
+        #[arg(long, default_value = "expo")]
+        preset: String,
+        /// Edge: bottom | top | left.
+        #[arg(long, default_value = "bottom")]
+        edge: String,
+    },
+    /// Show configuration leaf diffs against locked v1.0 defaults.
+    ConfigDiff {
+        /// Override config directory (defaults to $XDG_CONFIG_HOME/sigv).
+        #[arg(long)]
+        config_dir: Option<PathBuf>,
+    },
 }
 
 fn send_request(sock: &Path, req: &CliRequest) -> Result<CliResponse, String> {
@@ -65,8 +101,136 @@ fn send_request(sock: &Path, req: &CliRequest) -> Result<CliResponse, String> {
         .map_err(|err| format!("invalid response JSON: {err}"))
 }
 
+fn parse_scheme(s: &str) -> ChromaScheme {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "adjacent" => ChromaScheme::Adjacent,
+        "industrial" => ChromaScheme::Industrial,
+        "obsidian" => ChromaScheme::Obsidian,
+        "chalk" => ChromaScheme::Chalk,
+        _ => ChromaScheme::Vivid,
+    }
+}
+
 fn main() {
     let args = Args::parse();
+
+    // Standalone local commands that do not require a running daemon
+    match &args.command {
+        Command::Chroma {
+            image,
+            scheme,
+            polarity,
+            material,
+        } => {
+            let res = match extract_from_path(image, ChromaTuning::default()) {
+                Ok(r) => r,
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    std::process::exit(1);
+                }
+            };
+            let sc = parse_scheme(scheme);
+            let pol = if polarity.eq_ignore_ascii_case("light") {
+                ChromaPolarity::Light
+            } else {
+                ChromaPolarity::Dark
+            };
+            let mat = if material.eq_ignore_ascii_case("matte") {
+                ChromaMaterial::Matte
+            } else {
+                ChromaMaterial::Blur
+            };
+            let file_name = image
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("image");
+            if args.json {
+                match res.export_tokens_json("CLI", file_name, sc, pol, mat) {
+                    Ok(json) => println!("{json}"),
+                    Err(err) => {
+                        eprintln!("error: {err}");
+                        std::process::exit(1);
+                    }
+                }
+            } else {
+                let t = res.scheme(sc).for_polarity(pol);
+                println!(
+                    "{} ({}x{}) decode={:.2}ms analysis={:.2}ms\n  scheme={} polarity={:?} material={:?}\n  sig-vivid={} sig-soft={} sig-secondary={} sig-tertiary={}\n  surface-base={} surface-elevated={} alpha-blur={:.3}\n  WCAG worst-blur: text={:.2} secondary={:.2} muted={:.2} vivid={:.2}",
+                    file_name,
+                    res.width,
+                    res.height,
+                    res.decode_ms,
+                    res.analysis_ms,
+                    sc.display_name(),
+                    pol,
+                    mat,
+                    t.sig_vivid.to_hex(),
+                    t.sig_soft.to_hex(),
+                    t.sig_secondary.to_hex(),
+                    t.sig_tertiary.to_hex(),
+                    t.surface_base.to_hex(),
+                    t.surface_elevated.to_hex(),
+                    t.alpha_blur,
+                    t.contrast.text,
+                    t.contrast.secondary,
+                    t.contrast.muted,
+                    t.contrast.vivid,
+                );
+            }
+            return;
+        }
+        Command::MotionExport { preset, edge } => {
+            let p = match preset.trim().to_ascii_lowercase().as_str() {
+                "tactical" => MotionPersonality::TacticalSnap,
+                "sculptural" => MotionPersonality::SculpturalGlide,
+                "zero" => MotionPersonality::ZeroMotion,
+                _ => MotionPersonality::SigvExpo,
+            };
+            let e = match edge.trim().to_ascii_lowercase().as_str() {
+                "top" => MotionEdge::Top,
+                "left" => MotionEdge::Left,
+                _ => MotionEdge::Bottom,
+            };
+            match MotionSpec::from_personality(p).export_tokens_json(e) {
+                Ok(json) => println!("{json}"),
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    std::process::exit(1);
+                }
+            }
+            return;
+        }
+        Command::ConfigDiff { config_dir: dir } => {
+            let path = dir.clone().unwrap_or_else(config_dir);
+            let cfg = match SigvConfig::load_from_dir(&path) {
+                Ok(c) => c,
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    std::process::exit(1);
+                }
+            };
+            let diffs = cfg.diff_from_defaults();
+            if args.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&diffs).unwrap_or_else(|_| "[]".into())
+                );
+            } else if diffs.is_empty() {
+                println!("Modified (0) — all settings match v1.0 defaults");
+            } else {
+                println!("Modified ({}):", diffs.len());
+                for d in diffs {
+                    println!(
+                        "  {} :: {} : {} -> {}",
+                        d.file, d.key, d.default_value, d.current_value
+                    );
+                }
+            }
+            return;
+        }
+        _ => {}
+    }
+
     let sock = args
         .runtime_dir
         .unwrap_or_else(runtime_dir)
@@ -76,6 +240,7 @@ fn main() {
         Command::Ping => CliRequest::Ping,
         Command::Status => CliRequest::Status,
         Command::Metrics => CliRequest::Metrics,
+        Command::Workspaces => CliRequest::Workspaces,
         Command::Toggle { surface } => CliRequest::Toggle { surface },
         Command::Workspace { idx } => CliRequest::FocusWorkspace { idx },
         Command::HelperVisibility {
@@ -89,6 +254,9 @@ fn main() {
         },
         Command::Reload => CliRequest::Reload,
         Command::Shutdown => CliRequest::Shutdown,
+        Command::Chroma { .. } | Command::MotionExport { .. } | Command::ConfigDiff { .. } => {
+            unreachable!()
+        }
     };
 
     match send_request(&sock, &req) {
@@ -100,7 +268,11 @@ fn main() {
                 );
             } else {
                 match &resp {
-                    CliResponse::Ok { message, metrics } => {
+                    CliResponse::Ok {
+                        message,
+                        metrics,
+                        compositor,
+                    } => {
                         println!("{message}");
                         if let Some(m) = metrics {
                             println!(
@@ -113,6 +285,21 @@ fn main() {
                                 m.mapped_surfaces,
                                 m.registered_helpers
                             );
+                        }
+                        if let Some(c) = compositor {
+                            println!(
+                                "compositor={} workspaces={} focused_window={:?}",
+                                c.backend_name,
+                                c.workspaces.len(),
+                                c.focused_window_title
+                            );
+                            for ws in &c.workspaces {
+                                let mark = if ws.is_focused { "*" } else { " " };
+                                println!(
+                                    "  [{mark}] ws#{} output={} windows={}",
+                                    ws.idx, ws.output, ws.window_count
+                                );
+                            }
                         }
                     }
                     CliResponse::Error { message } => {

@@ -160,12 +160,53 @@ def main() -> int:
         assert wait_for(lambda: cli_sock.exists() and widgets_sock.exists()), "daemon sockets missing"
 
         assert run_cli(sigv_bin, rt_dir, "ping")["message"] == "pong"
+        ws_before = run_cli(sigv_bin, rt_dir, "workspaces")["compositor"]
+        assert len(ws_before["workspaces"]) >= 5, ws_before
+        ws_after = run_cli(sigv_bin, rt_dir, "workspace", "5")["compositor"]
+        assert any(w["idx"] == 5 and w["is_focused"] for w in ws_after["workspaces"]), ws_after
+
         toggled_on = run_cli(sigv_bin, rt_dir, "toggle", "control")
         assert "sigv-control" in toggled_on["metrics"]["mapped_surfaces"]
         toggled_off = run_cli(sigv_bin, rt_dir, "toggle", "control")
         assert "sigv-control" not in toggled_off["metrics"]["mapped_surfaces"]
         assert run_cli(sigv_bin, rt_dir, "reload")["message"] == "config reloaded"
-        print("[PASS] 2/4 sigv-daemon headless + sigv CLI IPC + surface toggle/reload")
+
+        # Verify standalone M1 CLI utilities (motion-export, config-diff, optional chroma)
+        motion_json = json.loads(
+            subprocess.run(
+                [sigv_bin, "--json", "motion-export", "--preset", "expo", "--edge", "bottom"],
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout
+        )
+        assert motion_json["schema"] == "sigv.motion-tokens/v1.0"
+        assert motion_json["global"]["overshoot_allowed"] is False
+
+        cfg_diffs = json.loads(
+            subprocess.run(
+                [sigv_bin, "--json", "config-diff", "--config-dir", cfg_dir],
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout
+        )
+        assert any(d["key"] == "sync_portal_color_scheme" for d in cfg_diffs), cfg_diffs
+
+        sample_wall = repo / "Wallpapers" / "wallhaven-w55m8x.jpg"
+        if sample_wall.exists():
+            chroma_json = json.loads(
+                subprocess.run(
+                    [sigv_bin, "--json", "chroma", str(sample_wall)],
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                ).stdout
+            )
+            assert chroma_json["schema"] == "sigv.chroma-tokens/v1.0"
+            assert chroma_json["wcag_contrast"]["text"] >= 12.0
+
+        print("[PASS] 2/4 sigv-daemon headless + sigv CLI IPC + M1 chroma/motion/config-diff")
 
         # 4. Spawn Python ping_widget.py via helpers/.venv & test visibility-sleep contract
         trace_path = dev_root / "logs" / "ping_widget.trace.jsonl"

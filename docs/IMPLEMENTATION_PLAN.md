@@ -51,4 +51,5 @@
   - Design Phase v1.0 全锁版（Git tag `design-v1.0`）
   - 技术架构蓝图 [ARCHITECTURE.md](./ARCHITECTURE.md)（含布局引擎、极简输入法闭环与 `xdg-desktop-portal` 规范）
   - **M0（Workspace 骨架 + KDE 嵌套 Niri & 虚拟测试沙盒）**：9-crate Cargo Workspace、`dev/niri-dev.kdl`、隔离沙盒与私有 D-Bus Mock 集群、`helpers/.venv` + 自动化契约/Zero-Idle 校验全通过
-- **下一步**：进入 **M1（无头核心 Crates：`sigv-config` / `sigv-chroma` / `sigv-motion` / `sigv-ipc` 真 Niri IPC）**。
+  - **M1（无头核心 Crates）**：`sigv-chroma`（纯 Rust 72-bin OKLCH + WCAG AAA 锁档 + 魔数格式嗅探，6 张真实 4K/24MP 基准壁纸实测 3.35–4.70ms）、`sigv-motion`（4 套 Stage 2 人格 + 零回弹贝塞尔求解器 + `motion-tokens.json`）、`sigv-config`（6 份模块化 TOML + 原子落盘 + 叶节点 Diff + Niri KDL 检查 + Linux `inotify` 零轮询监听）、`sigv-ipc`（真 `NiriBackend` Socket + `EventStream` 零轮询线程并接入 `sigv-daemon`/`sigv` CLI）
+- **下一步**：进入 **M2（`sigv-render` 0px Instanced Quad 管线 + 声明式 `taffy` 布局 + `cosmic-text` + `ext-background-effect-v1` + 嵌套 Niri 内点亮 `sigv-bar` 首帧并过 Zero-Idle 断言）**。

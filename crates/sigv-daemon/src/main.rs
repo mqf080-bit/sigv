@@ -1,7 +1,8 @@
 //! SIGV resident desktop shell daemon (`sigv-daemon`).
 //!
-//! M0 establishes the runtime socket topology (`cli.sock` + `widgets.sock`), isolated config loading,
-//! `--mock-niri` / `--headless` execution modes, and Zero-Idle metrics reporting.
+//! M1 connects live `NiriBackend` (auto-falling back to `MockCompositorBackend`), runs a
+//! zero-poll Linux `inotify` config hot-reload watcher, and serves JSON-Lines `cli.sock` +
+//! `widgets.sock` with strict Zero-Idle telemetry.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -12,10 +13,10 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 
 use clap::Parser;
-use sigv_config::{SigvConfig, config_dir, runtime_dir};
+use sigv_config::{ConfigWatcher, SigvConfig, config_dir, runtime_dir};
 use sigv_ipc::{
     CLI_SOCKET_NAME, CliRequest, CliResponse, CompositorBackend, DaemonMetrics, DaemonToHelper,
-    HelperToDaemon, MockCompositorBackend, WIDGETS_SOCKET_NAME,
+    HelperToDaemon, MockCompositorBackend, NiriBackend, WIDGETS_SOCKET_NAME,
 };
 use sigv_motion::ZeroIdleGate;
 use sigv_render::SurfaceId;
@@ -188,15 +189,23 @@ fn handle_cli_connection(mut stream: UnixStream, state: Arc<Mutex<DaemonState>>)
                 CliRequest::Ping => CliResponse::Ok {
                     message: "pong".into(),
                     metrics: None,
+                    compositor: None,
                 },
                 CliRequest::Status | CliRequest::Metrics => CliResponse::Ok {
                     message: "ok".into(),
                     metrics: Some(guard.metrics()),
+                    compositor: None,
+                },
+                CliRequest::Workspaces => CliResponse::Ok {
+                    message: "ok".into(),
+                    metrics: None,
+                    compositor: Some(guard.compositor.snapshot()),
                 },
                 CliRequest::Toggle { surface } => match guard.toggle_surface(&surface) {
                     Ok(message) => CliResponse::Ok {
                         message,
                         metrics: Some(guard.metrics()),
+                        compositor: None,
                     },
                     Err(message) => CliResponse::Error { message },
                 },
@@ -204,6 +213,7 @@ fn handle_cli_connection(mut stream: UnixStream, state: Arc<Mutex<DaemonState>>)
                     Ok(()) => CliResponse::Ok {
                         message: format!("focused workspace {idx}"),
                         metrics: None,
+                        compositor: Some(guard.compositor.snapshot()),
                     },
                     Err(err) => CliResponse::Error {
                         message: err.to_string(),
@@ -224,6 +234,7 @@ fn handle_cli_connection(mut stream: UnixStream, state: Arc<Mutex<DaemonState>>)
                     Ok(()) => CliResponse::Ok {
                         message: format!("visibility updated for {id}"),
                         metrics: None,
+                        compositor: None,
                     },
                     Err(message) => CliResponse::Error { message },
                 },
@@ -233,6 +244,7 @@ fn handle_cli_connection(mut stream: UnixStream, state: Arc<Mutex<DaemonState>>)
                         CliResponse::Ok {
                             message: "config reloaded".into(),
                             metrics: None,
+                            compositor: None,
                         }
                     }
                     Err(err) => CliResponse::Error {
@@ -245,6 +257,7 @@ fn handle_cli_connection(mut stream: UnixStream, state: Arc<Mutex<DaemonState>>)
                     CliResponse::Ok {
                         message: "shutting down".into(),
                         metrics: Some(guard.metrics()),
+                        compositor: None,
                     }
                 }
             },
@@ -264,13 +277,32 @@ fn handle_cli_connection(mut stream: UnixStream, state: Arc<Mutex<DaemonState>>)
     should_shutdown
 }
 
+fn select_compositor_backend(mock_niri: bool) -> Box<dyn CompositorBackend> {
+    if mock_niri {
+        return Box::new(MockCompositorBackend::default());
+    }
+    match NiriBackend::connect_env() {
+        Ok(backend) => {
+            eprintln!("[sigv-daemon] connected to live Niri IPC socket");
+            Box::new(backend)
+        }
+        Err(err) => {
+            eprintln!("[sigv-daemon] Niri IPC unavailable ({err}); falling back to mock-niri");
+            Box::new(MockCompositorBackend::default())
+        }
+    }
+}
+
 fn main() {
     let args = Args::parse();
     let cfg_dir = args.config_dir.unwrap_or_else(config_dir);
     let rt_dir = args.runtime_dir.unwrap_or_else(runtime_dir);
 
     if let Err(err) = fs::create_dir_all(&rt_dir) {
-        eprintln!("[sigv-daemon] failed to create runtime dir {}: {err}", rt_dir.display());
+        eprintln!(
+            "[sigv-daemon] failed to create runtime dir {}: {err}",
+            rt_dir.display()
+        );
         std::process::exit(1);
     }
 
@@ -293,9 +325,7 @@ fn main() {
         }
     }
 
-    // M0 uses MockCompositorBackend; M1 wires live NiriBackend when --mock-niri is false and $NIRI_SOCKET is set.
-    let _use_mock = args.mock_niri || std::env::var("NIRI_SOCKET").is_err();
-    let compositor: Box<dyn CompositorBackend> = Box::new(MockCompositorBackend::default());
+    let compositor = select_compositor_backend(args.mock_niri);
 
     cleanup_sockets(&rt_dir);
 
@@ -307,7 +337,10 @@ fn main() {
         std::process::exit(1);
     });
     let widgets_listener = UnixListener::bind(&widgets_sock_path).unwrap_or_else(|err| {
-        eprintln!("[sigv-daemon] bind {} failed: {err}", widgets_sock_path.display());
+        eprintln!(
+            "[sigv-daemon] bind {} failed: {err}",
+            widgets_sock_path.display()
+        );
         std::process::exit(1);
     });
 
@@ -330,6 +363,29 @@ fn main() {
         cfg_dir.display(),
         rt_dir.display()
     );
+
+    // Zero-poll Linux inotify config hot-reload thread
+    if let Ok(mut watcher) = ConfigWatcher::new(&cfg_dir) {
+        let cfg_state = Arc::clone(&state);
+        let watch_dir = cfg_dir.clone();
+        let _ = thread::Builder::new()
+            .name("sigv-config-watch".into())
+            .spawn(move || {
+                while let Ok(changed) = watcher.wait_for_toml_change() {
+                    match SigvConfig::load_from_dir(&watch_dir) {
+                        Ok(new_cfg) => {
+                            if let Ok(mut guard) = cfg_state.lock() {
+                                guard.config = new_cfg;
+                                eprintln!("[sigv-daemon] hot-reloaded config ({changed:?})");
+                            }
+                        }
+                        Err(err) => {
+                            eprintln!("[sigv-daemon] ignored invalid hot-reload ({changed:?}): {err}");
+                        }
+                    }
+                }
+            });
+    }
 
     let helper_state = Arc::clone(&state);
     thread::spawn(move || {

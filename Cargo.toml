@@ -30,6 +30,8 @@ sigv-render = { path = "crates/sigv-render" }
 
 # Shared external crates
 clap = { version = "4.5", features = ["derive"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
+inotify = { version = "0.11", default-features = false }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 thiserror = "2.0"

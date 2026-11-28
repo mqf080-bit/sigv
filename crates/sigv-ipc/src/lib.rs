@@ -1,7 +1,14 @@
-//! SIGV IPC wire contracts:
-//! - Compositor abstraction (`CompositorBackend` trait + `MockCompositorBackend`)
+//! SIGV IPC wire contracts and live Niri 26.04+ IPC backend:
+//! - Compositor abstraction (`CompositorBackend` trait, live `NiriBackend`, and `MockCompositorBackend`)
 //! - CLI <-> Daemon JSON-Lines protocol (`$SIGV_RUNTIME_DIR/cli.sock`)
 //! - Python Helper <-> Daemon JSON-Lines protocol (`$SIGV_RUNTIME_DIR/widgets.sock`)
+
+use std::collections::BTreeMap;
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::thread;
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -36,6 +43,7 @@ pub struct CompositorSnapshot {
     pub backend_name: String,
     pub workspaces: Vec<WorkspaceInfo>,
     pub focused_window_title: Option<String>,
+    pub focused_window_app_id: Option<String>,
 }
 
 /// Abstract compositor interface so SIGV works natively on Niri 26.04+ and under `--mock-niri`.
@@ -43,7 +51,303 @@ pub trait CompositorBackend: Send {
     fn backend_name(&self) -> &'static str;
     fn snapshot(&self) -> CompositorSnapshot;
     fn focus_workspace(&mut self, idx: u8) -> Result<(), IpcError>;
+    fn focus_window(&mut self, id: u64) -> Result<(), IpcError>;
+    fn send_raw_action(&mut self, action_json: &serde_json::Value) -> Result<(), IpcError>;
 }
+
+/* ---------------------------------------------------------------- Live Niri 26.04+ Backend */
+
+#[derive(Debug, Clone, Deserialize)]
+struct NiriWorkspaceWire {
+    id: u64,
+    idx: u8,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    output: Option<String>,
+    #[serde(default)]
+    is_active: bool,
+    #[serde(default)]
+    is_focused: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct NiriWindowWire {
+    id: u64,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    app_id: Option<String>,
+    #[serde(default)]
+    workspace_id: Option<u64>,
+    #[serde(default)]
+    is_focused: bool,
+}
+
+#[derive(Debug, Default)]
+struct NiriSharedState {
+    workspaces: Vec<NiriWorkspaceWire>,
+    windows: BTreeMap<u64, NiriWindowWire>,
+    focused_window_id: Option<u64>,
+}
+
+impl NiriSharedState {
+    fn to_snapshot(&self) -> CompositorSnapshot {
+        let mut counts: BTreeMap<u64, u32> = BTreeMap::new();
+        for win in self.windows.values() {
+            if let Some(ws_id) = win.workspace_id {
+                *counts.entry(ws_id).or_insert(0) += 1;
+            }
+        }
+
+        let mut workspaces: Vec<WorkspaceInfo> = self
+            .workspaces
+            .iter()
+            .map(|w| WorkspaceInfo {
+                id: w.id,
+                idx: w.idx,
+                name: w.name.clone(),
+                output: w.output.clone().unwrap_or_else(|| "default".into()),
+                is_active: w.is_active,
+                is_focused: w.is_focused,
+                window_count: counts.get(&w.id).copied().unwrap_or(0),
+            })
+            .collect();
+        workspaces.sort_by_key(|w| (w.output.clone(), w.idx));
+
+        let focused = self
+            .focused_window_id
+            .and_then(|id| self.windows.get(&id))
+            .or_else(|| self.windows.values().find(|w| w.is_focused));
+
+        CompositorSnapshot {
+            backend_name: "niri".to_string(),
+            workspaces,
+            focused_window_title: focused.and_then(|w| w.title.clone()),
+            focused_window_app_id: focused.and_then(|w| w.app_id.clone()),
+        }
+    }
+
+    fn apply_event(&mut self, event: &serde_json::Value) {
+        let Some(obj) = event.as_object() else {
+            return;
+        };
+
+        if let Some(ws_changed) = obj.get("WorkspacesChanged")
+            && let Some(arr) = ws_changed.get("workspaces")
+            && let Ok(parsed) = serde_json::from_value::<Vec<NiriWorkspaceWire>>(arr.clone())
+        {
+            self.workspaces = parsed;
+            return;
+        }
+
+        if let Some(act) = obj.get("WorkspaceActivated")
+            && let Some(id) = act.get("id").and_then(|v| v.as_u64())
+        {
+            let focused = act.get("focused").and_then(|v| v.as_bool()).unwrap_or(true);
+            let target_output = self
+                .workspaces
+                .iter()
+                .find(|w| w.id == id)
+                .and_then(|w| w.output.clone());
+            for ws in &mut self.workspaces {
+                if ws.output == target_output {
+                    ws.is_active = ws.id == id;
+                }
+                if focused {
+                    ws.is_focused = ws.id == id;
+                }
+            }
+            return;
+        }
+
+        if let Some(win_changed) = obj.get("WindowsChanged")
+            && let Some(arr) = win_changed.get("windows")
+            && let Ok(parsed) = serde_json::from_value::<Vec<NiriWindowWire>>(arr.clone())
+        {
+            self.windows.clear();
+            self.focused_window_id = None;
+            for w in parsed {
+                if w.is_focused {
+                    self.focused_window_id = Some(w.id);
+                }
+                self.windows.insert(w.id, w);
+            }
+            return;
+        }
+
+        if let Some(opened) = obj.get("WindowOpenedOrChanged")
+            && let Some(win_val) = opened.get("window")
+            && let Ok(w) = serde_json::from_value::<NiriWindowWire>(win_val.clone())
+        {
+            if w.is_focused {
+                for existing in self.windows.values_mut() {
+                    existing.is_focused = false;
+                }
+                self.focused_window_id = Some(w.id);
+            }
+            self.windows.insert(w.id, w);
+            return;
+        }
+
+        if let Some(closed) = obj.get("WindowClosed")
+            && let Some(id) = closed.get("id").and_then(|v| v.as_u64())
+        {
+            self.windows.remove(&id);
+            if self.focused_window_id == Some(id) {
+                self.focused_window_id = None;
+            }
+            return;
+        }
+
+        if let Some(focus) = obj.get("WindowFocusChanged") {
+            let new_id = focus.get("id").and_then(|v| v.as_u64());
+            self.focused_window_id = new_id;
+            for (wid, win) in &mut self.windows {
+                win.is_focused = Some(*wid) == new_id;
+            }
+        }
+    }
+}
+
+/// Live Niri 26.04+ IPC backend with zero-poll blocking `EventStream` subscription.
+pub struct NiriBackend {
+    socket_path: PathBuf,
+    shared: Arc<Mutex<NiriSharedState>>,
+}
+
+impl NiriBackend {
+    /// Connect to `$NIRI_SOCKET` if set and reachable.
+    pub fn connect_env() -> Result<Self, IpcError> {
+        let path = std::env::var("NIRI_SOCKET")
+            .map_err(|_| IpcError::Compositor("NIRI_SOCKET environment variable is not set".into()))?;
+        Self::connect(&PathBuf::from(path))
+    }
+
+    /// Connect to a specific Niri IPC Unix socket path, load initial snapshots, and spawn
+    /// a dedicated zero-poll `EventStream` listener thread.
+    pub fn connect(socket_path: &Path) -> Result<Self, IpcError> {
+        let shared = Arc::new(Mutex::new(NiriSharedState::default()));
+
+        // Seed initial workspace & window snapshots synchronously
+        if let Ok(resp) = Self::rpc(socket_path, &serde_json::json!("Workspaces"))
+            && let Some(arr) = resp.get("Ok").and_then(|ok| ok.get("Workspaces"))
+            && let Ok(parsed) = serde_json::from_value::<Vec<NiriWorkspaceWire>>(arr.clone())
+            && let Ok(mut guard) = shared.lock()
+        {
+            guard.workspaces = parsed;
+        }
+
+        if let Ok(resp) = Self::rpc(socket_path, &serde_json::json!("Windows"))
+            && let Some(arr) = resp.get("Ok").and_then(|ok| ok.get("Windows"))
+            && let Ok(parsed) = serde_json::from_value::<Vec<NiriWindowWire>>(arr.clone())
+            && let Ok(mut guard) = shared.lock()
+        {
+            for w in parsed {
+                if w.is_focused {
+                    guard.focused_window_id = Some(w.id);
+                }
+                guard.windows.insert(w.id, w);
+            }
+        }
+
+        // Open dedicated EventStream socket (blocks in kernel read(); zero idle wakeups)
+        let mut ev_stream = UnixStream::connect(socket_path)?;
+        writeln!(ev_stream, "\"EventStream\"")?;
+        ev_stream.flush()?;
+
+        let mut reader = BufReader::new(ev_stream);
+        let mut ack_line = String::new();
+        reader.read_line(&mut ack_line)?;
+        let ack: serde_json::Value = serde_json::from_str(ack_line.trim())?;
+        if let Some(err) = ack.get("Err") {
+            return Err(IpcError::Compositor(format!("Niri EventStream error: {err}")));
+        }
+
+        let shared_bg = Arc::clone(&shared);
+        thread::Builder::new()
+            .name("sigv-niri-events".into())
+            .spawn(move || {
+                for line in reader.lines().map_while(Result::ok) {
+                    if line.trim().is_empty() {
+                        continue;
+                    }
+                    if let Ok(val) = serde_json::from_str::<serde_json::Value>(&line)
+                        && let Ok(mut guard) = shared_bg.lock()
+                    {
+                        guard.apply_event(&val);
+                    }
+                }
+            })?;
+
+        Ok(Self {
+            socket_path: socket_path.to_path_buf(),
+            shared,
+        })
+    }
+
+    fn rpc(socket_path: &Path, request: &serde_json::Value) -> Result<serde_json::Value, IpcError> {
+        let mut stream = UnixStream::connect(socket_path)?;
+        let encoded = serde_json::to_string(request)?;
+        writeln!(stream, "{encoded}")?;
+        stream.flush()?;
+
+        let mut reader = BufReader::new(stream);
+        let mut line = String::new();
+        reader.read_line(&mut line)?;
+        if line.trim().is_empty() {
+            return Err(IpcError::Compositor("empty IPC response from Niri".into()));
+        }
+        let val: serde_json::Value = serde_json::from_str(line.trim())?;
+        if let Some(err) = val.get("Err") {
+            return Err(IpcError::Compositor(format!("Niri rejected request: {err}")));
+        }
+        Ok(val)
+    }
+}
+
+impl CompositorBackend for NiriBackend {
+    fn backend_name(&self) -> &'static str {
+        "niri"
+    }
+
+    fn snapshot(&self) -> CompositorSnapshot {
+        self.shared
+            .lock()
+            .map(|g| g.to_snapshot())
+            .unwrap_or_default()
+    }
+
+    fn focus_workspace(&mut self, idx: u8) -> Result<(), IpcError> {
+        let req = serde_json::json!({
+            "Action": {
+                "FocusWorkspace": {
+                    "reference": { "Index": idx }
+                }
+            }
+        });
+        Self::rpc(&self.socket_path, &req)?;
+        Ok(())
+    }
+
+    fn focus_window(&mut self, id: u64) -> Result<(), IpcError> {
+        let req = serde_json::json!({
+            "Action": {
+                "FocusWindow": { "id": id }
+            }
+        });
+        Self::rpc(&self.socket_path, &req)?;
+        Ok(())
+    }
+
+    fn send_raw_action(&mut self, action_json: &serde_json::Value) -> Result<(), IpcError> {
+        let req = serde_json::json!({ "Action": action_json });
+        Self::rpc(&self.socket_path, &req)?;
+        Ok(())
+    }
+}
+
+/* ---------------------------------------------------------------- Mock Backend */
 
 /// In-memory mock compositor backend for KWin direct debugging & headless harness tests.
 #[derive(Debug, Clone)]
@@ -82,6 +386,7 @@ impl CompositorBackend for MockCompositorBackend {
             backend_name: self.backend_name().to_string(),
             workspaces: self.workspaces.clone(),
             focused_window_title: self.focused_window_title.clone(),
+            focused_window_app_id: Some("sigv.mock".into()),
         }
     }
 
@@ -97,7 +402,18 @@ impl CompositorBackend for MockCompositorBackend {
         }
         Ok(())
     }
+
+    fn focus_window(&mut self, id: u64) -> Result<(), IpcError> {
+        self.focused_window_title = Some(format!("SIGV Mock Window #{id}"));
+        Ok(())
+    }
+
+    fn send_raw_action(&mut self, _action_json: &serde_json::Value) -> Result<(), IpcError> {
+        Ok(())
+    }
 }
+
+/* ---------------------------------------------------------------- CLI & Helper Wire Types */
 
 /// Zero-Idle & daemon runtime metrics reported over CLI/metrics socket.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -118,6 +434,7 @@ pub enum CliRequest {
     Ping,
     Status,
     Metrics,
+    Workspaces,
     Toggle { surface: String },
     FocusWorkspace { idx: u8 },
     SetHelperVisibility { id: String, visible: bool, occluded: bool },
@@ -133,6 +450,8 @@ pub enum CliResponse {
         message: String,
         #[serde(skip_serializing_if = "Option::is_none")]
         metrics: Option<DaemonMetrics>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        compositor: Option<CompositorSnapshot>,
     },
     Error {
         message: String,
@@ -182,6 +501,8 @@ pub enum DaemonToHelper {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::net::UnixListener;
+    use std::time::Duration;
 
     #[test]
     fn mock_compositor_switches_workspace() {
@@ -204,5 +525,79 @@ mod tests {
         assert!(!line.contains('\n'));
         let decoded: HelperToDaemon = serde_json::from_str(&line).expect("decode");
         assert_eq!(decoded, msg);
+    }
+
+    #[test]
+    fn niri_backend_parses_initial_state_event_stream_and_actions() {
+        let sock_path = PathBuf::from(format!("/tmp/sigv-mock-niri-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&sock_path);
+        let listener = UnixListener::bind(&sock_path).expect("bind fake niri socket");
+
+        // Fake Niri IPC server handling Workspaces, Windows, EventStream, and FocusWorkspace
+        let server = thread::spawn(move || {
+            for _ in 0..4 {
+                let (mut stream, _) = listener.accept().expect("accept");
+                let mut line = String::new();
+                let mut reader = BufReader::new(stream.try_clone().expect("clone"));
+                reader.read_line(&mut line).expect("read req");
+                let req = line.trim();
+                if req == "\"Workspaces\"" {
+                    let resp = serde_json::json!({
+                        "Ok": {
+                            "Workspaces": [
+                                {"id": 10, "idx": 1, "name": null, "output": "eDP-1", "is_active": true, "is_focused": true},
+                                {"id": 20, "idx": 2, "name": "code", "output": "eDP-1", "is_active": false, "is_focused": false}
+                            ]
+                        }
+                    });
+                    writeln!(stream, "{resp}").expect("write ws");
+                } else if req == "\"Windows\"" {
+                    let resp = serde_json::json!({
+                        "Ok": {
+                            "Windows": [
+                                {"id": 99, "title": "Alacritty", "app_id": "Alacritty", "workspace_id": 10, "is_focused": true}
+                            ]
+                        }
+                    });
+                    writeln!(stream, "{resp}").expect("write wins");
+                } else if req == "\"EventStream\"" {
+                    writeln!(stream, "{{\"Ok\":\"Handled\"}}").expect("ack event stream");
+                    writeln!(
+                        stream,
+                        "{{\"WorkspaceActivated\":{{\"id\":20,\"focused\":true}}}}"
+                    )
+                    .expect("emit ws activated");
+                    writeln!(
+                        stream,
+                        "{{\"WindowOpenedOrChanged\":{{\"window\":{{\"id\":101,\"title\":\"SIGV Editor\",\"app_id\":\"helix\",\"workspace_id\":20,\"is_focused\":true}}}}}}"
+                    )
+                    .expect("emit win opened");
+                    stream.flush().ok();
+                } else if req.contains("FocusWorkspace") {
+                    writeln!(stream, "{{\"Ok\":\"Handled\"}}").expect("ack action");
+                }
+            }
+        });
+
+        let mut backend = NiriBackend::connect(&sock_path).expect("connect niri backend");
+        // Wait briefly for the EventStream events to be applied
+        for _ in 0..40 {
+            let snap = backend.snapshot();
+            if snap.focused_window_title.as_deref() == Some("SIGV Editor") {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        let snap = backend.snapshot();
+        assert_eq!(snap.backend_name, "niri");
+        assert_eq!(snap.workspaces.len(), 2);
+        assert!(snap.workspaces[1].is_focused);
+        assert_eq!(snap.workspaces[1].window_count, 1);
+        assert_eq!(snap.focused_window_title.as_deref(), Some("SIGV Editor"));
+
+        backend.focus_workspace(1).expect("send FocusWorkspace");
+        server.join().expect("server thread");
+        let _ = std::fs::remove_file(&sock_path);
     }
 }
