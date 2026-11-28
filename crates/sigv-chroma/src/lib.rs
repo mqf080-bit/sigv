@@ -1248,14 +1248,12 @@ pub fn extract_from_rgba(
     })
 }
 
-/// Decode an image file (JPEG / PNG / WebP) by sniffing magic bytes so misnamed extensions
-/// (e.g. PNG saved as `.jpg`) work reliably, then extract all 5 SIGV OKLCH schemes.
-pub fn extract_from_path(
-    path: &Path,
+/// Extract all 5 SIGV OKLCH schemes directly from an already-decoded `image::DynamicImage`
+/// (avoids decoding large wallpapers twice when also rendering `Layer::Background`).
+pub fn extract_from_dynamic_image(
+    img: &image::DynamicImage,
     tuning: ChromaTuning,
 ) -> Result<ExtractionResult, ChromaError> {
-    let t_dec = Instant::now();
-    let img = ImageReader::open(path)?.with_guessed_format()?.decode()?;
     let (w, h) = (img.width(), img.height());
     // Resize directly to the <=192px analysis grid in a single fast Triangle pass.
     let rgba_img = if w > 192 {
@@ -1267,7 +1265,6 @@ pub fn extract_from_path(
     } else {
         img.to_rgba8()
     };
-    let decode_ms = t_dec.elapsed().as_secs_f64() * 1000.0;
 
     let mut result = extract_from_rgba(
         rgba_img.width(),
@@ -1277,6 +1274,20 @@ pub fn extract_from_path(
     )?;
     result.width = w;
     result.height = h;
+    Ok(result)
+}
+
+/// Decode an image file (JPEG / PNG / WebP) by sniffing magic bytes so misnamed extensions
+/// (e.g. PNG saved as `.jpg`) work reliably, then extract all 5 SIGV OKLCH schemes.
+pub fn extract_from_path(
+    path: &Path,
+    tuning: ChromaTuning,
+) -> Result<ExtractionResult, ChromaError> {
+    let t_dec = Instant::now();
+    let img = ImageReader::open(path)?.with_guessed_format()?.decode()?;
+    let decode_ms = t_dec.elapsed().as_secs_f64() * 1000.0;
+
+    let mut result = extract_from_dynamic_image(&img, tuning)?;
     result.decode_ms = round_dp(decode_ms, 3);
     Ok(result)
 }

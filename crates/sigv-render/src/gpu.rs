@@ -1,0 +1,713 @@
+//! Minimal `wgpu` 0px Instanced Quad GPU pipeline (`quad.wgsl`) with premultiplied Wayland alpha.
+
+use std::ptr::NonNull;
+
+use bytemuck::{Pod, Zeroable};
+use raw_window_handle::{
+    RawDisplayHandle, RawWindowHandle, WaylandDisplayHandle, WaylandWindowHandle,
+};
+use sigv_chroma::Rgba8;
+use thiserror::Error;
+use wayland_client::protocol::wl_surface::WlSurface;
+use wayland_client::{Connection, Proxy};
+
+use crate::PhysicalRect;
+use crate::atlas::{ATLAS_DIM, PendingUpload, TextAndAtlasEngine};
+use crate::layout::PaintCmd;
+
+#[derive(Debug, Error)]
+pub enum GpuError {
+    #[error("failed to create Wayland wgpu surface: {0}")]
+    CreateSurface(#[from] wgpu::CreateSurfaceError),
+    #[error("no compatible GPU adapter found")]
+    NoAdapter,
+    #[error("failed to request GPU device: {0}")]
+    RequestDevice(#[from] wgpu::RequestDeviceError),
+    #[error("surface validation or lost error")]
+    SurfaceLost,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct GlobalsUniform {
+    viewport_px: [f32; 2],
+    _pad: [f32; 2],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct QuadInstance {
+    rect: [f32; 4],
+    uv: [f32; 4],
+    color: [f32; 4],
+    mode: u32,
+    _pad: [u32; 3],
+}
+
+/// Convert 8-bit sRGB color into normalized `[0.0, 1.0]` sRGB floats for direct Wayland
+/// non-sRGB swapchain compositing (`R_fb <= A_fb` invariant guaranteed in both Dark & Light mode).
+fn rgba_to_srgb_f32(c: Rgba8) -> [f32; 4] {
+    [
+        f32::from(c.r) / 255.0,
+        f32::from(c.g) / 255.0,
+        f32::from(c.b) / 255.0,
+        f32::from(c.a) / 255.0,
+    ]
+}
+
+/// Shared GPU context, atlas textures, and single 0px Instanced Quad render pipeline.
+pub struct GpuContext {
+    instance: wgpu::Instance,
+    adapter: wgpu::Adapter,
+    pub device: wgpu::Device,
+    pub queue: wgpu::Queue,
+    surface_format: wgpu::TextureFormat,
+    pipeline: wgpu::RenderPipeline,
+    globals_buffer: wgpu::Buffer,
+    mask_texture: wgpu::Texture,
+    color_texture: wgpu::Texture,
+    bind_group: wgpu::BindGroup,
+}
+
+impl GpuContext {
+    /// Initialize `wgpu` for Wayland surfaces, probing compatible adapter against `probe_surface`.
+    pub fn new(conn: &Connection, probe_surface: &WlSurface) -> Result<(Self, GpuSurface), GpuError> {
+        let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
+        desc.backends = wgpu::Backends::VULKAN | wgpu::Backends::GL;
+        let instance = wgpu::Instance::new(desc);
+
+        let wgpu_surface = Self::create_wayland_surface(&instance, conn, probe_surface)?;
+
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::LowPower,
+            compatible_surface: Some(&wgpu_surface),
+            force_fallback_adapter: false,
+            ..Default::default()
+        }))
+        .map_err(|_| GpuError::NoAdapter)?;
+
+        let (device, queue) =
+            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+                label: Some("sigv-device"),
+                ..Default::default()
+            }))?;
+
+        let caps = wgpu_surface.get_capabilities(&adapter);
+        // Prefer non-sRGB UNORM swapchain (like Chromium/Skia/Qt on Wayland) so premultiplied
+        // sRGB output strictly satisfies R <= A in both Dark and Light frosted-glass surfaces.
+        let surface_format = caps
+            .formats
+            .iter()
+            .copied()
+            .find(|f| !f.is_srgb())
+            .unwrap_or(caps.formats[0]);
+
+        let alpha_mode = if caps
+            .alpha_modes
+            .contains(&wgpu::CompositeAlphaMode::PreMultiplied)
+        {
+            wgpu::CompositeAlphaMode::PreMultiplied
+        } else {
+            caps.alpha_modes[0]
+        };
+
+        let mask_texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("sigv-mask-atlas"),
+            size: wgpu::Extent3d {
+                width: ATLAS_DIM,
+                height: ATLAS_DIM,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::R8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+
+        let color_texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("sigv-color-atlas"),
+            size: wgpu::Extent3d {
+                width: ATLAS_DIM,
+                height: ATLAS_DIM,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("sigv-atlas-sampler"),
+            mag_filter: wgpu::FilterMode::Nearest,
+            min_filter: wgpu::FilterMode::Nearest,
+            ..Default::default()
+        });
+
+        let globals_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("sigv-globals"),
+            size: std::mem::size_of::<GlobalsUniform>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("sigv-quad-bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+            ],
+        });
+
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("sigv-quad-bg"),
+            layout: &bind_group_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: globals_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(
+                        &mask_texture.create_view(&wgpu::TextureViewDescriptor::default()),
+                    ),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(
+                        &color_texture.create_view(&wgpu::TextureViewDescriptor::default()),
+                    ),
+                },
+            ],
+        });
+
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("sigv-quad-wgsl"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("quad.wgsl").into()),
+        });
+
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("sigv-quad-pl"),
+            bind_group_layouts: &[Some(&bind_group_layout)],
+            immediate_size: 0,
+        });
+
+        let instance_layout = wgpu::VertexBufferLayout {
+            array_stride: std::mem::size_of::<QuadInstance>() as u64,
+            step_mode: wgpu::VertexStepMode::Instance,
+            attributes: &[
+                wgpu::VertexAttribute {
+                    offset: 0,
+                    shader_location: 0,
+                    format: wgpu::VertexFormat::Float32x4,
+                },
+                wgpu::VertexAttribute {
+                    offset: 16,
+                    shader_location: 1,
+                    format: wgpu::VertexFormat::Float32x4,
+                },
+                wgpu::VertexAttribute {
+                    offset: 32,
+                    shader_location: 2,
+                    format: wgpu::VertexFormat::Float32x4,
+                },
+                wgpu::VertexAttribute {
+                    offset: 48,
+                    shader_location: 3,
+                    format: wgpu::VertexFormat::Uint32,
+                },
+            ],
+        };
+
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("sigv-quad-pipeline"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_main"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                buffers: &[Some(instance_layout)],
+            },
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleStrip,
+                strip_index_format: None,
+                front_face: wgpu::FrontFace::Ccw,
+                cull_mode: None,
+                unclipped_depth: false,
+                polygon_mode: wgpu::PolygonMode::Fill,
+                conservative: false,
+            },
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_main"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: surface_format,
+                    blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+
+        let ctx = Self {
+            instance,
+            adapter,
+            device,
+            queue,
+            surface_format,
+            pipeline,
+            globals_buffer,
+            mask_texture,
+            color_texture,
+            bind_group,
+        };
+        let gpu_surface = GpuSurface {
+            surface: wgpu_surface,
+            format: surface_format,
+            alpha_mode,
+            width: 0,
+            height: 0,
+        };
+        Ok((ctx, gpu_surface))
+    }
+
+    /// Create an additional lazy `GpuSurface` sharing this `wgpu::Device` & quad pipeline.
+    pub fn create_surface(&self, conn: &Connection, wl_surface: &WlSurface) -> Result<GpuSurface, GpuError> {
+        let surface = Self::create_wayland_surface(&self.instance, conn, wl_surface)?;
+        let caps = surface.get_capabilities(&self.adapter);
+        let alpha_mode = if caps
+            .alpha_modes
+            .contains(&wgpu::CompositeAlphaMode::PreMultiplied)
+        {
+            wgpu::CompositeAlphaMode::PreMultiplied
+        } else {
+            caps.alpha_modes[0]
+        };
+        Ok(GpuSurface {
+            surface,
+            format: self.surface_format,
+            alpha_mode,
+            width: 0,
+            height: 0,
+        })
+    }
+
+    /// Isolated, audited unsafe bridge from Wayland handles to a `wgpu::Surface<'static>`.
+    #[allow(unsafe_code)]
+    fn create_wayland_surface(
+        instance: &wgpu::Instance,
+        conn: &Connection,
+        wl_surface: &WlSurface,
+    ) -> Result<wgpu::Surface<'static>, GpuError> {
+        let display_ptr = NonNull::new(conn.backend().display_ptr().cast())
+            .expect("Wayland wl_display pointer is non-null");
+        let surface_ptr = NonNull::new(wl_surface.id().as_ptr().cast())
+            .expect("Wayland wl_surface pointer is non-null");
+
+        let raw_display_handle = RawDisplayHandle::Wayland(WaylandDisplayHandle::new(display_ptr));
+        let raw_window_handle = RawWindowHandle::Wayland(WaylandWindowHandle::new(surface_ptr));
+
+        // SAFETY: `GpuSurface` is always dropped before its backing `LayerSurface` and `Connection`.
+        let surface = unsafe {
+            instance.create_surface_unsafe(wgpu::SurfaceTargetUnsafe::RawHandle {
+                raw_display_handle: Some(raw_display_handle),
+                raw_window_handle,
+            })?
+        };
+        Ok(surface)
+    }
+
+    fn flush_atlas_uploads(&self, engine: &mut TextAndAtlasEngine) {
+        let (mask_cleared, mask_ups) = engine.take_mask_uploads();
+        if mask_cleared {
+            self.clear_texture_r8(&self.mask_texture);
+        }
+        for up in mask_ups {
+            self.upload_rect(&self.mask_texture, 1, up);
+        }
+
+        let (color_cleared, color_ups) = engine.take_color_uploads();
+        if color_cleared {
+            self.clear_texture_rgba(&self.color_texture);
+        }
+        for up in color_ups {
+            self.upload_rect(&self.color_texture, 4, up);
+        }
+    }
+
+    fn clear_texture_r8(&self, tex: &wgpu::Texture) {
+        let zeros = vec![0_u8; (ATLAS_DIM * ATLAS_DIM) as usize];
+        self.queue.write_texture(
+            tex.as_image_copy(),
+            &zeros,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(ATLAS_DIM),
+                rows_per_image: Some(ATLAS_DIM),
+            },
+            wgpu::Extent3d {
+                width: ATLAS_DIM,
+                height: ATLAS_DIM,
+                depth_or_array_layers: 1,
+            },
+        );
+    }
+
+    fn clear_texture_rgba(&self, tex: &wgpu::Texture) {
+        let zeros = vec![0_u8; (ATLAS_DIM * ATLAS_DIM * 4) as usize];
+        self.queue.write_texture(
+            tex.as_image_copy(),
+            &zeros,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(ATLAS_DIM * 4),
+                rows_per_image: Some(ATLAS_DIM),
+            },
+            wgpu::Extent3d {
+                width: ATLAS_DIM,
+                height: ATLAS_DIM,
+                depth_or_array_layers: 1,
+            },
+        );
+    }
+
+    fn upload_rect(&self, tex: &wgpu::Texture, bpp: u32, up: PendingUpload) {
+        self.queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d {
+                    x: up.x,
+                    y: up.y,
+                    z: 0,
+                },
+                aspect: wgpu::TextureAspect::All,
+            },
+            &up.data,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(up.width * bpp),
+                rows_per_image: Some(up.height),
+            },
+            wgpu::Extent3d {
+                width: up.width,
+                height: up.height,
+                depth_or_array_layers: 1,
+            },
+        );
+    }
+
+    /// Encode and present a full `PaintCmd` batch onto `target` in minimal instanced draw calls.
+    pub fn render_commands(
+        &self,
+        target: &mut GpuSurface,
+        phys_w: u32,
+        phys_h: u32,
+        commands: &[PaintCmd],
+        engine: &mut TextAndAtlasEngine,
+    ) -> Result<(), GpuError> {
+        if phys_w == 0 || phys_h == 0 {
+            return Ok(());
+        }
+        target.ensure_configured(&self.device, phys_w, phys_h);
+
+        let full_scissor = PhysicalRect {
+            x: 0,
+            y: 0,
+            w: phys_w as i32,
+            h: phys_h as i32,
+        };
+        let mut clip_stack = vec![full_scissor];
+        let mut batches: Vec<(PhysicalRect, Vec<QuadInstance>)> = vec![(full_scissor, Vec::new())];
+
+        let push_quad = |batches: &mut Vec<(PhysicalRect, Vec<QuadInstance>)>,
+                         clip: PhysicalRect,
+                         quad: QuadInstance| {
+            if let Some(last) = batches.last_mut()
+                && last.0 == clip
+            {
+                last.1.push(quad);
+            } else {
+                batches.push((clip, vec![quad]));
+            }
+        };
+
+        for cmd in commands {
+            match cmd {
+                PaintCmd::PushClip(c) => {
+                    clip_stack.push(*c);
+                }
+                PaintCmd::PopClip => {
+                    if clip_stack.len() > 1 {
+                        clip_stack.pop();
+                    }
+                }
+                PaintCmd::SolidQuad { rect, color } => {
+                    if rect.w <= 0 || rect.h <= 0 || color.a == 0 {
+                        continue;
+                    }
+                    let clip = *clip_stack.last().unwrap_or(&full_scissor);
+                    push_quad(
+                        &mut batches,
+                        clip,
+                        QuadInstance {
+                            rect: [rect.x as f32, rect.y as f32, rect.w as f32, rect.h as f32],
+                            uv: [0.0, 0.0, 1.0, 1.0],
+                            color: rgba_to_srgb_f32(*color),
+                            mode: 0,
+                            _pad: [0; 3],
+                        },
+                    );
+                }
+                PaintCmd::TextRun {
+                    origin_x_px,
+                    origin_y_px,
+                    buffer,
+                    color,
+                } => {
+                    let clip = *clip_stack.last().unwrap_or(&full_scissor);
+                    let tint = rgba_to_srgb_f32(*color);
+                    for run in buffer.layout_runs() {
+                        let line_y = origin_y_px + run.line_y;
+                        for glyph in run.glyphs {
+                            let physical = glyph.physical((*origin_x_px, line_y), 1.0);
+                            if let Some(cached) = engine.ensure_glyph(physical.cache_key) {
+                                let gx = (physical.x + cached.left) as f32;
+                                let gy = (physical.y - cached.top) as f32;
+                                let r = cached.region;
+                                push_quad(
+                                    &mut batches,
+                                    clip,
+                                    QuadInstance {
+                                        rect: [gx, gy, r.width as f32, r.height as f32],
+                                        uv: [r.u0, r.v0, r.u1, r.v1],
+                                        color: if cached.is_color {
+                                            [1.0, 1.0, 1.0, tint[3]]
+                                        } else {
+                                            tint
+                                        },
+                                        mode: if cached.is_color { 2 } else { 1 },
+                                        _pad: [0; 3],
+                                    },
+                                );
+                            }
+                        }
+                    }
+                }
+                PaintCmd::SvgIcon {
+                    rect,
+                    key,
+                    svg,
+                    color,
+                } => {
+                    if rect.w <= 0 || rect.h <= 0 {
+                        continue;
+                    }
+                    let size = rect.w.min(rect.h).max(8) as u32;
+                    if let Some(r) = engine.ensure_svg_icon(key, svg, size) {
+                        let clip = *clip_stack.last().unwrap_or(&full_scissor);
+                        push_quad(
+                            &mut batches,
+                            clip,
+                            QuadInstance {
+                                rect: [rect.x as f32, rect.y as f32, rect.w as f32, rect.h as f32],
+                                uv: [r.u0, r.v0, r.u1, r.v1],
+                                color: rgba_to_srgb_f32(*color),
+                                mode: 2,
+                                _pad: [0; 3],
+                            },
+                        );
+                    }
+                }
+            }
+        }
+
+        // Upload any newly rasterized glyphs/icons before submitting the render pass
+        self.flush_atlas_uploads(engine);
+
+        let globals = GlobalsUniform {
+            viewport_px: [phys_w as f32, phys_h as f32],
+            _pad: [0.0, 0.0],
+        };
+        self.queue
+            .write_buffer(&self.globals_buffer, 0, bytemuck::bytes_of(&globals));
+
+        let mut flat_instances: Vec<QuadInstance> = Vec::new();
+        let mut draw_ranges: Vec<(PhysicalRect, std::ops::Range<u32>)> = Vec::new();
+        for (clip, mut insts) in batches {
+            if insts.is_empty() {
+                continue;
+            }
+            let start = flat_instances.len() as u32;
+            flat_instances.append(&mut insts);
+            let end = flat_instances.len() as u32;
+            draw_ranges.push((clip, start..end));
+        }
+
+        let instance_buffer = if !flat_instances.is_empty() {
+            let bytes = bytemuck::cast_slice(&flat_instances);
+            let buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("sigv-quad-instances"),
+                size: bytes.len() as u64,
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            self.queue.write_buffer(&buf, 0, bytes);
+            Some(buf)
+        } else {
+            None
+        };
+
+        let frame = match target.surface.get_current_texture() {
+            wgpu::CurrentSurfaceTexture::Success(tex)
+            | wgpu::CurrentSurfaceTexture::Suboptimal(tex) => tex,
+            wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
+                target.reconfigure(&self.device, phys_w, phys_h);
+                match target.surface.get_current_texture() {
+                    wgpu::CurrentSurfaceTexture::Success(tex)
+                    | wgpu::CurrentSurfaceTexture::Suboptimal(tex) => tex,
+                    _ => return Ok(()),
+                }
+            }
+            wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => {
+                return Ok(());
+            }
+            wgpu::CurrentSurfaceTexture::Validation => {
+                return Err(GpuError::SurfaceLost);
+            }
+        };
+
+        let view = frame
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("sigv-quad-encoder"),
+            });
+
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("sigv-quad-pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        // Clear to fully transparent premultiplied black so Wayland blur shows through
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                occlusion_query_set: None,
+                timestamp_writes: None,
+                multiview_mask: None,
+            });
+
+            if let Some(ibuf) = &instance_buffer {
+                pass.set_pipeline(&self.pipeline);
+                pass.set_bind_group(0, &self.bind_group, &[]);
+                pass.set_vertex_buffer(0, ibuf.slice(..));
+
+                for (clip, range) in draw_ranges {
+                    let sx = clip.x.clamp(0, phys_w as i32) as u32;
+                    let sy = clip.y.clamp(0, phys_h as i32) as u32;
+                    let sw = (clip.w.max(0) as u32).min(phys_w.saturating_sub(sx));
+                    let sh = (clip.h.max(0) as u32).min(phys_h.saturating_sub(sy));
+                    if sw == 0 || sh == 0 {
+                        continue;
+                    }
+                    pass.set_scissor_rect(sx, sy, sw, sh);
+                    pass.draw(0..4, range);
+                }
+            }
+        }
+
+        self.queue.submit(std::iter::once(encoder.finish()));
+        self.queue.present(frame);
+        Ok(())
+    }
+}
+
+/// Per-layer-surface `wgpu` swapchain wrapper (lazily created and destroyed on unmap).
+pub struct GpuSurface {
+    surface: wgpu::Surface<'static>,
+    format: wgpu::TextureFormat,
+    alpha_mode: wgpu::CompositeAlphaMode,
+    width: u32,
+    height: u32,
+}
+
+impl GpuSurface {
+    fn ensure_configured(&mut self, device: &wgpu::Device, width: u32, height: u32) {
+        if self.width == width && self.height == height {
+            return;
+        }
+        self.reconfigure(device, width, height);
+    }
+
+    fn reconfigure(&mut self, device: &wgpu::Device, width: u32, height: u32) {
+        self.width = width;
+        self.height = height;
+        let config = wgpu::SurfaceConfiguration {
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            format: self.format,
+            color_space: wgpu::SurfaceColorSpace::Auto,
+            width,
+            height,
+            present_mode: wgpu::PresentMode::Fifo,
+            desired_maximum_frame_latency: 1,
+            alpha_mode: self.alpha_mode,
+            view_formats: vec![],
+        };
+        self.surface.configure(device, &config);
+    }
+}

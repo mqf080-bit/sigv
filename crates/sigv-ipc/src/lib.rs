@@ -219,14 +219,30 @@ pub struct NiriBackend {
 impl NiriBackend {
     /// Connect to `$NIRI_SOCKET` if set and reachable.
     pub fn connect_env() -> Result<Self, IpcError> {
-        let path = std::env::var("NIRI_SOCKET")
-            .map_err(|_| IpcError::Compositor("NIRI_SOCKET environment variable is not set".into()))?;
-        Self::connect(&PathBuf::from(path))
+        Self::connect_env_with_wake(None)
+    }
+
+    /// Connect to `$NIRI_SOCKET` and invoke `on_event` whenever an EventStream update arrives.
+    pub fn connect_env_with_wake(
+        on_event: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) -> Result<Self, IpcError> {
+        let path = std::env::var("NIRI_SOCKET").map_err(|_| {
+            IpcError::Compositor("NIRI_SOCKET environment variable is not set".into())
+        })?;
+        Self::connect_with_wake(&PathBuf::from(path), on_event)
     }
 
     /// Connect to a specific Niri IPC Unix socket path, load initial snapshots, and spawn
     /// a dedicated zero-poll `EventStream` listener thread.
     pub fn connect(socket_path: &Path) -> Result<Self, IpcError> {
+        Self::connect_with_wake(socket_path, None)
+    }
+
+    /// Connect to `socket_path` with an optional zero-poll wakeup callback fired on every event.
+    pub fn connect_with_wake(
+        socket_path: &Path,
+        on_event: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) -> Result<Self, IpcError> {
         let shared = Arc::new(Mutex::new(NiriSharedState::default()));
 
         // Seed initial workspace & window snapshots synchronously
@@ -276,6 +292,10 @@ impl NiriBackend {
                         && let Ok(mut guard) = shared_bg.lock()
                     {
                         guard.apply_event(&val);
+                        drop(guard);
+                        if let Some(cb) = &on_event {
+                            cb();
+                        }
                     }
                 }
             })?;
@@ -437,6 +457,17 @@ pub enum CliRequest {
     Workspaces,
     Toggle { surface: String },
     FocusWorkspace { idx: u8 },
+    SetTheme {
+        #[serde(default)]
+        polarity: Option<String>,
+        #[serde(default)]
+        material: Option<String>,
+        #[serde(default)]
+        scheme: Option<String>,
+        #[serde(default)]
+        wallpaper: Option<String>,
+    },
+    SetBarEdge { edge: String },
     SetHelperVisibility { id: String, visible: bool, occluded: bool },
     Reload,
     Shutdown,

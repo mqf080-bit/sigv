@@ -1,0 +1,347 @@
+//! Shelf-packed GPU texture atlases and `cosmic-text` + `resvg` rasterization caches.
+
+use std::collections::HashMap;
+
+use cosmic_text::{
+    Attrs, Buffer, CacheKey, Family, FontSystem, Metrics, Shaping, SwashCache, SwashContent,
+    Weight, Wrap,
+};
+
+pub const ATLAS_DIM: u32 = 1024;
+
+/// UV rectangle + pixel metrics for an item packed inside a GPU atlas texture.
+#[derive(Debug, Clone, Copy)]
+pub struct AtlasRegion {
+    pub u0: f32,
+    pub v0: f32,
+    pub u1: f32,
+    pub v1: f32,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// Simple zero-dependency shelf packer for 1024x1024 dynamic glyph and icon atlases.
+pub struct ShelfPacker {
+    width: u32,
+    height: u32,
+    cursor_x: u32,
+    cursor_y: u32,
+    shelf_h: u32,
+}
+
+impl ShelfPacker {
+    pub fn new(width: u32, height: u32) -> Self {
+        Self {
+            width,
+            height,
+            cursor_x: 1,
+            cursor_y: 1,
+            shelf_h: 0,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.cursor_x = 1;
+        self.cursor_y = 1;
+        self.shelf_h = 0;
+    }
+
+    /// Allocate a padded `(w, h)` slot, returning `(x, y, AtlasRegion)` or `None` when full.
+    pub fn alloc(&mut self, w: u32, h: u32) -> Option<(u32, u32, AtlasRegion)> {
+        if w == 0 || h == 0 || w + 2 > self.width || h + 2 > self.height {
+            return None;
+        }
+        if self.cursor_x + w + 1 > self.width {
+            self.cursor_x = 1;
+            self.cursor_y += self.shelf_h + 1;
+            self.shelf_h = 0;
+        }
+        if self.cursor_y + h + 1 > self.height {
+            return None;
+        }
+        let x = self.cursor_x;
+        let y = self.cursor_y;
+        self.cursor_x += w + 1;
+        self.shelf_h = self.shelf_h.max(h);
+
+        let inv_w = 1.0 / (self.width as f32);
+        let inv_h = 1.0 / (self.height as f32);
+        let region = AtlasRegion {
+            u0: (x as f32) * inv_w,
+            v0: (y as f32) * inv_h,
+            u1: ((x + w) as f32) * inv_w,
+            v1: ((y + h) as f32) * inv_h,
+            width: w,
+            height: h,
+        };
+        Some((x, y, region))
+    }
+}
+
+/// Pending upload rectangle to be flushed onto a `wgpu::Texture` before the render pass.
+pub struct PendingUpload {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+    pub data: Vec<u8>,
+}
+
+/// Cached glyph placement inside either the R8 mask atlas or RGBA color atlas.
+#[derive(Debug, Clone, Copy)]
+pub struct CachedGlyph {
+    pub is_color: bool,
+    pub region: AtlasRegion,
+    pub left: i32,
+    pub top: i32,
+}
+
+/// SIGV locked font roles matching `design/LANGUAGE.md`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum FontRole {
+    /// `IBM Plex Sans` Regular 400 (body / UI labels).
+    #[default]
+    SansRegular,
+    /// `IBM Plex Sans` ExtraLight 200 (architectural headers & large telemetry).
+    SansLight,
+    /// `IBM Plex Sans` Medium 500 (emphasized titles & active slots).
+    SansMedium,
+    /// `IBM Plex Mono` Medium 500 (tabular numerals, clocks, telemetry badges).
+    Mono,
+    /// `Symbols Nerd Font` (monochrome distro marks & technical glyphs).
+    Symbols,
+}
+
+impl FontRole {
+    pub fn attrs(self) -> Attrs<'static> {
+        match self {
+            Self::SansRegular => Attrs::new()
+                .family(Family::Name("IBM Plex Sans"))
+                .weight(Weight::NORMAL),
+            Self::SansLight => Attrs::new()
+                .family(Family::Name("IBM Plex Sans"))
+                .weight(Weight::EXTRA_LIGHT),
+            Self::SansMedium => Attrs::new()
+                .family(Family::Name("IBM Plex Sans"))
+                .weight(Weight::MEDIUM),
+            Self::Mono => Attrs::new()
+                .family(Family::Name("IBM Plex Mono"))
+                .weight(Weight::MEDIUM),
+            Self::Symbols => Attrs::new()
+                .family(Family::Name("Symbols Nerd Font"))
+                .weight(Weight::NORMAL),
+        }
+    }
+}
+
+/// CPU-side text shaping, swash glyph caching, and SVG icon rasterization manager.
+pub struct TextAndAtlasEngine {
+    pub font_system: FontSystem,
+    swash_cache: SwashCache,
+    mask_packer: ShelfPacker,
+    color_packer: ShelfPacker,
+    glyph_cache: HashMap<CacheKey, Option<CachedGlyph>>,
+    icon_cache: HashMap<(String, u32), Option<AtlasRegion>>,
+    pending_mask_uploads: Vec<PendingUpload>,
+    pending_color_uploads: Vec<PendingUpload>,
+    mask_cleared: bool,
+    color_cleared: bool,
+}
+
+impl Default for TextAndAtlasEngine {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl TextAndAtlasEngine {
+    pub fn new() -> Self {
+        Self {
+            font_system: FontSystem::new(),
+            swash_cache: SwashCache::new(),
+            mask_packer: ShelfPacker::new(ATLAS_DIM, ATLAS_DIM),
+            color_packer: ShelfPacker::new(ATLAS_DIM, ATLAS_DIM),
+            glyph_cache: HashMap::new(),
+            icon_cache: HashMap::new(),
+            pending_mask_uploads: Vec::new(),
+            pending_color_uploads: Vec::new(),
+            mask_cleared: false,
+            color_cleared: false,
+        }
+    }
+
+    /// Shape a text run into a `cosmic_text::Buffer` sized at physical pixels (`scale`)
+    /// and return `(logical_width, logical_height, shaped_buffer)`.
+    pub fn shape_text(
+        &mut self,
+        content: &str,
+        role: FontRole,
+        font_size_logical: f32,
+        line_height_logical: f32,
+        max_width_logical: Option<f32>,
+        scale: f32,
+    ) -> (f32, f32, Buffer) {
+        let px_size = (font_size_logical * scale).max(6.0);
+        let px_line = (line_height_logical * scale).max(px_size * 1.15);
+        let mut buffer = Buffer::new(&mut self.font_system, Metrics::new(px_size, px_line));
+        buffer.set_wrap(&mut self.font_system, Wrap::WordOrGlyph);
+        let max_w_px = max_width_logical.map(|w| (w * scale).max(1.0));
+        buffer.set_size(&mut self.font_system, max_w_px, None);
+        buffer.set_text(&mut self.font_system, content, &role.attrs(), Shaping::Advanced);
+        buffer.shape_until_scroll(&mut self.font_system, false);
+
+        let mut max_line_w = 0.0_f32;
+        let mut line_count = 0_usize;
+        for run in buffer.layout_runs() {
+            max_line_w = max_line_w.max(run.line_w);
+            line_count += 1;
+        }
+        let logical_w = (max_line_w / scale).ceil();
+        let logical_h = ((line_count.max(1) as f32) * px_line / scale).ceil();
+        (logical_w, logical_h, buffer)
+    }
+
+    /// Look up or rasterize a glyph into the R8 mask atlas (or RGBA atlas for color glyphs).
+    pub fn ensure_glyph(&mut self, cache_key: CacheKey) -> Option<CachedGlyph> {
+        if let Some(cached) = self.glyph_cache.get(&cache_key) {
+            return *cached;
+        }
+
+        let Some(img) = self.swash_cache.get_image(&mut self.font_system, cache_key).clone() else {
+            self.glyph_cache.insert(cache_key, None);
+            return None;
+        };
+
+        let w = img.placement.width;
+        let h = img.placement.height;
+        if w == 0 || h == 0 {
+            self.glyph_cache.insert(cache_key, None);
+            return None;
+        }
+
+        let is_color = matches!(img.content, SwashContent::Color);
+        let entry = if is_color {
+            let slot = self.color_packer.alloc(w, h).or_else(|| {
+                self.color_packer.reset();
+                self.icon_cache.clear();
+                self.glyph_cache.retain(|_, v| !matches!(v, Some(g) if g.is_color));
+                self.color_cleared = true;
+                self.color_packer.alloc(w, h)
+            })?;
+            self.pending_color_uploads.push(PendingUpload {
+                x: slot.0,
+                y: slot.1,
+                width: w,
+                height: h,
+                data: img.data,
+            });
+            CachedGlyph {
+                is_color: true,
+                region: slot.2,
+                left: img.placement.left,
+                top: img.placement.top,
+            }
+        } else {
+            let mask_data = match img.content {
+                SwashContent::Mask => img.data,
+                SwashContent::SubpixelMask => img
+                    .data
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|px| ((u16::from(px[0]) + u16::from(px[1]) + u16::from(px[2])) / 3) as u8)
+                    .collect(),
+                SwashContent::Color => unreachable!(),
+            };
+            let slot = self.mask_packer.alloc(w, h).or_else(|| {
+                self.mask_packer.reset();
+                self.glyph_cache.retain(|_, v| matches!(v, Some(g) if g.is_color));
+                self.mask_cleared = true;
+                self.mask_packer.alloc(w, h)
+            })?;
+            self.pending_mask_uploads.push(PendingUpload {
+                x: slot.0,
+                y: slot.1,
+                width: w,
+                height: h,
+                data: mask_data,
+            });
+            CachedGlyph {
+                is_color: false,
+                region: slot.2,
+                left: img.placement.left,
+                top: img.placement.top,
+            }
+        };
+
+        self.glyph_cache.insert(cache_key, Some(entry));
+        Some(entry)
+    }
+
+    /// Rasterize an SVG icon via `resvg` once at exact physical pixel size and cache in RGBA atlas.
+    pub fn ensure_svg_icon(&mut self, key: &str, svg_xml: &str, size_px: u32) -> Option<AtlasRegion> {
+        let size_px = size_px.clamp(8, 128);
+        let cache_key = (key.to_string(), size_px);
+        if let Some(cached) = self.icon_cache.get(&cache_key) {
+            return *cached;
+        }
+
+        let opt = resvg::usvg::Options::default();
+        let tree = match resvg::usvg::Tree::from_str(svg_xml, &opt) {
+            Ok(t) => t,
+            Err(_) => {
+                self.icon_cache.insert(cache_key, None);
+                return None;
+            }
+        };
+
+        let mut pixmap = resvg::tiny_skia::Pixmap::new(size_px, size_px)?;
+        let tree_size = tree.size();
+        let sx = (size_px as f32) / tree_size.width().max(1.0);
+        let sy = (size_px as f32) / tree_size.height().max(1.0);
+        let scale = sx.min(sy);
+        let tx = ((size_px as f32) - tree_size.width() * scale) * 0.5;
+        let ty = ((size_px as f32) - tree_size.height() * scale) * 0.5;
+        let transform = resvg::tiny_skia::Transform::from_scale(scale, scale).post_translate(tx, ty);
+        resvg::render(&tree, transform, &mut pixmap.as_mut());
+
+        // tiny-skia produces premultiplied RGBA; un-premultiply so quad.wgsl can cleanly tint it.
+        let mut rgba = pixmap.take();
+        for px in rgba.as_chunks_mut::<4>().0 {
+            let a = px[3];
+            if a > 0 && a < 255 {
+                let af = f32::from(a) / 255.0;
+                px[0] = ((f32::from(px[0]) / af).min(255.0)) as u8;
+                px[1] = ((f32::from(px[1]) / af).min(255.0)) as u8;
+                px[2] = ((f32::from(px[2]) / af).min(255.0)) as u8;
+            }
+        }
+
+        let slot = self.color_packer.alloc(size_px, size_px).or_else(|| {
+            self.color_packer.reset();
+            self.icon_cache.clear();
+            self.color_cleared = true;
+            self.color_packer.alloc(size_px, size_px)
+        })?;
+
+        self.pending_color_uploads.push(PendingUpload {
+            x: slot.0,
+            y: slot.1,
+            width: size_px,
+            height: size_px,
+            data: rgba,
+        });
+        self.icon_cache.insert(cache_key, Some(slot.2));
+        Some(slot.2)
+    }
+
+    pub fn take_mask_uploads(&mut self) -> (bool, Vec<PendingUpload>) {
+        let cleared = std::mem::take(&mut self.mask_cleared);
+        (cleared, std::mem::take(&mut self.pending_mask_uploads))
+    }
+
+    pub fn take_color_uploads(&mut self) -> (bool, Vec<PendingUpload>) {
+        let cleared = std::mem::take(&mut self.color_cleared);
+        (cleared, std::mem::take(&mut self.pending_color_uploads))
+    }
+}

@@ -47,6 +47,12 @@ trap cleanup EXIT
 mkdir -p "$SANDBOX_ROOT/config/sigv" "$SANDBOX_ROOT/runtime" "$SANDBOX_ROOT/logs"
 cp "$REPO_ROOT/dev/fixtures/sigv/"*.toml "$SANDBOX_ROOT/config/sigv/"
 
+# Seed a real local wallpaper into the nested sandbox when available so native blur is immediately visible.
+DEFAULT_WALL="$REPO_ROOT/Wallpapers/wallhaven-w55m8x.jpg"
+if [[ -f "$DEFAULT_WALL" ]]; then
+    printf 'wallpaper = "%s"\n' "$DEFAULT_WALL" >> "$SANDBOX_ROOT/config/sigv/theme.toml"
+fi
+
 export SIGV_REPO_ROOT="$REPO_ROOT"
 export SIGV_DEV_ROOT="$SANDBOX_ROOT"
 export XDG_CONFIG_HOME="$SANDBOX_ROOT/config"

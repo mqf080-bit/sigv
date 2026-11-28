@@ -42,6 +42,16 @@ enum Command {
     Toggle { surface: String },
     /// Focus a workspace index via the active compositor backend.
     Workspace { idx: u8 },
+    /// Live-update theme polarity, material, chroma scheme, or wallpaper on running daemon.
+    Theme {
+        #[command(subcommand)]
+        action: ThemeAction,
+    },
+    /// Live-update sigv-bar placement (bottom | top | left).
+    Bar {
+        #[command(subcommand)]
+        action: BarAction,
+    },
     /// Send a visibility/occlusion guard event to a connected Python helper.
     HelperVisibility {
         id: String,
@@ -83,6 +93,24 @@ enum Command {
         #[arg(long)]
         config_dir: Option<PathBuf>,
     },
+}
+
+#[derive(Debug, Subcommand)]
+enum ThemeAction {
+    /// Set or toggle polarity (dark | light | toggle).
+    Polarity { value: String },
+    /// Set or toggle surface material (blur | matte | toggle).
+    Material { value: String },
+    /// Set chroma scheme (vivid | adjacent | industrial | obsidian | chalk).
+    Scheme { value: String },
+    /// Set wallpaper path (single-decode OKLCH + Layer::Background update).
+    Wallpaper { path: PathBuf },
+}
+
+#[derive(Debug, Subcommand)]
+enum BarAction {
+    /// Set bar edge placement (bottom | top | left).
+    Edge { value: String },
 }
 
 fn send_request(sock: &Path, req: &CliRequest) -> Result<CliResponse, String> {
@@ -243,6 +271,38 @@ fn main() {
         Command::Workspaces => CliRequest::Workspaces,
         Command::Toggle { surface } => CliRequest::Toggle { surface },
         Command::Workspace { idx } => CliRequest::FocusWorkspace { idx },
+        Command::Theme { action } => match action {
+            ThemeAction::Polarity { value } => CliRequest::SetTheme {
+                polarity: Some(value),
+                material: None,
+                scheme: None,
+                wallpaper: None,
+            },
+            ThemeAction::Material { value } => CliRequest::SetTheme {
+                polarity: None,
+                material: Some(value),
+                scheme: None,
+                wallpaper: None,
+            },
+            ThemeAction::Scheme { value } => CliRequest::SetTheme {
+                polarity: None,
+                material: None,
+                scheme: Some(value),
+                wallpaper: None,
+            },
+            ThemeAction::Wallpaper { path } => {
+                let abs = path.canonicalize().unwrap_or(path);
+                CliRequest::SetTheme {
+                    polarity: None,
+                    material: None,
+                    scheme: None,
+                    wallpaper: Some(abs.to_string_lossy().into_owned()),
+                }
+            }
+        },
+        Command::Bar { action } => match action {
+            BarAction::Edge { value } => CliRequest::SetBarEdge { edge: value },
+        },
         Command::HelperVisibility {
             id,
             visible,

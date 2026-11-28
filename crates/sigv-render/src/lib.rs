@@ -1,8 +1,11 @@
-//! SIGV minimal 0px Instanced Quad rendering core & Edge-Snapping layout geometry.
-//!
-//! M0 locks surface identifiers, edge orientation contracts, and fractional-scale edge snapping.
-//! M2 adds `sctk + calloop + wgpu` (35-line `quad.wgsl`), declarative `Element -> taffy -> PaintList/HitList`,
-//! `cosmic-text`, `resvg`, and `ext_background_effect_v1`.
+//! SIGV minimal 0px Instanced Quad rendering core, declarative `taffy` layout engine,
+//! and Wayland `zwlr_layer_shell_v1` + `ext_background_effect_v1` + fractional-scale runtime.
+
+pub mod atlas;
+pub mod gpu;
+pub mod layout;
+pub mod wallpaper;
+pub mod wayland;
 
 use serde::{Deserialize, Serialize};
 use sigv_config::BarEdge;

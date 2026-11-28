@@ -47,6 +47,18 @@ pub enum Material {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "kebab-case")]
+pub enum WallpaperBackend {
+    /// Render static `Layer::Background` wallpaper natively inside `sigv-daemon` via `wl_shm`.
+    #[default]
+    Builtin,
+    /// Delegate wallpaper rendering and transitions to external `awww img`.
+    Awww,
+    /// Do not render or set desktop wallpaper (chroma extraction only).
+    None,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
 pub enum BarEdge {
     #[default]
     Bottom,
@@ -65,6 +77,7 @@ pub struct ThemeConfig {
     pub hue_shift_deg: f64,
     pub chroma_ceiling: f64,
     pub sync_portal_color_scheme: bool,
+    pub wallpaper_backend: WallpaperBackend,
     pub wallpaper: Option<PathBuf>,
 }
 
@@ -79,6 +92,7 @@ impl Default for ThemeConfig {
             hue_shift_deg: 0.0,
             chroma_ceiling: 0.24,
             sync_portal_color_scheme: true,
+            wallpaper_backend: WallpaperBackend::Builtin,
             wallpaper: None,
         }
     }
