@@ -1,18 +1,23 @@
 //! SIGV resident desktop shell daemon (`sigv-daemon`).
 //!
-//! Runs the live Wayland `sigv-bar` + static zero-GPU `wl_shm` wallpaper surface with:
-//! - Single-decode asynchronous background wallpaper worker (zero main-thread stalls, zero double-decode)
-//! - Cached 5-scheme dual-polarity OKLCH extraction (instant <1ms Dark/Light/Blur/Matte/Scheme flips)
-//! - Live `NiriBackend` EventStream + Linux `inotify` config hot-reload + JSON-Lines CLI/Helper sockets
+//! M3 integrates:
+//! - Resident `sigv-bar` (1:1 Stage 2 mockup + W4 wheel debounce & 160ms glide)
+//! - Static zero-GPU `wl_shm` `Layer::Background` wallpaper + single-decode async worker
+//! - Lazy transient GPU overlays (`sigv-osd`, `sigv-notify`, `sigv-launcher` with Fcitx5 IME)
+//! - Native `org.freedesktop.Notifications` D-Bus daemon (`zbus 5` + `async-io`)
+//! - Live `NiriBackend` EventStream + `inotify` config hot-reload + JSON-Lines sockets
 
 mod bar;
+mod launcher;
+mod notify;
+mod osd;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -33,14 +38,23 @@ use sigv_ipc::{
     CLI_SOCKET_NAME, CliRequest, CliResponse, CompositorBackend, DaemonMetrics, DaemonToHelper,
     HelperToDaemon, MockCompositorBackend, NiriBackend, WIDGETS_SOCKET_NAME,
 };
-use sigv_motion::ZeroIdleGate;
+use sigv_motion::{CubicBezier, MotionPersonality, MotionSpec, RevealGrammar};
 use sigv_render::SurfaceId;
 use sigv_render::layout::{Element, WidgetId};
+use sigv_render::text_input::PendingImeUpdate;
 use sigv_render::wallpaper::{decode_wallpaper_image, rasterize_dynamic_image_xrgb8888};
 use sigv_render::wayland::{
-    BarGeometry, ReadyWallpaper, RenderTelemetry, ShellApp, ShellInteraction, WakeSignal,
-    run_wayland_shell,
+    BarGeometry, OverlaySpec, ReadyWallpaper, RenderTelemetry, ShellApp, ShellInteraction,
+    ShellKeyEvent, WakeSignal, run_wayland_shell,
 };
+use sigv_sys::notifications::{
+    IncomingNotification, NotificationBusEvent, NotifyUrgency, spawn_notification_daemon,
+};
+
+use crate::bar::W4MotionState;
+use crate::launcher::{LauncherAction, LauncherController, spawn_detached_exec};
+use crate::notify::NotifyController;
+use crate::osd::{OsdController, OsdKind};
 
 #[derive(Debug, Parser)]
 #[command(name = "sigv-daemon", about = "SIGV Wayland shell daemon for Niri 26.04+")]
@@ -83,19 +97,21 @@ struct DaemonState {
     config_dir: PathBuf,
     runtime_dir: PathBuf,
     config: SigvConfig,
-    /// Cached full 5-scheme dual-polarity extraction for the active wallpaper path.
     cached_extraction: Option<(PathBuf, ChromaTuning, ExtractionResult)>,
     tokens: PolarityTokens,
-    /// Pre-rasterized `Xrgb8888` static wallpaper buffer ready for instant `wl_shm` commit.
     ready_wallpaper: Option<ReadyWallpaper>,
     wallpaper_viewport_phys: Option<(u32, u32)>,
     wallpaper_gen: Arc<AtomicU64>,
     wallpaper_tx: Option<mpsc::Sender<WallpaperJob>>,
     headless: bool,
     compositor: Box<dyn CompositorBackend>,
-    idle_gate: ZeroIdleGate,
     telemetry: Arc<RenderTelemetry>,
     mapped_surfaces: BTreeSet<String>,
+    w4_motion: W4MotionState,
+    osd: OsdController,
+    notify: NotifyController,
+    launcher: LauncherController,
+    next_cli_notify_id: AtomicU32,
     helpers: BTreeMap<String, ConnectedHelper>,
     shutdown: Arc<AtomicBool>,
     wake_tx: Option<Sender<WakeSignal>>,
@@ -111,6 +127,32 @@ fn parse_scheme_name(name: &str) -> ChromaScheme {
     }
 }
 
+fn motion_spec_from_config(cfg: &SigvConfig) -> MotionSpec {
+    let personality = match cfg.motion.personality.trim().to_ascii_lowercase().as_str() {
+        "tactical" | "tactical-snap" => MotionPersonality::TacticalSnap,
+        "sculptural" | "sculptural-glide" => MotionPersonality::SculpturalGlide,
+        "zero" | "zero-motion" => MotionPersonality::ZeroMotion,
+        _ => MotionPersonality::SigvExpo,
+    };
+    let mut spec = MotionSpec::from_personality(personality);
+    let eb = cfg.motion.enter_bezier;
+    let xb = cfg.motion.exit_bezier;
+    spec.enter_curve = CubicBezier::clamped(eb[0], eb[1], eb[2], eb[3]);
+    spec.exit_curve = CubicBezier::clamped(xb[0], xb[1], xb[2], xb[3]);
+    spec.enter_ms = cfg.motion.enter_ms;
+    spec.exit_ms = cfg.motion.exit_ms;
+    spec.shift_px = cfg.motion.shift_px;
+    spec.stagger_ms = cfg.motion.stagger_ms;
+    spec.stagger_cap_ms = cfg.motion.stagger_cap_ms;
+    spec.slow_scale = cfg.motion.slow_scale;
+    spec.reveal = match cfg.motion.reveal.trim().to_ascii_lowercase().as_str() {
+        "slide" | "slide-fade" => RevealGrammar::SlideFade,
+        "blade" | "pure-clip" => RevealGrammar::PureClip,
+        _ => RevealGrammar::Curtain,
+    };
+    spec
+}
+
 fn current_tuning(cfg: &SigvConfig) -> ChromaTuning {
     ChromaTuning {
         hue_shift_deg: cfg.theme.hue_shift_deg,
@@ -118,7 +160,6 @@ fn current_tuning(cfg: &SigvConfig) -> ChromaTuning {
     }
 }
 
-/// Resolve active polarity tokens immediately from cached extraction or static preset (<0.05ms).
 fn resolve_tokens_cached(
     cfg: &SigvConfig,
     cached: Option<&(PathBuf, ChromaTuning, ExtractionResult)>,
@@ -163,12 +204,8 @@ fn apply_external_wallpaper_if_needed(cfg: &SigvConfig) {
             Ok(status) if status.success() => {
                 eprintln!("[sigv-daemon] applied wallpaper via awww: {}", path.display());
             }
-            Ok(status) => {
-                eprintln!("[sigv-daemon] awww img exited with {status}");
-            }
-            Err(err) => {
-                eprintln!("[sigv-daemon] failed to spawn awww img: {err}");
-            }
+            Ok(status) => eprintln!("[sigv-daemon] awww img exited with {status}"),
+            Err(err) => eprintln!("[sigv-daemon] failed to spawn awww img: {err}"),
         }
     });
 }
@@ -180,8 +217,50 @@ impl DaemonState {
         }
     }
 
-    /// Recompute tokens instantly from cache and enqueue a single-decode background wallpaper
-    /// job ONLY when the wallpaper path, tuning, or output physical dimensions actually changed.
+    fn motion_spec(&self) -> MotionSpec {
+        motion_spec_from_config(&self.config)
+    }
+
+    fn sync_mapped_flags(&mut self) {
+        let sync_one = |set: &mut BTreeSet<String>, id: SurfaceId, live: bool| {
+            let ns = id.layer_namespace();
+            if live {
+                set.insert(ns);
+            } else {
+                set.remove(&ns);
+            }
+        };
+        sync_one(&mut self.mapped_surfaces, SurfaceId::Osd, self.osd.is_mapped());
+        sync_one(
+            &mut self.mapped_surfaces,
+            SurfaceId::Notify,
+            self.notify.is_mapped(),
+        );
+        sync_one(
+            &mut self.mapped_surfaces,
+            SurfaceId::Launcher,
+            self.launcher.is_mapped(),
+        );
+    }
+
+    fn active_animation_count(&self, now: Instant) -> u32 {
+        let motion = self.motion_spec();
+        let mut count = 0_u32;
+        if self.w4_motion.is_gliding(motion, now) {
+            count += 1;
+        }
+        if self.osd.is_animating(motion, now) {
+            count += 1;
+        }
+        if self.notify.is_animating(motion, now) {
+            count += 1;
+        }
+        if self.launcher.is_animating(motion, now) {
+            count += 1;
+        }
+        count
+    }
+
     fn sync_theme_and_wallpaper(&mut self) {
         self.tokens = resolve_tokens_cached(&self.config, self.cached_extraction.as_ref());
 
@@ -226,14 +305,82 @@ impl DaemonState {
         }
     }
 
+    fn step_workspace(&mut self, delta: i8, now: Instant) -> bool {
+        let snap = self.compositor.snapshot();
+        if snap.workspaces.is_empty() {
+            return false;
+        }
+        let cur_pos = snap
+            .workspaces
+            .iter()
+            .position(|w| w.is_focused || w.is_active)
+            .unwrap_or(0);
+        let next_pos = if delta > 0 {
+            (cur_pos + 1).min(snap.workspaces.len() - 1)
+        } else {
+            cur_pos.saturating_sub(1)
+        };
+        if next_pos == cur_pos {
+            return false;
+        }
+        let target_idx = snap.workspaces[next_pos].idx;
+        let _ = self.compositor.focus_workspace(target_idx);
+        let snap_after = self.compositor.snapshot();
+        let motion = self.motion_spec();
+        self.w4_motion
+            .observe_workspaces(&snap_after.workspaces, self.config.bar.vernier_slots, motion, now);
+        true
+    }
+
+    fn execute_launcher_action(&mut self, action: LauncherAction) {
+        match action {
+            LauncherAction::SpawnDesktop(exec) => spawn_detached_exec(&exec),
+            LauncherAction::NiriRawAction(val) => {
+                let _ = self.compositor.send_raw_action(&val);
+            }
+            LauncherAction::TogglePolarity => {
+                self.config.theme.polarity = match self.config.theme.polarity {
+                    Polarity::Dark => Polarity::Light,
+                    Polarity::Light => Polarity::Dark,
+                };
+                self.sync_theme_and_wallpaper();
+                let _ = self.config.save_to_dir(&self.config_dir);
+            }
+            LauncherAction::ToggleMaterial => {
+                self.config.theme.material = match self.config.theme.material {
+                    Material::Blur => Material::Matte,
+                    Material::Matte => Material::Blur,
+                };
+                self.sync_theme_and_wallpaper();
+                let _ = self.config.save_to_dir(&self.config_dir);
+            }
+            LauncherAction::SetBarEdge(edge) => {
+                self.config.bar.edge = match edge.as_str() {
+                    "top" => BarEdge::Top,
+                    "left" => BarEdge::Left,
+                    _ => BarEdge::Bottom,
+                };
+                let _ = self.config.save_to_dir(&self.config_dir);
+            }
+            LauncherAction::ReloadConfig => {
+                if let Ok(cfg) = SigvConfig::load_from_dir(&self.config_dir) {
+                    self.config = cfg;
+                    self.sync_theme_and_wallpaper();
+                }
+            }
+            LauncherAction::None => {}
+        }
+    }
+
     fn metrics(&self) -> DaemonMetrics {
+        let now = Instant::now();
         let (frames_submitted, wakeups) = self.telemetry.snapshot();
         DaemonMetrics {
             backend: self.compositor.backend_name().to_string(),
             headless: self.headless,
             frames_submitted,
             wakeups,
-            active_animations: self.idle_gate.active_count(),
+            active_animations: self.active_animation_count(now),
             mapped_surfaces: self.mapped_surfaces.iter().cloned().collect(),
             registered_helpers: self.helpers.keys().cloned().collect(),
         }
@@ -242,6 +389,19 @@ impl DaemonState {
     fn toggle_surface(&mut self, name: &str) -> Result<String, String> {
         let surface = SurfaceId::parse_name(name)
             .ok_or_else(|| format!("unknown surface '{name}'"))?;
+        let now = Instant::now();
+        let motion = self.motion_spec();
+
+        if surface == SurfaceId::Launcher {
+            self.launcher.toggle(motion, now);
+            self.sync_mapped_flags();
+            return Ok(if self.launcher.is_open_or_entering() {
+                "mapped sigv-launcher".into()
+            } else {
+                "unmapped sigv-launcher".into()
+            });
+        }
+
         let ns = surface.layer_namespace();
         if self.mapped_surfaces.contains(&ns) {
             self.mapped_surfaces.remove(&ns);
@@ -272,7 +432,6 @@ impl DaemonState {
     }
 }
 
-/// Spawn the single-decode asynchronous wallpaper & OKLCH chroma worker thread.
 fn spawn_wallpaper_worker(
     state: Arc<Mutex<DaemonState>>,
     gen_counter: Arc<AtomicU64>,
@@ -282,7 +441,6 @@ fn spawn_wallpaper_worker(
         .name("sigv-wallpaper-worker".into())
         .spawn(move || {
             for job in rx {
-                // Skip superseded jobs immediately when user rapidly flips wallpapers.
                 if job.generation < gen_counter.load(Ordering::SeqCst) {
                     continue;
                 }
@@ -352,6 +510,12 @@ impl ShellApp for DaemonShellApp {
         }
     }
 
+    fn bar_is_animating(&self) -> bool {
+        let guard = self.state.lock().expect("state lock");
+        let motion = guard.motion_spec();
+        guard.w4_motion.is_gliding(motion, Instant::now())
+    }
+
     fn builtin_wallpaper_path(&self) -> Option<PathBuf> {
         let guard = self.state.lock().expect("state lock");
         if guard.config.theme.wallpaper_backend == WallpaperBackend::Builtin {
@@ -378,67 +542,226 @@ impl ShellApp for DaemonShellApp {
     }
 
     fn build_bar(&self, logical_w: f32, logical_h: f32, _scale: f32) -> Element {
+        let now = Instant::now();
         let guard = self.state.lock().expect("state lock");
         let comp = guard.compositor.snapshot();
+        let motion = guard.motion_spec();
         bar::build_sigv_bar(
             &guard.config,
             &guard.tokens,
             &comp,
             &guard.mapped_surfaces,
+            &guard.w4_motion,
+            motion,
+            guard.notify.active_count(),
             logical_w,
             logical_h,
+            now,
         )
     }
 
-    fn on_interaction(&mut self, event: ShellInteraction) -> bool {
+    fn tick(&mut self, now: Instant) -> bool {
         let Ok(mut guard) = self.state.lock() else {
             return false;
         };
+        let motion = guard.motion_spec();
+        let comp = guard.compositor.snapshot();
+        let slots = guard.config.bar.vernier_slots;
+        guard
+            .w4_motion
+            .observe_workspaces(&comp.workspaces, slots, motion, now);
+
+        let mut changed = false;
+        changed |= guard.w4_motion.tick(motion, now);
+        changed |= guard.osd.tick(motion, now);
+        changed |= guard.notify.tick(motion, now);
+        changed |= guard.launcher.tick(motion, now);
+        guard.sync_mapped_flags();
+        changed
+    }
+
+    fn desired_overlays(&self, now: Instant) -> Vec<OverlaySpec> {
+        let Ok(guard) = self.state.lock() else {
+            return Vec::new();
+        };
+        let motion = guard.motion_spec();
+        let mut out = Vec::new();
+        if let Some(spec) = guard.osd.overlay_spec(&guard.config, motion, now) {
+            out.push(spec);
+        }
+        if let Some(spec) = guard.notify.overlay_spec(&guard.config, motion, now) {
+            out.push(spec);
+        }
+        if let Some(spec) = guard.launcher.overlay_spec(&guard.config, motion, now) {
+            out.push(spec);
+        }
+        out
+    }
+
+    fn build_overlay(
+        &self,
+        id: &SurfaceId,
+        logical_w: f32,
+        logical_h: f32,
+        now: Instant,
+    ) -> Option<Element> {
+        let guard = self.state.lock().ok()?;
+        let motion = guard.motion_spec();
+        match id {
+            SurfaceId::Osd => Some(guard.osd.build_element(
+                &guard.config,
+                &guard.tokens,
+                motion,
+                logical_w,
+                logical_h,
+                now,
+            )),
+            SurfaceId::Notify => Some(guard.notify.build_element(
+                &guard.config,
+                &guard.tokens,
+                motion,
+                logical_w,
+                logical_h,
+                now,
+            )),
+            SurfaceId::Launcher => Some(guard.launcher.build_element(
+                &guard.config,
+                &guard.tokens,
+                logical_w,
+                logical_h,
+            )),
+            _ => None,
+        }
+    }
+
+    fn next_deadline_ms(&self, now: Instant) -> Option<u64> {
+        let guard = self.state.lock().ok()?;
+        let a = guard.osd.next_deadline_ms(now);
+        let b = guard.notify.next_deadline_ms(now);
+        match (a, b) {
+            (Some(x), Some(y)) => Some(x.min(y)),
+            (Some(x), None) => Some(x),
+            (None, Some(y)) => Some(y),
+            (None, None) => None,
+        }
+    }
+
+    fn on_interaction(&mut self, event: ShellInteraction) -> bool {
+        let now = Instant::now();
+        let Ok(mut guard) = self.state.lock() else {
+            return false;
+        };
+        let motion = guard.motion_spec();
+
         match event {
-            ShellInteraction::Click(WidgetId::WorkspaceSlot(idx)) => {
-                let _ = guard.compositor.focus_workspace(idx);
-                true
+            ShellInteraction::Hover { surface, widget } => {
+                if surface == SurfaceId::Notify {
+                    let hovered_id = match widget {
+                        Some(WidgetId::NotifyCard(id))
+                        | Some(WidgetId::NotifyDismiss(id))
+                        | Some(WidgetId::NotifyAction(id, _)) => Some(id),
+                        _ => None,
+                    };
+                    return guard.notify.set_hovered_card(hovered_id, now);
+                }
+                false
             }
+            ShellInteraction::Click { surface: _, widget } => match widget {
+                WidgetId::WorkspaceSlot(idx) => {
+                    if guard.launcher.is_open_or_entering() {
+                        guard.launcher.close(motion, now);
+                        guard.sync_mapped_flags();
+                    }
+                    let _ = guard.compositor.focus_workspace(idx);
+                    let snap = guard.compositor.snapshot();
+                    let slots = guard.config.bar.vernier_slots;
+                    guard
+                        .w4_motion
+                        .observe_workspaces(&snap.workspaces, slots, motion, now);
+                    true
+                }
+                WidgetId::WorkspaceStep(delta) => {
+                    if guard.launcher.is_open_or_entering() {
+                        guard.launcher.close(motion, now);
+                        guard.sync_mapped_flags();
+                    }
+                    guard.step_workspace(delta, now)
+                }
+                WidgetId::DistroMenu => {
+                    guard.launcher.toggle(motion, now);
+                    guard.sync_mapped_flags();
+                    true
+                }
+                WidgetId::StatusCluster => {
+                    let _ = guard.toggle_surface("control");
+                    true
+                }
+                WidgetId::ClockTrigger => {
+                    let _ = guard.toggle_surface("inbox");
+                    true
+                }
+                WidgetId::Custom(ref name) if name == "tray" => {
+                    let _ = guard.toggle_surface("tray");
+                    true
+                }
+                WidgetId::NotifyDismiss(id) => {
+                    let changed = guard.notify.dismiss(id, now);
+                    guard.sync_mapped_flags();
+                    changed
+                }
+                WidgetId::NotifyAction(id, _act) => {
+                    let changed = guard.notify.dismiss(id, now);
+                    guard.sync_mapped_flags();
+                    changed
+                }
+                WidgetId::LauncherTab(tab_idx) => guard.launcher.set_tab(tab_idx),
+                WidgetId::LauncherItem(idx) => {
+                    let action = guard.launcher.activate_index(idx, motion, now);
+                    guard.execute_launcher_action(action);
+                    guard.sync_mapped_flags();
+                    true
+                }
+                _ => false,
+            },
             ShellInteraction::Scroll {
-                target: Some(WidgetId::WorkspaceSlot(_) | WidgetId::WorkspaceRail),
+                surface: SurfaceId::Bar,
+                target:
+                    Some(WidgetId::WorkspaceSlot(_) | WidgetId::WorkspaceRail | WidgetId::WorkspaceStep(_)),
                 delta_y,
             } => {
-                let snap = guard.compositor.snapshot();
-                if snap.workspaces.is_empty() {
-                    return false;
-                }
-                let cur_pos = snap
-                    .workspaces
-                    .iter()
-                    .position(|w| w.is_focused || w.is_active)
-                    .unwrap_or(0);
-                let next_pos = if delta_y > 0.0 {
-                    (cur_pos + 1).min(snap.workspaces.len() - 1)
+                let step = guard.w4_motion.consume_wheel_delta(delta_y, now);
+                if step != 0 {
+                    guard.step_workspace(step, now)
                 } else {
-                    cur_pos.saturating_sub(1)
-                };
-                let target_idx = snap.workspaces[next_pos].idx;
-                let _ = guard.compositor.focus_workspace(target_idx);
-                true
-            }
-            ShellInteraction::Click(WidgetId::StatusCluster) => {
-                let _ = guard.toggle_surface("control");
-                true
-            }
-            ShellInteraction::Click(WidgetId::ClockTrigger) => {
-                let _ = guard.toggle_surface("inbox");
-                true
-            }
-            ShellInteraction::Click(WidgetId::DistroMenu) => {
-                let _ = guard.toggle_surface("launcher");
-                true
-            }
-            ShellInteraction::Click(WidgetId::Custom(ref name)) if name == "tray" => {
-                let _ = guard.toggle_surface("tray");
-                true
+                    false
+                }
             }
             _ => false,
         }
+    }
+
+    fn on_key(&mut self, surface: &SurfaceId, event: ShellKeyEvent) -> bool {
+        if *surface != SurfaceId::Launcher {
+            return false;
+        }
+        let now = Instant::now();
+        let Ok(mut guard) = self.state.lock() else {
+            return false;
+        };
+        let motion = guard.motion_spec();
+        let (changed, action) = guard.launcher.on_key(event, motion, now);
+        if let Some(act) = action {
+            guard.execute_launcher_action(act);
+        }
+        guard.sync_mapped_flags();
+        changed
+    }
+
+    fn on_ime_done(&mut self, pending: PendingImeUpdate) -> bool {
+        let Ok(mut guard) = self.state.lock() else {
+            return false;
+        };
+        guard.launcher.on_ime_done(pending)
     }
 
     fn on_tick_or_wake(&mut self) -> bool {
@@ -565,11 +888,18 @@ fn handle_cli_connection(mut stream: UnixStream, state: Arc<Mutex<DaemonState>>)
                 },
                 CliRequest::FocusWorkspace { idx } => match guard.compositor.focus_workspace(idx) {
                     Ok(()) => {
+                        let now = Instant::now();
+                        let snap = guard.compositor.snapshot();
+                        let motion = guard.motion_spec();
+                        let slots = guard.config.bar.vernier_slots;
+                        guard
+                            .w4_motion
+                            .observe_workspaces(&snap.workspaces, slots, motion, now);
                         guard.notify_ui(WakeSignal::Redraw);
                         CliResponse::Ok {
                             message: format!("focused workspace {idx}"),
                             metrics: None,
-                            compositor: Some(guard.compositor.snapshot()),
+                            compositor: Some(snap),
                         }
                     }
                     Err(err) => CliResponse::Error {
@@ -649,6 +979,77 @@ fn handle_cli_connection(mut stream: UnixStream, state: Arc<Mutex<DaemonState>>)
                         CliResponse::Error {
                             message: format!("invalid bar edge '{edge}' (expected bottom|top|left)"),
                         }
+                    }
+                }
+                CliRequest::ShowOsd { kind, value, muted } => {
+                    let osd_kind = if kind.eq_ignore_ascii_case("brightness")
+                        || kind.eq_ignore_ascii_case("bri")
+                    {
+                        OsdKind::Brightness
+                    } else {
+                        OsdKind::Volume
+                    };
+                    let motion = guard.motion_spec();
+                    let dismiss_ms = guard.config.controls.osd_auto_dismiss_ms;
+                    guard
+                        .osd
+                        .show(osd_kind, value, muted, dismiss_ms, motion, Instant::now());
+                    guard.sync_mapped_flags();
+                    guard.notify_ui(WakeSignal::Redraw);
+                    CliResponse::Ok {
+                        message: format!("osd {:?} {}% (muted={})", osd_kind, value, muted),
+                        metrics: Some(guard.metrics()),
+                        compositor: None,
+                    }
+                }
+                CliRequest::NotifySend {
+                    app,
+                    title,
+                    body,
+                    urgency,
+                } => {
+                    let urg = match urgency.trim().to_ascii_lowercase().as_str() {
+                        "low" => NotifyUrgency::Low,
+                        "critical" => NotifyUrgency::Critical,
+                        _ => NotifyUrgency::Normal,
+                    };
+                    let id = guard.next_cli_notify_id.fetch_add(1, Ordering::Relaxed);
+                    let dismiss_ms = guard.config.controls.notify_auto_dismiss_ms;
+                    let max_vis = guard.config.controls.notify_max_visible;
+                    guard.notify.push(
+                        IncomingNotification {
+                            id,
+                            app_name: if app.trim().is_empty() {
+                                "SIGV".into()
+                            } else {
+                                app
+                            },
+                            summary: title,
+                            body,
+                            urgency: urg,
+                            actions: Vec::new(),
+                            expire_timeout_ms: -1,
+                        },
+                        dismiss_ms,
+                        max_vis,
+                        Instant::now(),
+                    );
+                    guard.sync_mapped_flags();
+                    guard.notify_ui(WakeSignal::Redraw);
+                    CliResponse::Ok {
+                        message: format!("notification #{id} queued"),
+                        metrics: Some(guard.metrics()),
+                        compositor: None,
+                    }
+                }
+                CliRequest::NotifyClear => {
+                    guard.notify.clear_all(Instant::now());
+                    guard.sync_mapped_flags();
+                    guard.notify_ui(WakeSignal::Redraw);
+                    CliResponse::Ok {
+                        message: "notifications cleared".into(),
+                        metrics: Some(guard.metrics()),
+                        compositor: None,
                     }
                 }
                 CliRequest::SetHelperVisibility {
@@ -819,20 +1220,43 @@ fn main() {
         wallpaper_tx: None,
         headless: !use_wayland,
         compositor,
-        idle_gate: ZeroIdleGate::default(),
         telemetry: Arc::clone(&telemetry),
         mapped_surfaces,
+        w4_motion: W4MotionState::default(),
+        osd: OsdController::default(),
+        notify: NotifyController::default(),
+        launcher: LauncherController::default(),
+        next_cli_notify_id: AtomicU32::new(1),
         helpers: BTreeMap::new(),
         shutdown: Arc::clone(&shutdown),
         wake_tx,
     }));
 
-    // Start single-decode async wallpaper + OKLCH chroma worker and enqueue initial load
     let wp_tx = spawn_wallpaper_worker(Arc::clone(&state), Arc::clone(&wallpaper_gen));
     if let Ok(mut guard) = state.lock() {
         guard.wallpaper_tx = Some(wp_tx);
         guard.sync_theme_and_wallpaper();
     }
+
+    // Serve live org.freedesktop.Notifications D-Bus daemon (zero-poll async-io reactor)
+    let notify_state = Arc::clone(&state);
+    spawn_notification_daemon(Arc::new(move |ev| {
+        if let Ok(mut guard) = notify_state.lock() {
+            let now = Instant::now();
+            match ev {
+                NotificationBusEvent::Received(item) => {
+                    let dismiss = guard.config.controls.notify_auto_dismiss_ms;
+                    let max_vis = guard.config.controls.notify_max_visible;
+                    guard.notify.push(item, dismiss, max_vis, now);
+                }
+                NotificationBusEvent::Closed(id) => {
+                    guard.notify.dismiss(id, now);
+                }
+            }
+            guard.sync_mapped_flags();
+            guard.notify_ui(WakeSignal::Redraw);
+        }
+    }));
 
     eprintln!(
         "[sigv-daemon] ready (wayland={}, config={}, runtime={})",
@@ -841,7 +1265,6 @@ fn main() {
         rt_dir.display()
     );
 
-    // Zero-poll Linux inotify config hot-reload thread
     if let Ok(mut watcher) = ConfigWatcher::new(&cfg_dir) {
         let cfg_state = Arc::clone(&state);
         let watch_dir = cfg_dir.clone();
@@ -852,7 +1275,6 @@ fn main() {
                     match SigvConfig::load_from_dir(&watch_dir) {
                         Ok(new_cfg) => {
                             if let Ok(mut guard) = cfg_state.lock() {
-                                // Avoid redundant reloads triggered by our own atomic save
                                 if guard.config == new_cfg {
                                     continue;
                                 }

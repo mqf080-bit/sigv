@@ -1,7 +1,9 @@
 //! SIGV system telemetry & bus domain models.
 //!
-//! M0 defines the UI-agnostic state snapshots shared across `sigv-daemon` and `sigv-settings`.
-//! M3/M4 wire live `zbus` D-Bus monitors, PipeWire audio/FFT, Zero-Poll `/proc`, and `xdg-desktop-portal`.
+//! M3 activates the live `org.freedesktop.Notifications` D-Bus daemon (`zbus 5` + `async-io`).
+//! M4 wires MPRIS2, SNI Tray, NetworkManager, BlueZ, UPower, PipeWire FFT, and Zero-Poll `/proc`.
+
+pub mod notifications;
 
 use serde::{Deserialize, Serialize};
 

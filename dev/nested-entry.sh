@@ -5,6 +5,10 @@
 
 set -euo pipefail
 
+# Isolate nested Wayland apps from host KDE X11/D-Bus fcitx env hooks that do not exist on this
+# private dbus-run-session (native Wayland zwp_text_input_v3 needs none of these).
+unset GTK_IM_MODULE QT_IM_MODULE XMODIFIERS SDL_IM_MODULE GLFW_IM_MODULE
+
 : "${SIGV_DEV_ROOT:?SIGV_DEV_ROOT must be set by run-nested-niri.sh}"
 : "${SIGV_DAEMON_BIN:?SIGV_DAEMON_BIN must be set by run-nested-niri.sh}"
 

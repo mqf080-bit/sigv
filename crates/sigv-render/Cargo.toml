@@ -24,6 +24,7 @@ smithay-client-toolkit.workspace = true
 taffy.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
+unicode-segmentation.workspace = true
 wayland-client.workspace = true
 wayland-protocols.workspace = true
 wayland-protocols-wlr.workspace = true

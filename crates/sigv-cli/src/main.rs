@@ -52,6 +52,16 @@ enum Command {
         #[command(subcommand)]
         action: BarAction,
     },
+    /// Trigger the 48px recessed OSD meter prism (vol | bri).
+    Osd {
+        #[command(subcommand)]
+        action: OsdAction,
+    },
+    /// Send or clear desktop notifications on sigv-notify.
+    Notify {
+        #[command(subcommand)]
+        action: NotifyAction,
+    },
     /// Send a visibility/occlusion guard event to a connected Python helper.
     HelperVisibility {
         id: String,
@@ -111,6 +121,34 @@ enum ThemeAction {
 enum BarAction {
     /// Set bar edge placement (bottom | top | left).
     Edge { value: String },
+}
+
+#[derive(Debug, Subcommand)]
+enum OsdAction {
+    /// Show volume OSD (`0..=150`, `>90` triggers Overdrive alarm).
+    Vol {
+        value: u32,
+        #[arg(long)]
+        muted: bool,
+    },
+    /// Show display brightness OSD (`0..=100`).
+    Bri { value: u32 },
+}
+
+#[derive(Debug, Subcommand)]
+enum NotifyAction {
+    /// Push a notification card onto sigv-notify stack.
+    Send {
+        title: String,
+        #[arg(default_value = "")]
+        body: String,
+        #[arg(long, default_value = "normal")]
+        urgency: String,
+        #[arg(long, default_value = "SIGV")]
+        app: String,
+    },
+    /// Clear all active notification cards.
+    Clear,
 }
 
 fn send_request(sock: &Path, req: &CliRequest) -> Result<CliResponse, String> {
@@ -302,6 +340,32 @@ fn main() {
         },
         Command::Bar { action } => match action {
             BarAction::Edge { value } => CliRequest::SetBarEdge { edge: value },
+        },
+        Command::Osd { action } => match action {
+            OsdAction::Vol { value, muted } => CliRequest::ShowOsd {
+                kind: "volume".into(),
+                value,
+                muted,
+            },
+            OsdAction::Bri { value } => CliRequest::ShowOsd {
+                kind: "brightness".into(),
+                value: value.min(100),
+                muted: false,
+            },
+        },
+        Command::Notify { action } => match action {
+            NotifyAction::Send {
+                title,
+                body,
+                urgency,
+                app,
+            } => CliRequest::NotifySend {
+                app,
+                title,
+                body,
+                urgency,
+            },
+            NotifyAction::Clear => CliRequest::NotifyClear,
         },
         Command::HelperVisibility {
             id,

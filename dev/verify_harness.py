@@ -169,6 +169,52 @@ def main() -> int:
         assert "sigv-control" in toggled_on["metrics"]["mapped_surfaces"]
         toggled_off = run_cli(sigv_bin, rt_dir, "toggle", "control")
         assert "sigv-control" not in toggled_off["metrics"]["mapped_surfaces"]
+
+        # Verify M3 transient surfaces: OSD overdrive, D-Bus Notify, CLI Notify send/clear, Launcher toggle, Theme switch
+        assert wait_for(
+            lambda: bus.call_sync(
+                "org.freedesktop.DBus",
+                "/org/freedesktop/DBus",
+                "org.freedesktop.DBus",
+                "NameHasOwner",
+                GLib.Variant("(s)", ("org.freedesktop.Notifications",)),
+                None,
+                Gio.DBusCallFlags.NONE,
+                1000,
+                None,
+            ).unpack()[0]
+        ), "sigv-daemon did not acquire org.freedesktop.Notifications on private D-Bus"
+
+        subprocess.run(
+            [mock_py, str(repo / "dev/sigv-dev.py"), "emit", "notify", "critical", "D-Bus Alert", "Real zbus path"],
+            check=True,
+            stdout=subprocess.DEVNULL,
+        )
+        assert wait_for(
+            lambda: "sigv-notify" in run_cli(sigv_bin, rt_dir, "metrics")["metrics"]["mapped_surfaces"]
+        ), "sigv-daemon did not map sigv-notify from real D-Bus org.freedesktop.Notifications"
+        run_cli(sigv_bin, rt_dir, "notify", "clear")
+
+        osd_res = run_cli(sigv_bin, rt_dir, "osd", "vol", "94")
+        assert "sigv-osd" in osd_res["metrics"]["mapped_surfaces"], osd_res
+        ntf_res = run_cli(
+            sigv_bin,
+            rt_dir,
+            "notify",
+            "send",
+            "Battery Low",
+            "8% remaining",
+            "--urgency",
+            "critical",
+        )
+        assert "sigv-notify" in ntf_res["metrics"]["mapped_surfaces"], ntf_res
+        run_cli(sigv_bin, rt_dir, "notify", "clear")
+        ln_on = run_cli(sigv_bin, rt_dir, "toggle", "launcher")
+        assert "sigv-launcher" in ln_on["metrics"]["mapped_surfaces"], ln_on
+        run_cli(sigv_bin, rt_dir, "toggle", "launcher")
+        run_cli(sigv_bin, rt_dir, "theme", "polarity", "light")
+        run_cli(sigv_bin, rt_dir, "theme", "polarity", "dark")
+
         assert run_cli(sigv_bin, rt_dir, "reload")["message"] == "config reloaded"
 
         # Verify standalone M1 CLI utilities (motion-export, config-diff, optional chroma)
@@ -233,6 +279,7 @@ def main() -> int:
         print("[PASS] 3/4 Python helpers/.venv JSON-Lines contract & occlusion sleep guard")
 
         # 5. Zero-Idle rest assertion + clean shutdown
+        time.sleep(0.25)
         m_before = run_cli(sigv_bin, rt_dir, "metrics")["metrics"]
         time.sleep(0.5)
         m_after = run_cli(sigv_bin, rt_dir, "metrics")["metrics"]

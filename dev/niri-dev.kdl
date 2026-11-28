@@ -53,7 +53,8 @@ binds {
     Mod+T { spawn-sh "command -v kitty >/dev/null && exec kitty || command -v alacritty >/dev/null && exec alacritty || exec konsole"; }
 
     // SIGV shell quick toggles (uses SIGV_BIN + SIGV_RUNTIME_DIR exported by dev/run-nested-niri.sh)
-    Mod+Space { spawn-sh "${SIGV_BIN:-sigv} toggle launcher"; }
+    // NOTE: Use Mod+D (Alt+D) instead of Mod+Space so KDE KRunner does not intercept it.
+    Mod+D     { spawn-sh "${SIGV_BIN:-sigv} toggle launcher"; }
     Mod+C     { spawn-sh "${SIGV_BIN:-sigv} toggle control"; }
     Mod+N     { spawn-sh "${SIGV_BIN:-sigv} toggle inbox"; }
     Mod+M     { spawn-sh "${SIGV_BIN:-sigv} toggle media"; }

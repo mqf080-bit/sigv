@@ -4,6 +4,7 @@
 pub mod atlas;
 pub mod gpu;
 pub mod layout;
+pub mod text_input;
 pub mod wallpaper;
 pub mod wayland;
 
@@ -11,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use sigv_config::BarEdge;
 
 /// The 8 locked `wlr-layer-shell` surfaces plus extensible `sigv-widget-*` surfaces.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum SurfaceId {
     Bar,

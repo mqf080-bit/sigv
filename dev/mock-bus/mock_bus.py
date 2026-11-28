@@ -168,8 +168,9 @@ CONTROL_XML = """
 
 
 class MockBusCluster:
-    def __init__(self, bus: Gio.DBusConnection) -> None:
+    def __init__(self, bus: Gio.DBusConnection, own_notifications: bool = False) -> None:
         self.bus = bus
+        self.own_notifications = own_notifications
         self.state: dict[str, Any] = {
             "media": {"track_index": 0, "status": "Playing", "position_us": 42_000_000},
             "battery": {"percentage": 76.0, "charging": False, "time_to_empty": 14_400},
@@ -215,7 +216,8 @@ class MockBusCluster:
         reg(NM_XML, "/org/freedesktop/NetworkManager", None, self._nm_get, self._nm_set)
         reg(BLUEZ_ADAPTER_XML, "/org/bluez/hci0", None, self._bluez_get, self._bluez_set)
         reg(SNI_WATCHER_XML, "/StatusNotifierWatcher", None, self._sni_get)
-        reg(NOTIFICATIONS_XML, "/org/freedesktop/Notifications", self._notify_call, None)
+        if self.own_notifications:
+            reg(NOTIFICATIONS_XML, "/org/freedesktop/Notifications", self._notify_call, None)
         reg(CONTROL_XML, "/dev/sigv/MockControl", self._control_call, None)
 
         bus_names = [
@@ -224,9 +226,10 @@ class MockBusCluster:
             "org.freedesktop.NetworkManager",
             "org.bluez",
             "org.kde.StatusNotifierWatcher",
-            "org.freedesktop.Notifications",
             "dev.sigv.MockControl",
         ]
+        if self.own_notifications:
+            bus_names.append("org.freedesktop.Notifications")
         for name in bus_names:
             owner_id = Gio.bus_own_name_on_connection(
                 self.bus, name, Gio.BusNameOwnerFlags.NONE, None, None
@@ -415,6 +418,34 @@ class MockBusCluster:
             urg = urg_map.get(urgency_str.lower(), 1)
             nid = self._next_notify_id
             self._next_notify_id += 1
+            if not self.own_notifications:
+                try:
+                    res = self.bus.call_sync(
+                        "org.freedesktop.Notifications",
+                        "/org/freedesktop/Notifications",
+                        "org.freedesktop.Notifications",
+                        "Notify",
+                        GLib.Variant(
+                            "(susssasa{sv}i)",
+                            (
+                                "sigv-dev",
+                                0,
+                                "",
+                                title,
+                                body,
+                                [],
+                                {"urgency": GLib.Variant("y", urg)},
+                                -1,
+                            ),
+                        ),
+                        None,
+                        Gio.DBusCallFlags.NO_AUTO_START,
+                        1000,
+                        None,
+                    )
+                    (nid,) = res.unpack()
+                except Exception:
+                    pass
             self.state["notifications"].append(
                 {"id": nid, "app": "sigv-dev", "summary": title, "body": body, "urgency": urg}
             )
@@ -432,10 +463,14 @@ def main() -> int:
         )
         return 2
 
+    own_notifications = "--own-notifications" in sys.argv[1:]
     bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
-    cluster = MockBusCluster(bus)
+    cluster = MockBusCluster(bus, own_notifications=own_notifications)
     cluster.register_all()
-    print("[sigv-mock-bus] ready on private session bus", flush=True)
+    print(
+        f"[sigv-mock-bus] ready on private session bus (own_notifications={own_notifications})",
+        flush=True,
+    )
 
     loop = GLib.MainLoop()
 

@@ -468,6 +468,22 @@ pub enum CliRequest {
         wallpaper: Option<String>,
     },
     SetBarEdge { edge: String },
+    ShowOsd {
+        kind: String,
+        value: u32,
+        #[serde(default)]
+        muted: bool,
+    },
+    NotifySend {
+        #[serde(default)]
+        app: String,
+        title: String,
+        #[serde(default)]
+        body: String,
+        #[serde(default)]
+        urgency: String,
+    },
+    NotifyClear,
     SetHelperVisibility { id: String, visible: bool, occluded: bool },
     Reload,
     Shutdown,

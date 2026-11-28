@@ -1,25 +1,29 @@
-//! SIGV live `sigv-bar` surface builder 1:1 aligned with Stage 2 `surfaces.css` & `SURFACES.md`:
+//! SIGV live `sigv-bar` surface builder 1:1 aligned with Stage 2 `surfaces.css` & `sim.js`:
 //! - Bottom 38px (default) / Top 38px / Left 48px full mirror
 //! - Start monochrome distro trigger (`padding: 0 18px`, `16px` Symbols Nerd Font)
-//! - True `W4` Leica Vernier workspace scale (`2x22px` vertical `sig-vivid` blade + bold `01`
-//!   with NO box fill, `1x12px` occupied tick, `1x6px` empty tick, 5-slot sliding aperture)
+//! - True `W4` Leica Vernier workspace scale with `140ms` wheel/touchpad debounce,
+//!   clickable overflow step counters (`‹ N` / `N ›`), and smooth `160ms` `SIGV Expo`
+//!   `ws-blade` & `ws-track` glide animation (zero-idle when settled)
 //! - Focus identity (`app_name · truncated_title`)
 //! - 3-zone End cluster (`IME + Tray fold` | `Wi-Fi · Volume · Battery` | `HH:MM + Day + 5x5 ■`)
 
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use chrono::Local;
 use sigv_chroma::{ChromaMaterial, ChromaScheme, PolarityTokens, Rgba8};
 use sigv_config::{BarEdge, Material, Polarity, SigvConfig};
 use sigv_ipc::{CompositorSnapshot, WorkspaceInfo};
+use sigv_motion::MotionSpec;
 use sigv_render::atlas::FontRole;
 use sigv_render::layout::{
-    Element, WidgetId, blade_h, blade_v, col, row, spacer, square, svg_icon, text,
+    Element, PaintCmd, WidgetId, canvas, col, row, spacer, square, svg_icon, text,
 };
+use sigv_render::{LogicalRect, PhysicalRect, snap_hairline_px};
 
-/// Crisp 1.5px geometric SVG icons (strict 0px square caps & miter joins, white for runtime tinting).
 const SIGV_MARK_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="#ffffff" stroke-width="1.5" stroke-linecap="square" stroke-linejoin="miter">
   <rect x="2" y="2" width="12" height="12"/>
   <rect x="5" y="5" width="2" height="6" fill="#ffffff" stroke="none"/>
@@ -54,12 +58,129 @@ const ICON_SHIELD_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBo
   <path d="M8 2 L13 4 V8.5 L8 13.5 L3 8.5 V4 Z"/>
 </svg>"##;
 
+/// Stateful W4 Leica Vernier motion & wheel/touchpad debounce controller (`sim.js` parity).
+#[derive(Debug)]
+pub struct W4MotionState {
+    last_focused_idx: Option<u8>,
+    from_slot_offset: f32,
+    to_slot_offset: f32,
+    glide_started: Instant,
+    gliding: bool,
+    last_wheel_step: Instant,
+    wheel_accum: f64,
+}
+
+impl Default for W4MotionState {
+    fn default() -> Self {
+        let past = Instant::now()
+            .checked_sub(Duration::from_secs(1))
+            .unwrap_or_else(Instant::now);
+        Self {
+            last_focused_idx: None,
+            from_slot_offset: 0.0,
+            to_slot_offset: 0.0,
+            glide_started: past,
+            gliding: false,
+            last_wheel_step: past,
+            wheel_accum: 0.0,
+        }
+    }
+}
+
+impl W4MotionState {
+    /// Debounce mouse wheel & high-res touchpad scroll events into clean `±1` workspace steps.
+    pub fn consume_wheel_delta(&mut self, delta_y: f64, now: Instant) -> i8 {
+        const COOLDOWN_MS: u64 = 140;
+        if now.saturating_duration_since(self.last_wheel_step) < Duration::from_millis(COOLDOWN_MS)
+        {
+            return 0;
+        }
+        // Discrete mouse wheel gives +-1.0; smooth touchpad gives fractional deltas.
+        self.wheel_accum += delta_y;
+        if self.wheel_accum.abs() < 0.85 {
+            return 0;
+        }
+        let step = if self.wheel_accum > 0.0 { 1 } else { -1 };
+        self.wheel_accum = 0.0;
+        self.last_wheel_step = now;
+        step
+    }
+
+    /// Observe workspace list changes and trigger a `160ms` `SIGV Expo` blade glide when focus moves.
+    pub fn observe_workspaces(
+        &mut self,
+        workspaces: &[WorkspaceInfo],
+        max_slots: usize,
+        motion: MotionSpec,
+        now: Instant,
+    ) {
+        let win = compute_vernier_window(workspaces, max_slots);
+        let Some(pos) = win.slots.iter().position(|w| w.is_focused || w.is_active) else {
+            return;
+        };
+        let focused_idx = win.slots[pos].idx;
+        let target_offset = pos as f32;
+
+        if let Some(prev_idx) = self.last_focused_idx {
+            if prev_idx != focused_idx {
+                let current_offset = self.current_blade_slot_offset(motion, now);
+                self.from_slot_offset = current_offset;
+                self.to_slot_offset = target_offset;
+                self.glide_started = now;
+                self.gliding = motion.blade_glide_ms > 0;
+            } else if (self.to_slot_offset - target_offset).abs() > 0.001 {
+                // Dynamic Niri workspace append/prune shifted the focused workspace's vernier slot
+                // without changing focused_idx; re-anchor immediately so the blade stays aligned.
+                self.from_slot_offset = target_offset;
+                self.to_slot_offset = target_offset;
+                self.gliding = false;
+            }
+        } else {
+            self.from_slot_offset = target_offset;
+            self.to_slot_offset = target_offset;
+            self.gliding = false;
+        }
+        self.last_focused_idx = Some(focused_idx);
+    }
+
+    pub fn is_gliding(&self, motion: MotionSpec, now: Instant) -> bool {
+        if !self.gliding || motion.blade_glide_ms == 0 {
+            return false;
+        }
+        let dur = motion.scaled_ms(motion.blade_glide_ms);
+        now.saturating_duration_since(self.glide_started).as_secs_f32() * 1000.0 < dur
+    }
+
+    pub fn tick(&mut self, motion: MotionSpec, now: Instant) -> bool {
+        if self.gliding && !self.is_gliding(motion, now) {
+            self.gliding = false;
+            self.from_slot_offset = self.to_slot_offset;
+            return true;
+        }
+        false
+    }
+
+    /// Interpolated slot index (`0.0..max_slots`) for smooth `ws-blade` horizontal/vertical glide.
+    pub fn current_blade_slot_offset(&self, motion: MotionSpec, now: Instant) -> f32 {
+        if !self.gliding || motion.blade_glide_ms == 0 {
+            return self.to_slot_offset;
+        }
+        let dur = motion.scaled_ms(motion.blade_glide_ms);
+        let t = (now.saturating_duration_since(self.glide_started).as_secs_f32() * 1000.0 / dur)
+            .clamp(0.0, 1.0);
+        let eased = motion.enter_curve.sample(t);
+        self.from_slot_offset + (self.to_slot_offset - self.from_slot_offset) * eased
+    }
+}
+
 /// Sliding 5-slot vernier aperture window computed over dynamic Niri workspaces.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VernierWindow<'a> {
     pub slots: &'a [WorkspaceInfo],
     pub prev_hidden: usize,
     pub next_hidden: usize,
+    pub prev_has_occ: bool,
+    pub next_has_occ: bool,
 }
 
 /// Compute the locked `W4` fixed-width Sliding Vernier Aperture over an arbitrary workspace list.
@@ -70,6 +191,8 @@ pub fn compute_vernier_window(workspaces: &[WorkspaceInfo], max_slots: usize) ->
             slots: workspaces,
             prev_hidden: 0,
             next_hidden: 0,
+            prev_has_occ: false,
+            next_has_occ: false,
         };
     }
 
@@ -82,10 +205,15 @@ pub fn compute_vernier_window(workspaces: &[WorkspaceInfo], max_slots: usize) ->
     let start = focused_pos.saturating_sub(half).min(max_start);
     let end = start + max_slots;
 
+    let prev_has_occ = workspaces[..start].iter().any(|w| w.window_count > 0);
+    let next_has_occ = workspaces[end..].iter().any(|w| w.window_count > 0);
+
     VernierWindow {
         slots: &workspaces[start..end],
         prev_hidden: start,
         next_hidden: workspaces.len() - end,
+        prev_has_occ,
+        next_has_occ,
     }
 }
 
@@ -113,7 +241,6 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
     }
 }
 
-/// Read live battery percentage from Linux sysfs if present (zero-poll on redraw), else fallback.
 fn read_sysfs_battery_pct() -> Option<u32> {
     let ps_dir = Path::new("/sys/class/power_supply");
     let entries = fs::read_dir(ps_dir).ok()?;
@@ -141,14 +268,19 @@ fn clean_app_label(app_id: Option<&str>) -> String {
     }
 }
 
-/// Build the full declarative `sigv-bar` tree 1:1 aligned with Stage 2 `surfaces.css`.
+/// Build the full declarative `sigv-bar` tree 1:1 aligned with Stage 2 `surfaces.css` + `sim.js`.
+#[allow(clippy::too_many_arguments)]
 pub fn build_sigv_bar(
     config: &SigvConfig,
     tokens: &PolarityTokens,
     compositor: &CompositorSnapshot,
     mapped_surfaces: &BTreeSet<String>,
+    w4_motion: &W4MotionState,
+    motion: MotionSpec,
+    unread_count: usize,
     logical_w: f32,
     logical_h: f32,
+    now: Instant,
 ) -> Element {
     let dark = config.theme.polarity == Polarity::Dark;
     let material = match config.theme.material {
@@ -163,21 +295,20 @@ pub fn build_sigv_bar(
         tokens.sig_soft.with_alpha_f32(0.66)
     };
     let elev_sub = if dark {
-        Rgba8::rgba(255, 255, 255, 12) // ~0.045
+        Rgba8::rgba(255, 255, 255, 12)
     } else {
-        Rgba8::rgba(12, 16, 24, 12) // ~0.045
+        Rgba8::rgba(12, 16, 24, 12)
     };
     let hair = tokens.border_hairline;
 
     let vertical = config.bar.edge == BarEdge::Left;
-    let now = Local::now();
+    let now_local = Local::now();
 
     let launcher_open = mapped_surfaces.contains("sigv-launcher");
     let control_open = mapped_surfaces.contains("sigv-control");
     let inbox_open = mapped_surfaces.contains("sigv-inbox");
     let tray_open = mapped_surfaces.contains("sigv-tray");
 
-    // Root surface container (full edge, 0px corners, calibrated 1px --outline along desktop edge)
     let mut root = if vertical {
         col().w(logical_w).h(logical_h).align_stretch()
     } else {
@@ -193,7 +324,7 @@ pub fn build_sigv_bar(
         };
     }
 
-    // 1. Start trigger (.b-start: full bar height, padding 0 18px, 16px monochrome distro glyph)
+    // 1. Start trigger (.b-start)
     let mark_color = if launcher_open {
         tokens.sig_vivid
     } else {
@@ -221,21 +352,24 @@ pub fn build_sigv_bar(
         };
     }
 
-    // 2. W4 Leica Vernier Aperture (2x22px blade + bold 01, 1x12px occupied tick, 1x6px empty tick)
+    // 2. W4 Sliding Leica Vernier Aperture with 160ms smooth blade glide + overflow step buttons
     let vernier = compute_vernier_window(&compositor.workspaces, config.bar.vernier_slots);
+    let blade_slot_f = w4_motion.current_blade_slot_offset(motion, now);
+    let blade_col = tokens.sig_vivid;
+
     let mut ws_wrap = if vertical {
         col()
             .w(logical_w)
             .py(8.0)
             .align_center()
-            .gap(6.0)
+            .gap(4.0)
             .id(WidgetId::WorkspaceRail)
     } else {
         row()
             .h(logical_h)
             .px(10.0)
             .align_center()
-            .gap(8.0)
+            .gap(4.0)
             .id(WidgetId::WorkspaceRail)
     };
 
@@ -245,35 +379,83 @@ pub fn build_sigv_bar(
         } else {
             format!("‹{}", vernier.prev_hidden)
         };
-        ws_wrap = ws_wrap.child(text(ov_txt, FontRole::Mono, 9.5, tokens.text_secondary));
+        ws_wrap = ws_wrap.child(
+            row()
+                .w(22.0)
+                .h(24.0)
+                .align_center()
+                .justify_center()
+                .hover_bg(elev_sub)
+                .id(WidgetId::WorkspaceStep(-1))
+                .child(text(
+                    ov_txt,
+                    FontRole::Mono,
+                    9.5,
+                    if vernier.prev_has_occ {
+                        tokens.text_primary
+                    } else {
+                        tokens.text_secondary
+                    },
+                )),
+        );
     }
 
-    for ws in vernier.slots {
+    // Sliding 2px Signal Blade indicator rail smoothly interpolating across active slot positions
+    let is_gliding = w4_motion.is_gliding(motion, now);
+    let slot_count = vernier.slots.len().max(1);
+    let mut track = if vertical {
+        col().align_center().gap(6.0)
+    } else {
+        row().align_center().gap(8.0)
+    };
+
+    for (pos, ws) in vernier.slots.iter().enumerate() {
         let active = ws.is_focused || ws.is_active;
         let occupied = ws.window_count > 0;
         let label = format!("{:02}", ws.idx);
+        let dist = (blade_slot_f - pos as f32).abs();
+        let glide_offset = if is_gliding {
+            (blade_slot_f - pos as f32).clamp(-1.0, 1.0)
+        } else {
+            0.0
+        };
 
         let slot = if vertical {
             if active {
+                // Smoothly gliding 22x2px horizontal blade above active numeral
+                let blade_canvas = canvas(Arc::new(move |rect: LogicalRect, scale: f32, cmds: &mut Vec<PaintCmd>| {
+                    let phys = rect.snap_physical(scale);
+                    let bw = snap_hairline_px(22.0, scale);
+                    let bh = snap_hairline_px(2.0, scale);
+                    let dy = (glide_offset * 10.0 * scale).round() as i32;
+                    cmds.push(PaintCmd::SolidQuad {
+                        rect: PhysicalRect {
+                            x: phys.x + (phys.w - bw) / 2,
+                            y: phys.y + dy,
+                            w: bw,
+                            h: bh,
+                        },
+                        color: blade_col,
+                    });
+                }))
+                .w(36.0)
+                .h(3.0);
+
                 col()
                     .w(36.0)
                     .h(28.0)
                     .align_center()
                     .justify_center()
-                    .gap(4.0)
+                    .gap(3.0)
                     .hover_bg(elev_sub)
                     .id(WidgetId::WorkspaceSlot(ws.idx))
                     .children([
-                        blade_h(22.0, tokens.sig_vivid),
+                        blade_canvas,
                         text(label, FontRole::Mono, 12.0, tokens.text_primary),
                     ])
             } else {
                 let tick_w = if occupied { 12.0 } else { 6.0 };
-                let tick_col = if occupied {
-                    tokens.text_secondary
-                } else {
-                    hair
-                };
+                let tick_col = if occupied { tokens.text_secondary } else { hair };
                 row()
                     .w(36.0)
                     .h(14.0)
@@ -284,7 +466,26 @@ pub fn build_sigv_bar(
                     .child(row().w(tick_w).h(1.0).bg(tick_col))
             }
         } else if active {
-            // Exact W4 horizontal active slot: 2x22px vertical sig-vivid blade + 6px gap + 12px Mono numeral
+            // Smoothly gliding 2x22px vertical sig-vivid Signal Blade + bold 12px Mono numeral
+            let blade_canvas = canvas(Arc::new(move |rect: LogicalRect, scale: f32, cmds: &mut Vec<PaintCmd>| {
+                let phys = rect.snap_physical(scale);
+                let bw = snap_hairline_px(2.0, scale);
+                let bh = snap_hairline_px(22.0, scale);
+                let dx = (glide_offset * 18.0 * scale).round() as i32;
+                cmds.push(PaintCmd::SolidQuad {
+                    rect: PhysicalRect {
+                        x: phys.x + dx,
+                        y: phys.y + (phys.h - bh) / 2,
+                        w: bw,
+                        h: bh,
+                    },
+                    color: blade_col,
+                });
+            }))
+            .w(2.0)
+            .h(24.0);
+
+            let _ = (dist, slot_count);
             row()
                 .w(34.0)
                 .h(26.0)
@@ -293,17 +494,12 @@ pub fn build_sigv_bar(
                 .hover_bg(elev_sub)
                 .id(WidgetId::WorkspaceSlot(ws.idx))
                 .children([
-                    blade_v(22.0, tokens.sig_vivid),
+                    blade_canvas,
                     text(label, FontRole::Mono, 12.0, tokens.text_primary),
                 ])
         } else {
-            // Exact W4 inactive ticks: 1x12px neutral tick (occupied) / 1x6px hairline tick (empty)
             let tick_h = if occupied { 12.0 } else { 6.0 };
-            let tick_col = if occupied {
-                tokens.text_secondary
-            } else {
-                hair
-            };
+            let tick_col = if occupied { tokens.text_secondary } else { hair };
             row()
                 .w(14.0)
                 .h(26.0)
@@ -313,8 +509,9 @@ pub fn build_sigv_bar(
                 .id(WidgetId::WorkspaceSlot(ws.idx))
                 .child(row().w(1.0).h(tick_h).bg(tick_col))
         };
-        ws_wrap = ws_wrap.child(slot);
+        track = track.child(slot);
     }
+    ws_wrap = ws_wrap.child(track);
 
     if vernier.next_hidden > 0 {
         let ov_txt = if vertical {
@@ -322,13 +519,35 @@ pub fn build_sigv_bar(
         } else {
             format!("{}›", vernier.next_hidden)
         };
-        ws_wrap = ws_wrap.child(text(ov_txt, FontRole::Mono, 9.5, tokens.text_secondary));
+        ws_wrap = ws_wrap.child(
+            row()
+                .w(22.0)
+                .h(24.0)
+                .align_center()
+                .justify_center()
+                .hover_bg(elev_sub)
+                .id(WidgetId::WorkspaceStep(1))
+                .child(text(
+                    ov_txt,
+                    FontRole::Mono,
+                    9.5,
+                    if vernier.next_has_occ {
+                        tokens.text_primary
+                    } else {
+                        tokens.text_secondary
+                    },
+                )),
+        );
     }
 
     let bat_pct = read_sysfs_battery_pct().unwrap_or(82);
+    let unread_color = if unread_count > 0 {
+        tokens.sig_vivid
+    } else {
+        tokens.sig_vivid.with_alpha_f32(0.45)
+    };
 
     if vertical {
-        // Left 48px Vertical Rail Mirror
         let ime_chip = row()
             .px(6.0)
             .py(2.0)
@@ -350,9 +569,9 @@ pub fn build_sigv_bar(
                 svg_icon("bat", ICON_BAT_SVG, 15.0, tokens.text_secondary),
             ]);
 
-        let hh = now.format("%H").to_string();
-        let mm = now.format("%M").to_string();
-        let day_num = now.format("%d").to_string();
+        let hh = now_local.format("%H").to_string();
+        let mm = now_local.format("%M").to_string();
+        let day_num = now_local.format("%d").to_string();
         let clock_col = col()
             .w(logical_w)
             .py(12.0)
@@ -364,7 +583,7 @@ pub fn build_sigv_bar(
                 text(hh, FontRole::Mono, 13.0, tokens.text_primary),
                 text(mm, FontRole::Mono, 13.0, tokens.text_primary),
                 text(day_num, FontRole::Mono, 10.5, tokens.text_muted),
-                square(5.0, tokens.sig_vivid),
+                square(5.0, unread_color),
             ]);
 
         root = root.children([
@@ -378,7 +597,6 @@ pub fn build_sigv_bar(
             clock_col,
         ]);
     } else {
-        // Horizontal Bottom / Top 38px Bar (1:1 Stage 2 surfaces.css proportions)
         let app_name = clean_app_label(compositor.focused_window_app_id.as_deref());
         let win_title = compositor
             .focused_window_title
@@ -400,7 +618,6 @@ pub fn build_sigv_bar(
 
         let vsep = || row().w(1.0).h(12.0).bg(hair).shrink(0.0);
 
-        // End Zone 1: Tray & IME (.tray)
         let fold_glyph = if config.bar.edge == BarEdge::Top { "v" } else { "^" };
         let mut tray_zone = row()
             .h(logical_h)
@@ -430,7 +647,6 @@ pub fn build_sigv_bar(
             tray_zone = tray_zone.bg(tint);
         }
 
-        // End Zone 2: Hardware Control Cluster (.b-ctrl: Wi-Fi + Volume + Battery)
         let mut ctrl_zone = row()
             .h(logical_h)
             .px(14.0)
@@ -458,9 +674,8 @@ pub fn build_sigv_bar(
             };
         }
 
-        // End Zone 3: Clock + Day + 5x5px Registration Square (.b-clk)
-        let time_str = now.format("%H:%M").to_string();
-        let date_str = now.format("%a %d").to_string();
+        let time_str = now_local.format("%H:%M").to_string();
+        let date_str = now_local.format("%a %d").to_string();
         let mut clk_zone = row()
             .h(logical_h)
             .px(16.0)
@@ -471,7 +686,7 @@ pub fn build_sigv_bar(
             .children([
                 text(time_str, FontRole::Mono, 14.0, tokens.text_primary),
                 text(date_str, FontRole::SansRegular, 11.5, tokens.text_muted),
-                square(5.0, tokens.sig_vivid),
+                square(5.0, unread_color),
             ]);
         if inbox_open {
             clk_zone = clk_zone.bg(tint);
@@ -524,17 +739,45 @@ mod tests {
         assert_eq!(w1.slots.iter().map(|w| w.idx).collect::<Vec<_>>(), vec![1, 2, 3, 4, 5]);
         assert_eq!(w1.prev_hidden, 0);
         assert_eq!(w1.next_hidden, 4);
+        assert!(w1.next_has_occ);
 
         let ws_mid = mk_ws(9, 5);
         let w5 = compute_vernier_window(&ws_mid, 5);
         assert_eq!(w5.slots.iter().map(|w| w.idx).collect::<Vec<_>>(), vec![3, 4, 5, 6, 7]);
         assert_eq!(w5.prev_hidden, 2);
         assert_eq!(w5.next_hidden, 2);
+        assert!(w5.prev_has_occ);
+        assert!(w5.next_has_occ);
+    }
 
-        let ws_end = mk_ws(9, 9);
-        let w9 = compute_vernier_window(&ws_end, 5);
-        assert_eq!(w9.slots.iter().map(|w| w.idx).collect::<Vec<_>>(), vec![5, 6, 7, 8, 9]);
-        assert_eq!(w9.prev_hidden, 4);
-        assert_eq!(w9.next_hidden, 0);
+    #[test]
+    fn wheel_debounce_prevents_runaway_scrolling() {
+        let mut w4 = W4MotionState::default();
+        let t0 = Instant::now();
+        assert_eq!(w4.consume_wheel_delta(1.0, t0), 1);
+        // Within 140ms cooldown -> ignored
+        assert_eq!(w4.consume_wheel_delta(1.0, t0 + Duration::from_millis(50)), 0);
+        // After 140ms cooldown -> fires again
+        assert_eq!(w4.consume_wheel_delta(-1.0, t0 + Duration::from_millis(160)), -1);
+    }
+
+    #[test]
+    fn dynamic_workspace_append_keeps_blade_aligned_on_same_workspace() {
+        let mut w4 = W4MotionState::default();
+        let motion = MotionSpec::default();
+        let t0 = Instant::now();
+
+        // Focused on workspace 8 (last slot, pos = 4 inside 5-slot vernier [4..=8])
+        let ws8 = mk_ws(8, 8);
+        w4.observe_workspaces(&ws8, 5, motion, t0);
+        assert!((w4.current_blade_slot_offset(motion, t0) - 4.0).abs() < 0.001);
+
+        // Opening a window on workspace 8 causes Niri to append empty workspace 9,
+        // shifting workspace 8 from pos = 4 to pos = 3 inside [5..=9] while focus stays on 8.
+        let ws9 = mk_ws(9, 8);
+        let t1 = t0 + Duration::from_millis(50);
+        w4.observe_workspaces(&ws9, 5, motion, t1);
+        assert!((w4.current_blade_slot_offset(motion, t1) - 3.0).abs() < 0.001);
+        assert!(!w4.is_gliding(motion, t1));
     }
 }

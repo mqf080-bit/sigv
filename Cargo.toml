@@ -35,6 +35,7 @@ calloop-wayland-source = "0.4"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 clap = { version = "4.5", features = ["derive"] }
 cosmic-text = "0.14"
+futures-lite = "2.6"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
 inotify = { version = "0.11", default-features = false }
 pollster = "0.4"
@@ -47,10 +48,12 @@ taffy = "0.7"
 thiserror = "2.0"
 toml = "0.8"
 tracing = "0.1"
+unicode-segmentation = "1.13"
 wayland-client = { version = "0.31", features = ["system"] }
 wayland-protocols = { version = "0.32", features = ["client", "staging", "unstable"] }
 wayland-protocols-wlr = { version = "0.3", features = ["client"] }
 wgpu = { version = "30.0", default-features = false, features = ["std", "parking_lot", "vulkan", "gles", "wgsl"] }
+zbus = { version = "5.19", default-features = false, features = ["async-io"] }
 
 [workspace.lints.rust]
 unsafe_code = "deny"
@@ -83,4 +86,16 @@ opt-level = 3
 [profile.dev.package.swash]
 opt-level = 3
 [profile.dev.package.rustybuzz]
+opt-level = 3
+[profile.dev.package.cosmic-text]
+opt-level = 3
+[profile.dev.package.harfrust]
+opt-level = 3
+[profile.dev.package.skrifa]
+opt-level = 3
+[profile.dev.package.read-fonts]
+opt-level = 3
+[profile.dev.package.fontdb]
+opt-level = 3
+[profile.dev.package.taffy]
 opt-level = 3

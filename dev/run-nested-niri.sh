@@ -64,5 +64,8 @@ export SIGV_BIN="$REPO_ROOT/target/debug/sigv"
 echo "[sigv-dev] launching nested niri 26.04 (Mod = Alt, Alt+Shift+E to exit)..."
 echo "[sigv-dev] sandbox: $SANDBOX_ROOT (host KDE & xdg-desktop-portal-kde untouched)"
 
+# Isolate nested apps from host KDE X11/D-Bus fcitx env hooks that are absent on this private bus.
+unset GTK_IM_MODULE QT_IM_MODULE XMODIFIERS SDL_IM_MODULE GLFW_IM_MODULE
+
 # IMPORTANT: Never pass `--session` to nested niri!
 exec dbus-run-session -- niri -c "$REPO_ROOT/dev/niri-dev.kdl" -- "$REPO_ROOT/dev/nested-entry.sh"

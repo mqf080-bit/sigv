@@ -1,24 +1,28 @@
-//! Wayland `zwlr_layer_shell_v1` + `ext_background_effect_v1` + `wp_fractional_scale_v1`
-//! + `wp_viewporter` + zero-GPU `wl_shm` `Layer::Background` wallpaper host.
+//! Wayland multi-surface `zwlr_layer_shell_v1` + `ext_background_effect_v1` +
+//! `wp_fractional_scale_v1` + `wp_viewporter` + `zwp_text_input_v3` (Fcitx5 IME) +
+//! zero-GPU `wl_shm` `Layer::Background` wallpaper host.
 //!
-//! Runs on `calloop` with strict Zero-Idle frame gating.
+//! Runs on `calloop` with strict Zero-Idle frame gating and lazy overlay VRAM lifecycles.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use calloop::channel::{Channel, Event as ChannelEvent};
 use calloop::timer::{TimeoutAction, Timer};
-use calloop::{EventLoop, LoopSignal};
+use calloop::{EventLoop, LoopHandle, LoopSignal, RegistrationToken};
 use calloop_wayland_source::WaylandSource;
 use sigv_config::BarEdge;
-use sigv_motion::ZeroIdleGate;
 use smithay_client_toolkit::compositor::{
     CompositorHandler, CompositorState, FrameCallbackData, Region,
 };
 use smithay_client_toolkit::output::{OutputHandler, OutputState};
 use smithay_client_toolkit::registry::{ProvidesRegistryState, RegistryState};
+use smithay_client_toolkit::seat::keyboard::{
+    KeyEvent, KeyboardHandler, Keymap, Keysym, Modifiers, RawModifiers,
+};
 use smithay_client_toolkit::seat::pointer::{PointerEvent, PointerEventKind, PointerHandler};
 use smithay_client_toolkit::seat::{Capability, SeatHandler, SeatState};
 use smithay_client_toolkit::shell::WaylandSurface;
@@ -31,7 +35,7 @@ use smithay_client_toolkit::shm::{Shm, ShmHandler};
 use smithay_client_toolkit::{delegate_registry, registry_handlers};
 use thiserror::Error;
 use wayland_client::globals::registry_queue_init;
-use wayland_client::protocol::{wl_output, wl_pointer, wl_seat, wl_shm, wl_surface};
+use wayland_client::protocol::{wl_keyboard, wl_output, wl_pointer, wl_seat, wl_shm, wl_surface};
 use wayland_client::{Connection, Dispatch, Proxy, QueueHandle};
 use wayland_protocols::ext::background_effect::v1::client::{
     ext_background_effect_manager_v1::ExtBackgroundEffectManagerV1,
@@ -41,13 +45,19 @@ use wayland_protocols::wp::fractional_scale::v1::client::{
     wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1,
     wp_fractional_scale_v1::{self, WpFractionalScaleV1},
 };
+use wayland_protocols::wp::text_input::zv3::client::{
+    zwp_text_input_manager_v3::ZwpTextInputManagerV3,
+    zwp_text_input_v3::{self, ContentHint, ContentPurpose, ZwpTextInputV3},
+};
 use wayland_protocols::wp::viewporter::client::{
     wp_viewport::WpViewport, wp_viewporter::WpViewporter,
 };
 
 use crate::atlas::TextAndAtlasEngine;
-use crate::gpu::{GpuContext, GpuError, GpuSurface};
+use crate::gpu::{FrameTransform, GpuContext, GpuError, GpuSurface};
 use crate::layout::{ComputedScene, Element, WidgetId, compute_scene};
+use crate::text_input::{PendingImeUpdate, PreeditState};
+use crate::{PhysicalRect, SurfaceId};
 
 /// Pre-rasterized `Xrgb8888` wallpaper buffer prepared off the main Wayland thread.
 #[derive(Clone)]
@@ -82,7 +92,7 @@ impl RenderTelemetry {
     }
 }
 
-/// Signal sent from background threads (IPC, inotify, Niri EventStream) to wake the Wayland loop.
+/// Signal sent from background threads (IPC, D-Bus, inotify, Niri EventStream) to wake the UI loop.
 #[derive(Debug, Clone, Copy)]
 pub enum WakeSignal {
     Redraw,
@@ -98,29 +108,218 @@ pub struct BarGeometry {
     pub blur_enabled: bool,
 }
 
-/// Pointer interaction routed from the Wayland seat back into the application state.
+/// Layer depth for lazy transient surfaces.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OverlayLayer {
+    Top,
+    Overlay,
+}
+
+/// Anchor presets for transient layer surfaces (`sigv-osd`, `sigv-notify`, `sigv-launcher`, etc.).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OverlayAnchor {
+    BottomCenter,
+    TopCenter,
+    LeftCenter,
+    TopRight,
+    Center,
+}
+
+impl OverlayAnchor {
+    fn to_wlr(self) -> Anchor {
+        match self {
+            Self::BottomCenter => Anchor::BOTTOM,
+            Self::TopCenter => Anchor::TOP,
+            Self::LeftCenter => Anchor::LEFT,
+            Self::TopRight => Anchor::TOP | Anchor::RIGHT,
+            Self::Center => Anchor::empty(),
+        }
+    }
+}
+
+/// Direction from which a 90-degree GPU Scissor curtain wipes open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CurtainEdge {
+    None,
+    Bottom,
+    Top,
+    Left,
+    Right,
+}
+
+/// Logical-pixel animation transform applied per-frame without resizing the Wayland swapchain.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LogicalMotionTransform {
+    pub offset_x: f32,
+    pub offset_y: f32,
+    pub curtain_edge: CurtainEdge,
+    pub clip_open: f32,
+    pub opacity: f32,
+}
+
+impl Default for LogicalMotionTransform {
+    fn default() -> Self {
+        Self {
+            offset_x: 0.0,
+            offset_y: 0.0,
+            curtain_edge: CurtainEdge::None,
+            clip_open: 1.0,
+            opacity: 1.0,
+        }
+    }
+}
+
+impl LogicalMotionTransform {
+    /// Compute the active logical-pixel curtain rectangle `(x, y, w, h)` for Wayland blur clipping.
+    /// Returns `None` when the curtain is fully open (`clip_open >= 0.999` or `CurtainEdge::None`).
+    fn logical_curtain_rect(self, lw: i32, lh: i32) -> Option<(i32, i32, i32, i32)> {
+        let p = self.clip_open.clamp(0.0, 1.0);
+        if p >= 0.999 || self.curtain_edge == CurtainEdge::None {
+            return None;
+        }
+        let open_h = ((lh as f32) * p).round() as i32;
+        let open_w = ((lw as f32) * p).round() as i32;
+        Some(match self.curtain_edge {
+            CurtainEdge::Bottom => (0, (lh - open_h).max(0), lw, open_h),
+            CurtainEdge::Top => (0, 0, lw, open_h),
+            CurtainEdge::Left => (0, 0, open_w, lh),
+            CurtainEdge::Right => ((lw - open_w).max(0), 0, open_w, lh),
+            CurtainEdge::None => (0, 0, lw, lh),
+        })
+    }
+
+    fn to_frame_transform(self, phys_w: u32, phys_h: u32, scale: f32) -> FrameTransform {
+        let p = self.clip_open.clamp(0.0, 1.0);
+        let pw = phys_w as i32;
+        let ph = phys_h as i32;
+        let curtain_clip = if p >= 0.999 || self.curtain_edge == CurtainEdge::None {
+            None
+        } else {
+            let open_h = ((ph as f32) * p).round() as i32;
+            let open_w = ((pw as f32) * p).round() as i32;
+            Some(match self.curtain_edge {
+                CurtainEdge::Bottom => PhysicalRect {
+                    x: 0,
+                    y: (ph - open_h).max(0),
+                    w: pw,
+                    h: open_h,
+                },
+                CurtainEdge::Top => PhysicalRect {
+                    x: 0,
+                    y: 0,
+                    w: pw,
+                    h: open_h,
+                },
+                CurtainEdge::Left => PhysicalRect {
+                    x: 0,
+                    y: 0,
+                    w: open_w,
+                    h: ph,
+                },
+                CurtainEdge::Right => PhysicalRect {
+                    x: (pw - open_w).max(0),
+                    y: 0,
+                    w: open_w,
+                    h: ph,
+                },
+                CurtainEdge::None => PhysicalRect {
+                    x: 0,
+                    y: 0,
+                    w: pw,
+                    h: ph,
+                },
+            })
+        };
+
+        FrameTransform {
+            offset_x_px: (self.offset_x * scale).round(),
+            offset_y_px: (self.offset_y * scale).round(),
+            curtain_clip,
+            opacity: self.opacity,
+        }
+    }
+}
+
+/// Desired placement & lifecycle specification for a lazy transient overlay surface.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OverlaySpec {
+    pub id: SurfaceId,
+    pub layer: OverlayLayer,
+    pub anchor: OverlayAnchor,
+    /// Margins `(top, right, bottom, left)` in logical pixels.
+    pub margin: (i32, i32, i32, i32),
+    pub width: u32,
+    pub height: u32,
+    pub keyboard_exclusive: bool,
+    pub blur_enabled: bool,
+    /// Optional explicit logical blur rects `(x, y, w, h)`. When empty, blurs the full surface.
+    pub blur_rects: Vec<(i32, i32, i32, i32)>,
+    pub animating: bool,
+    /// When `false`, pure transform/curtain animation frames reuse the cached `ComputedScene`
+    /// without re-running `taffy` layout or `cosmic-text` shaping.
+    pub relayout_while_animating: bool,
+    pub transform: LogicalMotionTransform,
+    /// Logical `(x, y, w, h)` caret rectangle for `zwp_text_input_v3::set_cursor_rectangle`.
+    pub ime_cursor_rect: Option<(i32, i32, i32, i32)>,
+}
+
+/// Normalized pointer interaction routed from Wayland into `ShellApp`.
 #[derive(Debug, Clone)]
 pub enum ShellInteraction {
-    Click(WidgetId),
+    Click {
+        surface: SurfaceId,
+        widget: WidgetId,
+    },
+    Hover {
+        surface: SurfaceId,
+        widget: Option<WidgetId>,
+    },
     Scroll {
+        surface: SurfaceId,
         target: Option<WidgetId>,
         delta_y: f64,
     },
 }
 
+/// Normalized keyboard event routed from `wl_keyboard` (`xkbcommon`) into `ShellApp`.
+#[derive(Debug, Clone)]
+pub struct ShellKeyEvent {
+    pub keysym: Keysym,
+    pub utf8: Option<String>,
+    pub ctrl: bool,
+    pub shift: bool,
+    pub alt: bool,
+}
+
 /// Application state trait consumed by `WaylandShellHost`.
 pub trait ShellApp {
     fn bar_geometry(&self) -> BarGeometry;
+    fn bar_is_animating(&self) -> bool;
     /// Return `Some(path)` when SIGV should manage a built-in `Layer::Background` surface.
     fn builtin_wallpaper_path(&self) -> Option<PathBuf>;
-    /// Notify the app of the wallpaper surface's physical pixel dimensions so background decoding
-    /// rasterizes exact output dimensions without blocking the Wayland thread.
     fn on_wallpaper_viewport_size(&mut self, phys_w: u32, phys_h: u32);
-    /// Return the latest ready-to-commit `Xrgb8888` wallpaper buffer prepared by the worker thread.
     fn ready_wallpaper(&self) -> Option<ReadyWallpaper>;
     fn build_bar(&self, logical_w: f32, logical_h: f32, scale: f32) -> Element;
+
+    /// Advance animation clocks & expire completed exit animations or auto-dismiss timers.
+    /// Returns `true` if any surface needs a redraw or lifecycle update.
+    fn tick(&mut self, now: Instant) -> bool;
+    /// Return desired active transient overlays (omitting an ID destroys its GPU surface!).
+    fn desired_overlays(&self, now: Instant) -> Vec<OverlaySpec>;
+    /// Build the declarative UI tree for a mapped transient overlay surface.
+    fn build_overlay(
+        &self,
+        id: &SurfaceId,
+        logical_w: f32,
+        logical_h: f32,
+        now: Instant,
+    ) -> Option<Element>;
+    /// Optional milliseconds until next scheduled one-shot timer (OSD/Notify auto-dismiss).
+    fn next_deadline_ms(&self, now: Instant) -> Option<u64>;
+
     fn on_interaction(&mut self, event: ShellInteraction) -> bool;
-    /// Called on wakeups and minute boundaries; return `true` if UI state changed.
+    fn on_key(&mut self, surface: &SurfaceId, event: ShellKeyEvent) -> bool;
+    fn on_ime_done(&mut self, pending: PendingImeUpdate) -> bool;
     fn on_tick_or_wake(&mut self) -> bool;
     fn secs_until_next_clock_tick(&self) -> u64;
     fn should_exit(&self) -> bool;
@@ -138,10 +337,11 @@ pub enum WaylandError {
     EventLoop(String),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum ScaleTarget {
     Bar,
     Wallpaper,
+    Overlay(SurfaceId),
 }
 
 /// Static zero-GPU `Layer::Background` wallpaper surface backed by a single `wl_shm` buffer.
@@ -166,8 +366,62 @@ impl Drop for WallpaperSurface {
     }
 }
 
+/// Lazily created transient GPU layer surface (`sigv-osd`, `sigv-notify`, `sigv-launcher`, ...).
+struct OverlaySurface {
+    gpu_surface: Option<GpuSurface>,
+    layer: LayerSurface,
+    bg_effect: Option<ExtBackgroundEffectSurfaceV1>,
+    viewport: Option<WpViewport>,
+    _frac_scale: Option<WpFractionalScaleV1>,
+    spec: OverlaySpec,
+    logical_w: u32,
+    logical_h: u32,
+    scale: f32,
+    configured: bool,
+    layout_dirty: bool,
+    paint_dirty: bool,
+    frame_callback_pending: bool,
+    last_scene: Option<ComputedScene>,
+    hovered: Option<WidgetId>,
+    last_ime_rect: Option<(i32, i32, i32, i32)>,
+}
+
+impl Drop for OverlaySurface {
+    fn drop(&mut self) {
+        // Strictly drop wgpu swapchain before Wayland LayerSurface to prevent use-after-free.
+        self.gpu_surface.take();
+        if let Some(effect) = self.bg_effect.take() {
+            effect.destroy();
+        }
+        if let Some(vp) = self.viewport.take() {
+            vp.destroy();
+        }
+    }
+}
+
 struct HostState {
-    conn: Connection,
+    // Drop GPU surfaces and wgpu context strictly BEFORE Wayland surfaces & Connection!
+    overlays: BTreeMap<SurfaceId, OverlaySurface>,
+    bar_gpu_surface: Option<GpuSurface>,
+    gpu_ctx: GpuContext,
+
+    bar_layer: LayerSurface,
+    wallpaper_surface: Option<WallpaperSurface>,
+    desired_wallpaper: Option<PathBuf>,
+    text_engine: TextAndAtlasEngine,
+
+    // Wayland extensions
+    bg_effect_manager: Option<ExtBackgroundEffectManagerV1>,
+    bar_bg_effect: Option<ExtBackgroundEffectSurfaceV1>,
+    frac_scale_manager: Option<WpFractionalScaleManagerV1>,
+    _bar_frac_scale: Option<WpFractionalScaleV1>,
+    viewporter: Option<WpViewporter>,
+    bar_viewport: Option<WpViewport>,
+    text_input_manager: Option<ZwpTextInputManagerV3>,
+    text_input: Option<ZwpTextInputV3>,
+    ime_focused: bool,
+    ime_pending: PendingImeUpdate,
+
     registry_state: RegistryState,
     compositor_state: CompositorState,
     layer_shell: LayerShell,
@@ -175,46 +429,42 @@ struct HostState {
     output_state: OutputState,
     seat_state: SeatState,
     pointer: Option<wl_pointer::WlPointer>,
+    keyboard: Option<wl_keyboard::WlKeyboard>,
+    modifiers: Modifiers,
+    focused_keyboard_surface: Option<SurfaceId>,
+    qh: QueueHandle<Self>,
+    loop_handle: LoopHandle<'static, Self>,
     loop_signal: LoopSignal,
+    deadline_token: Option<RegistrationToken>,
 
-    // Wayland extensions for sharp fractional scaling and Niri 26.04 native blur
-    bg_effect_manager: Option<ExtBackgroundEffectManagerV1>,
-    bg_effect_surface: Option<ExtBackgroundEffectSurfaceV1>,
-    frac_scale_manager: Option<WpFractionalScaleManagerV1>,
-    _bar_frac_scale: Option<WpFractionalScaleV1>,
-    viewporter: Option<WpViewporter>,
-    bar_viewport: Option<WpViewport>,
-
-    // Backing GPU & bar surface state (strictly drop `gpu_surface` before `bar_layer`!)
-    gpu_ctx: GpuContext,
-    gpu_surface: Option<GpuSurface>,
-    bar_layer: LayerSurface,
-    wallpaper_surface: Option<WallpaperSurface>,
-    desired_wallpaper: Option<PathBuf>,
-    text_engine: TextAndAtlasEngine,
-
-    // Logical / fractional geometry & interaction tracking
+    // Bar state & telemetry
     bar_geom: BarGeometry,
     logical_w: u32,
     logical_h: u32,
     scale: f32,
     configured: bool,
     dirty: bool,
+    overlays_dirty: bool,
     frame_callback_pending: bool,
-    idle_gate: ZeroIdleGate,
     telemetry: Arc<RenderTelemetry>,
-    last_scene: Option<ComputedScene>,
+    bar_scene: Option<ComputedScene>,
     pointer_pos: (f32, f32),
-    hovered: Option<WidgetId>,
+    bar_hovered: Option<WidgetId>,
     app: Box<dyn ShellApp>,
+
+    // Keep Wayland Connection last so wl_display outlives every Vulkan & Wayland proxy.
+    conn: Connection,
 }
 
 impl Drop for HostState {
     fn drop(&mut self) {
-        // Ensure wgpu surface is dropped strictly before the Wayland LayerSurface & Connection.
-        self.gpu_surface.take();
+        self.overlays.clear();
+        self.bar_gpu_surface.take();
         self.wallpaper_surface.take();
-        if let Some(effect) = self.bg_effect_surface.take() {
+        if let Some(ti) = self.text_input.take() {
+            ti.destroy();
+        }
+        if let Some(effect) = self.bar_bg_effect.take() {
             effect.destroy();
         }
         if let Some(vp) = self.bar_viewport.take() {
@@ -224,6 +474,19 @@ impl Drop for HostState {
 }
 
 impl HostState {
+    fn surface_id_for_wl(&self, surface: &wl_surface::WlSurface) -> Option<SurfaceId> {
+        let id = surface.id();
+        if id == self.bar_layer.wl_surface().id() {
+            return Some(SurfaceId::Bar);
+        }
+        for (sid, ov) in &self.overlays {
+            if ov.layer.wl_surface().id() == id {
+                return Some(sid.clone());
+            }
+        }
+        None
+    }
+
     fn apply_bar_layer_geometry(&mut self, geom: BarGeometry) {
         self.bar_geom = geom;
         let (anchor, req_w, req_h, excl) = match geom.edge {
@@ -251,13 +514,13 @@ impl HostState {
         self.bar_layer.set_exclusive_zone(excl);
         self.bar_layer
             .set_keyboard_interactivity(KeyboardInteractivity::None);
-        self.sync_blur_region();
+        self.sync_bar_blur_region();
         self.bar_layer.commit();
         self.dirty = true;
     }
 
-    fn sync_blur_region(&self) {
-        let Some(effect) = &self.bg_effect_surface else {
+    fn sync_bar_blur_region(&self) {
+        let Some(effect) = &self.bar_bg_effect else {
             return;
         };
         if self.bar_geom.blur_enabled && self.logical_w > 0 && self.logical_h > 0 {
@@ -270,6 +533,65 @@ impl HostState {
         }
     }
 
+    fn sync_overlay_blur(compositor: &CompositorState, ov: &OverlaySurface) {
+        let Some(effect) = &ov.bg_effect else {
+            return;
+        };
+        if !ov.spec.blur_enabled || ov.logical_w == 0 || ov.logical_h == 0 {
+            effect.set_blur_region(None);
+            return;
+        }
+        let lw = ov.logical_w as i32;
+        let lh = ov.logical_h as i32;
+        // Intersect blur region with the active logical curtain clip so frosted glass sweeps
+        // cleanly with the 90-degree GPU Scissor curtain instead of popping full-size.
+        let curtain = ov.spec.transform.logical_curtain_rect(lw, lh);
+        if let Some((_, _, cw, ch)) = curtain
+            && (cw <= 0 || ch <= 0)
+        {
+            effect.set_blur_region(None);
+            return;
+        }
+
+        let intersect = |a: (i32, i32, i32, i32), b: (i32, i32, i32, i32)| -> (i32, i32, i32, i32) {
+            let x0 = a.0.max(b.0);
+            let y0 = a.1.max(b.1);
+            let x1 = (a.0 + a.2).min(b.0 + b.2);
+            let y1 = (a.1 + a.3).min(b.1 + b.3);
+            (x0, y0, (x1 - x0).max(0), (y1 - y0).max(0))
+        };
+
+        if let Ok(region) = Region::new(compositor) {
+            let mut added = false;
+            if ov.spec.blur_rects.is_empty() {
+                let r = match curtain {
+                    Some(c) => intersect((0, 0, lw, lh), c),
+                    None => (0, 0, lw, lh),
+                };
+                if r.2 > 0 && r.3 > 0 {
+                    region.add(r.0, r.1, r.2, r.3);
+                    added = true;
+                }
+            } else {
+                for &(x, y, w, h) in &ov.spec.blur_rects {
+                    let r = match curtain {
+                        Some(c) => intersect((x, y, w, h), c),
+                        None => (x, y, w, h),
+                    };
+                    if r.2 > 0 && r.3 > 0 {
+                        region.add(r.0, r.1, r.2, r.3);
+                        added = true;
+                    }
+                }
+            }
+            if added {
+                effect.set_blur_region(Some(region.wl_region()));
+            } else {
+                effect.set_blur_region(None);
+            }
+        }
+    }
+
     fn sync_wallpaper_surface(&mut self, qh: &QueueHandle<Self>) {
         let desired = self.app.builtin_wallpaper_path();
         if desired != self.desired_wallpaper {
@@ -277,7 +599,6 @@ impl HostState {
         }
 
         let Some(_path) = desired else {
-            // Destroy built-in wallpaper immediately when switched to `awww` or `none`.
             self.wallpaper_surface.take();
             let _ = self.conn.flush();
             return;
@@ -302,7 +623,6 @@ impl HostState {
             );
             layer.set_anchor(Anchor::TOP | Anchor::BOTTOM | Anchor::LEFT | Anchor::RIGHT);
             layer.set_size(0, 0);
-            // Extend behind exclusive-zone panels so `ext-background-effect-v1` blurs the real wallpaper.
             layer.set_exclusive_zone(-1);
             layer.set_keyboard_interactivity(KeyboardInteractivity::None);
             layer.commit();
@@ -325,7 +645,6 @@ impl HostState {
         }
     }
 
-    /// Commit a pre-rasterized `Xrgb8888` wallpaper buffer into `wl_shm` (zero main-thread decode).
     fn commit_ready_wallpaper_if_needed(&mut self) {
         let Some(ws) = &mut self.wallpaper_surface else {
             return;
@@ -388,34 +707,167 @@ impl HostState {
         ws.rendered_path = Some(ready.path.clone());
         ws.rendered_phys = (ready.phys_w, ready.phys_h);
         let _ = self.conn.flush();
-        eprintln!(
-            "[sigv-render] committed static wl_shm wallpaper {} ({}x{} phys)",
-            ready.path.display(),
-            ready.phys_w,
-            ready.phys_h
-        );
     }
 
-    fn sync_geometry_if_changed(&mut self, qh: &QueueHandle<Self>) {
+    fn sync_all_surfaces(&mut self, qh: &QueueHandle<Self>, now: Instant) {
         self.sync_wallpaper_surface(qh);
-        let desired = self.app.bar_geometry();
-        if desired != self.bar_geom {
-            let edge_changed = desired.edge != self.bar_geom.edge
-                || desired.height_px != self.bar_geom.height_px
-                || desired.left_width_px != self.bar_geom.left_width_px;
-            self.bar_geom = desired;
+
+        let desired_bar = self.app.bar_geometry();
+        if desired_bar != self.bar_geom {
+            let edge_changed = desired_bar.edge != self.bar_geom.edge
+                || desired_bar.height_px != self.bar_geom.height_px
+                || desired_bar.left_width_px != self.bar_geom.left_width_px;
+            self.bar_geom = desired_bar;
             if edge_changed {
-                self.apply_bar_layer_geometry(desired);
+                self.apply_bar_layer_geometry(desired_bar);
             } else {
-                self.sync_blur_region();
+                self.sync_bar_blur_region();
                 self.dirty = true;
             }
         }
+
+        // Sync lazy transient overlays (create on demand, destroy immediately when absent).
+        let desired_list = self.app.desired_overlays(now);
+        let desired_ids: Vec<SurfaceId> = desired_list.iter().map(|s| s.id.clone()).collect();
+        self.overlays.retain(|id, _| desired_ids.contains(id));
+
+        for spec in desired_list {
+            if let Some(ov) = self.overlays.get_mut(&spec.id) {
+                let geom_changed = ov.spec.width != spec.width
+                    || ov.spec.height != spec.height
+                    || ov.spec.anchor != spec.anchor
+                    || ov.spec.margin != spec.margin
+                    || ov.spec.keyboard_exclusive != spec.keyboard_exclusive;
+                let blur_changed = ov.spec.blur_enabled != spec.blur_enabled
+                    || ov.spec.blur_rects != spec.blur_rects;
+                let transform_changed = ov.spec.transform != spec.transform;
+                let ime_changed = ov.spec.ime_cursor_rect != spec.ime_cursor_rect;
+                ov.spec = spec;
+                if geom_changed {
+                    ov.layer.set_anchor(ov.spec.anchor.to_wlr());
+                    ov.layer.set_size(ov.spec.width, ov.spec.height);
+                    let (mt, mr, mb, ml) = ov.spec.margin;
+                    ov.layer.set_margin(mt, mr, mb, ml);
+                    ov.layer.set_keyboard_interactivity(if ov.spec.keyboard_exclusive {
+                        KeyboardInteractivity::Exclusive
+                    } else {
+                        KeyboardInteractivity::None
+                    });
+                    ov.layer.commit();
+                }
+                if blur_changed {
+                    Self::sync_overlay_blur(&self.compositor_state, ov);
+                }
+                if geom_changed || blur_changed || ime_changed || self.overlays_dirty {
+                    ov.layout_dirty = true;
+                    ov.paint_dirty = true;
+                } else if transform_changed {
+                    ov.paint_dirty = true;
+                }
+            } else {
+                let wl_surf = self.compositor_state.create_surface(qh);
+                let bg_effect = self
+                    .bg_effect_manager
+                    .as_ref()
+                    .map(|mgr| mgr.get_background_effect(&wl_surf, qh, ()));
+                let viewport = self
+                    .viewporter
+                    .as_ref()
+                    .map(|vp| vp.get_viewport(&wl_surf, qh, ()));
+                let frac_scale = self.frac_scale_manager.as_ref().map(|mgr| {
+                    mgr.get_fractional_scale(&wl_surf, qh, ScaleTarget::Overlay(spec.id.clone()))
+                });
+                let wlr_layer = match spec.layer {
+                    OverlayLayer::Top => Layer::Top,
+                    OverlayLayer::Overlay => Layer::Overlay,
+                };
+                let ns = spec.id.layer_namespace();
+                let layer = self
+                    .layer_shell
+                    .create_layer_surface(qh, wl_surf, wlr_layer, Some(ns), None);
+                layer.set_anchor(spec.anchor.to_wlr());
+                layer.set_size(spec.width, spec.height);
+                let (mt, mr, mb, ml) = spec.margin;
+                layer.set_margin(mt, mr, mb, ml);
+                layer.set_keyboard_interactivity(if spec.keyboard_exclusive {
+                    KeyboardInteractivity::Exclusive
+                } else {
+                    KeyboardInteractivity::None
+                });
+
+                let gpu_surface = match self.gpu_ctx.create_surface(&self.conn, layer.wl_surface()) {
+                    Ok(s) => Some(s),
+                    Err(err) => {
+                        eprintln!("[sigv-render] lazy overlay GPU surface error: {err}");
+                        None
+                    }
+                };
+                layer.commit();
+
+                let ov = OverlaySurface {
+                    gpu_surface,
+                    layer,
+                    bg_effect,
+                    viewport,
+                    _frac_scale: frac_scale,
+                    logical_w: spec.width,
+                    logical_h: spec.height,
+                    scale: self.scale,
+                    configured: false,
+                    layout_dirty: true,
+                    paint_dirty: true,
+                    frame_callback_pending: false,
+                    last_scene: None,
+                    hovered: None,
+                    last_ime_rect: None,
+                    spec: spec.clone(),
+                };
+                self.overlays.insert(spec.id, ov);
+            }
+        }
+
+        self.render_bar_if_dirty(qh);
+        let overlay_ids: Vec<SurfaceId> = self.overlays.keys().cloned().collect();
+        for sid in overlay_ids {
+            self.render_overlay_if_dirty(&sid, qh, now);
+        }
+        self.overlays_dirty = false;
+        self.rearm_deadline_timer(qh, now);
+        let _ = self.conn.flush();
     }
 
-    /// Render a single `sigv-bar` GPU frame ONLY when configured & dirty (Zero-Idle RC6 law).
-    fn render_if_dirty(&mut self, qh: &QueueHandle<Self>) {
-        if !self.configured || !self.dirty || self.logical_w == 0 || self.logical_h == 0 {
+    fn rearm_deadline_timer(&mut self, qh: &QueueHandle<Self>, now: Instant) {
+        if let Some(tok) = self.deadline_token.take() {
+            self.loop_handle.remove(tok);
+        }
+        let Some(ms) = self.app.next_deadline_ms(now) else {
+            return;
+        };
+        let qh_dl = qh.clone();
+        if let Ok(tok) = self.loop_handle.insert_source(
+            Timer::from_duration(Duration::from_millis(ms.max(1))),
+            move |_, _, st| {
+                st.deadline_token = None;
+                let now = Instant::now();
+                if st.app.tick(now) {
+                    st.dirty = true;
+                    st.overlays_dirty = true;
+                }
+                st.sync_all_surfaces(&qh_dl, now);
+                TimeoutAction::Drop
+            },
+        ) {
+            self.deadline_token = Some(tok);
+        }
+    }
+
+    fn render_bar_if_dirty(&mut self, qh: &QueueHandle<Self>) {
+        let animating = self.app.bar_is_animating();
+        if !self.configured
+            || (!self.dirty && !animating)
+            || self.logical_w == 0
+            || self.logical_h == 0
+        {
             return;
         }
         if self.frame_callback_pending {
@@ -432,7 +884,7 @@ impl HostState {
                 .wl_surface()
                 .set_buffer_scale(self.scale.round().max(1.0) as i32);
         }
-        self.sync_blur_region();
+        self.sync_bar_blur_region();
 
         let root = self
             .app
@@ -442,37 +894,171 @@ impl HostState {
             Some(self.logical_w as f32),
             Some(self.logical_h as f32),
             self.scale,
-            self.hovered.as_ref(),
+            self.bar_hovered.as_ref(),
             &mut self.text_engine,
         );
 
-        // Request next frame callback ONLY when animations/visualizers are active (Zero-Idle!).
-        if !self.idle_gate.is_idle() {
+        // Request next frame callback ONLY while bar animation (e.g. 160ms W4 glide) is active!
+        if animating {
             let wl_surf = self.bar_layer.wl_surface();
             wl_surf.frame(qh, FrameCallbackData(wl_surf.clone()));
             self.frame_callback_pending = true;
         }
 
-        if let Some(gpu_surface) = &mut self.gpu_surface {
+        if let Some(gpu_surface) = &mut self.bar_gpu_surface {
             match self.gpu_ctx.render_commands(
                 gpu_surface,
                 phys_w,
                 phys_h,
                 &scene.commands,
+                FrameTransform::default(),
                 &mut self.text_engine,
             ) {
-                Ok(()) => {
-                    self.telemetry.record_frame();
-                }
-                Err(err) => {
-                    eprintln!("[sigv-render] frame render error: {err}");
-                }
+                Ok(()) => self.telemetry.record_frame(),
+                Err(err) => eprintln!("[sigv-render] bar render error: {err}"),
             }
         }
 
-        self.last_scene = Some(scene);
+        self.bar_scene = Some(scene);
         self.dirty = false;
-        let _ = self.conn.flush();
+    }
+
+    fn render_overlay_if_dirty(&mut self, id: &SurfaceId, qh: &QueueHandle<Self>, now: Instant) {
+        let Some(ov) = self.overlays.get(id) else {
+            return;
+        };
+        if !ov.configured
+            || (!ov.layout_dirty && !ov.paint_dirty && !ov.spec.animating)
+            || ov.logical_w == 0
+            || ov.logical_h == 0
+            || ov.frame_callback_pending
+        {
+            return;
+        }
+
+        let logical_w = ov.logical_w;
+        let logical_h = ov.logical_h;
+        let scale = ov.scale;
+        let animating = ov.spec.animating;
+        let transform = ov.spec.transform;
+        let hovered = ov.hovered.clone();
+        let ime_rect = ov.spec.ime_cursor_rect;
+        let need_layout = ov.last_scene.is_none()
+            || ov.layout_dirty
+            || (animating && ov.spec.relayout_while_animating);
+
+        let new_scene = if need_layout {
+            let Some(root) = self
+                .app
+                .build_overlay(id, logical_w as f32, logical_h as f32, now)
+            else {
+                return;
+            };
+            Some(compute_scene(
+                root,
+                Some(logical_w as f32),
+                Some(logical_h as f32),
+                scale,
+                hovered.as_ref(),
+                &mut self.text_engine,
+            ))
+        } else {
+            None
+        };
+
+        let phys_w = ((logical_w as f32) * scale).round().max(1.0) as u32;
+        let phys_h = ((logical_h as f32) * scale).round().max(1.0) as u32;
+        let gpu_xform = transform.to_frame_transform(phys_w, phys_h, scale);
+
+        let Some(ov) = self.overlays.get_mut(id) else {
+            return;
+        };
+        if let Some(sc) = new_scene {
+            ov.last_scene = Some(sc);
+        }
+        let Some(scene) = ov.last_scene.as_ref() else {
+            return;
+        };
+
+        if let Some(vp) = &ov.viewport {
+            vp.set_destination(logical_w as i32, logical_h as i32);
+        } else {
+            ov.layer
+                .wl_surface()
+                .set_buffer_scale(scale.round().max(1.0) as i32);
+        }
+        Self::sync_overlay_blur(&self.compositor_state, ov);
+
+        // Request next frame callback ONLY while this overlay's animation is active (Zero-Idle!).
+        if animating {
+            let wl_surf = ov.layer.wl_surface();
+            wl_surf.frame(qh, FrameCallbackData(wl_surf.clone()));
+            ov.frame_callback_pending = true;
+        }
+
+        if let Some(gpu_surface) = &mut ov.gpu_surface {
+            match self.gpu_ctx.render_commands(
+                gpu_surface,
+                phys_w,
+                phys_h,
+                &scene.commands,
+                gpu_xform,
+                &mut self.text_engine,
+            ) {
+                Ok(()) => self.telemetry.record_frame(),
+                Err(err) => eprintln!("[sigv-render] overlay {:?} render error: {err}", id),
+            }
+        }
+
+        // Keep Fcitx5 candidate box locked beneath Launcher caret
+        if self.ime_focused
+            && let Some(rect) = ime_rect
+            && ov.last_ime_rect != Some(rect)
+            && let Some(ti) = &self.text_input
+        {
+            ti.set_cursor_rectangle(rect.0, rect.1, rect.2, rect.3);
+            ti.commit();
+            ov.last_ime_rect = Some(rect);
+        }
+
+        ov.layout_dirty = false;
+        ov.paint_dirty = false;
+    }
+
+    fn handle_key_event(&mut self, event: KeyEvent) {
+        let target_sid = self.focused_keyboard_surface.clone().or_else(|| {
+            self.overlays
+                .get(&SurfaceId::Launcher)
+                .filter(|ov| ov.spec.keyboard_exclusive)
+                .map(|_| SurfaceId::Launcher)
+        });
+        let Some(sid) = target_sid else {
+            return;
+        };
+        if std::env::var_os("SIGV_DEBUG_KBD").is_some() {
+            eprintln!(
+                "[sigv-kbd] key surface={:?} sym=0x{:x} utf8={:?} mods=({},{},{})",
+                sid,
+                event.keysym.raw(),
+                event.utf8,
+                self.modifiers.ctrl,
+                self.modifiers.shift,
+                self.modifiers.alt,
+            );
+        }
+        let key_ev = ShellKeyEvent {
+            keysym: event.keysym,
+            utf8: event.utf8,
+            ctrl: self.modifiers.ctrl,
+            shift: self.modifiers.shift,
+            alt: self.modifiers.alt,
+        };
+        if self.app.on_key(&sid, key_ev) {
+            self.dirty = true;
+            self.overlays_dirty = true;
+            let qh = self.qh.clone();
+            self.sync_all_surfaces(&qh, Instant::now());
+        }
     }
 }
 
@@ -502,9 +1088,12 @@ pub fn run_wayland_shell<A: ShellApp + 'static>(
         .bind::<WpFractionalScaleManagerV1, _, _>(&qh, 1..=1, ())
         .ok();
     let viewporter = globals.bind::<WpViewporter, _, _>(&qh, 1..=1, ()).ok();
+    let text_input_manager = globals
+        .bind::<ZwpTextInputManagerV3, _, _>(&qh, 1..=1, ())
+        .ok();
 
     let wl_surface = compositor_state.create_surface(&qh);
-    let bg_effect_surface = bg_effect_manager
+    let bar_bg_effect = bg_effect_manager
         .as_ref()
         .map(|mgr| mgr.get_background_effect(&wl_surface, &qh, ()));
     let bar_frac_scale = frac_scale_manager
@@ -522,7 +1111,7 @@ pub fn run_wayland_shell<A: ShellApp + 'static>(
         None,
     );
 
-    let (gpu_ctx, gpu_surface) = GpuContext::new(&conn, bar_layer.wl_surface())?;
+    let (gpu_ctx, bar_gpu_surface) = GpuContext::new(&conn, bar_layer.wl_surface())?;
 
     let mut event_loop: EventLoop<HostState> =
         EventLoop::try_new().map_err(|e| WaylandError::EventLoop(e.to_string()))?;
@@ -541,18 +1130,29 @@ pub fn run_wayland_shell<A: ShellApp + 'static>(
         output_state,
         seat_state,
         pointer: None,
+        keyboard: None,
+        modifiers: Modifiers::default(),
+        focused_keyboard_surface: None,
+        qh: qh.clone(),
+        loop_handle: loop_handle.clone(),
         loop_signal: loop_signal.clone(),
+        deadline_token: None,
         bg_effect_manager,
-        bg_effect_surface,
+        bar_bg_effect,
         frac_scale_manager,
         _bar_frac_scale: bar_frac_scale,
         viewporter,
         bar_viewport,
+        text_input_manager,
+        text_input: None,
+        ime_focused: false,
+        ime_pending: PendingImeUpdate::default(),
         gpu_ctx,
-        gpu_surface: Some(gpu_surface),
+        bar_gpu_surface: Some(bar_gpu_surface),
         bar_layer,
         wallpaper_surface: None,
         desired_wallpaper: None,
+        overlays: BTreeMap::new(),
         text_engine: TextAndAtlasEngine::new(),
         bar_geom: initial_geom,
         logical_w: 0,
@@ -560,33 +1160,36 @@ pub fn run_wayland_shell<A: ShellApp + 'static>(
         scale: 1.0,
         configured: false,
         dirty: false,
+        overlays_dirty: true,
         frame_callback_pending: false,
-        idle_gate: ZeroIdleGate::default(),
         telemetry,
-        last_scene: None,
+        bar_scene: None,
         pointer_pos: (0.0, 0.0),
-        hovered: None,
+        bar_hovered: None,
         app: Box::new(app),
     };
 
     state.apply_bar_layer_geometry(initial_geom);
-    state.sync_wallpaper_surface(&qh);
+    state.sync_all_surfaces(&qh, Instant::now());
     eprintln!(
-        "[sigv-render] Wayland layer-shell initialized (ext_background_effect={}, fractional_scale={}, viewporter={})",
+        "[sigv-render] Wayland shell initialized (blur={}, frac_scale={}, viewporter={}, text_input_v3={})",
         state.bg_effect_manager.is_some(),
         state.frac_scale_manager.is_some(),
         state.viewporter.is_some(),
+        state.text_input_manager.is_some(),
     );
 
     let qh_wake = qh.clone();
     loop_handle
         .insert_source(wake_rx, move |ev, _, st| match ev {
             ChannelEvent::Msg(WakeSignal::Redraw) => {
-                st.sync_geometry_if_changed(&qh_wake);
-                if st.app.on_tick_or_wake() || st.dirty {
+                let now = Instant::now();
+                st.app.tick(now);
+                if st.app.on_tick_or_wake() {
                     st.dirty = true;
-                    st.render_if_dirty(&qh_wake);
+                    st.overlays_dirty = true;
                 }
+                st.sync_all_surfaces(&qh_wake, now);
                 if st.app.should_exit() {
                     st.loop_signal.stop();
                 }
@@ -603,10 +1206,11 @@ pub fn run_wayland_shell<A: ShellApp + 'static>(
         .insert_source(
             Timer::from_duration(Duration::from_secs(initial_clock_secs)),
             move |_, _, st| {
+                let now = Instant::now();
                 if st.app.on_tick_or_wake() {
                     st.dirty = true;
-                    st.render_if_dirty(&qh_timer);
                 }
+                st.sync_all_surfaces(&qh_timer, now);
                 let next_secs = st.app.secs_until_next_clock_tick().max(1);
                 TimeoutAction::ToDuration(Duration::from_secs(next_secs))
             },
@@ -643,7 +1247,7 @@ impl CompositorHandler for HostState {
             if self._bar_frac_scale.is_none() {
                 self.scale = factor;
                 self.dirty = true;
-                self.render_if_dirty(qh);
+                self.render_bar_if_dirty(qh);
             }
         } else if let Some(ws) = &mut self.wallpaper_surface
             && surface.id() == ws.layer.wl_surface().id()
@@ -654,6 +1258,14 @@ impl CompositorHandler for HostState {
             let phys_h = ((ws.logical_h as f32) * ws.scale).round().max(1.0) as u32;
             self.app.on_wallpaper_viewport_size(phys_w, phys_h);
             self.commit_ready_wallpaper_if_needed();
+        } else if let Some(sid) = self.surface_id_for_wl(surface)
+            && let Some(ov) = self.overlays.get_mut(&sid)
+            && ov._frac_scale.is_none()
+        {
+            ov.scale = factor;
+            ov.layout_dirty = true;
+            ov.paint_dirty = true;
+            self.render_overlay_if_dirty(&sid, qh, Instant::now());
         }
     }
 
@@ -670,15 +1282,22 @@ impl CompositorHandler for HostState {
         &mut self,
         _conn: &Connection,
         qh: &QueueHandle<Self>,
-        _surface: &wl_surface::WlSurface,
+        surface: &wl_surface::WlSurface,
         _time: u32,
     ) {
-        self.frame_callback_pending = false;
+        let now = Instant::now();
         self.telemetry.record_wakeup();
-        if self.dirty || !self.idle_gate.is_idle() {
+        if surface.id() == self.bar_layer.wl_surface().id() {
+            self.frame_callback_pending = false;
             self.dirty = true;
-            self.render_if_dirty(qh);
+        } else if let Some(sid) = self.surface_id_for_wl(surface)
+            && let Some(ov) = self.overlays.get_mut(&sid)
+        {
+            ov.frame_callback_pending = false;
+            ov.paint_dirty = true;
         }
+        self.app.tick(now);
+        self.sync_all_surfaces(qh, now);
     }
 
     fn surface_enter(
@@ -704,7 +1323,6 @@ impl OutputHandler for HostState {
     fn output_state(&mut self) -> &mut OutputState {
         &mut self.output_state
     }
-
     fn new_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
     fn update_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
     fn output_destroyed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
@@ -718,10 +1336,15 @@ impl ShmHandler for HostState {
 
 impl LayerShellHandler for HostState {
     fn closed(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, layer: &LayerSurface) {
-        if layer.wl_surface().id() == self.bar_layer.wl_surface().id() {
+        let wl_id = layer.wl_surface().id();
+        if wl_id == self.bar_layer.wl_surface().id() {
             self.loop_signal.stop();
-        } else {
+        } else if let Some(ws) = &self.wallpaper_surface
+            && wl_id == ws.layer.wl_surface().id()
+        {
             self.wallpaper_surface.take();
+        } else if let Some(sid) = self.surface_id_for_wl(layer.wl_surface()) {
+            self.overlays.remove(&sid);
         }
     }
 
@@ -733,7 +1356,8 @@ impl LayerShellHandler for HostState {
         configure: LayerSurfaceConfigure,
         _serial: u32,
     ) {
-        if layer.wl_surface().id() == self.bar_layer.wl_surface().id() {
+        let wl_id = layer.wl_surface().id();
+        if wl_id == self.bar_layer.wl_surface().id() {
             let w = if configure.new_size.0 > 0 {
                 configure.new_size.0
             } else {
@@ -744,14 +1368,13 @@ impl LayerShellHandler for HostState {
             } else {
                 self.bar_geom.height_px
             };
-
             self.logical_w = w;
             self.logical_h = h;
             self.configured = true;
             self.dirty = true;
-            self.render_if_dirty(qh);
+            self.render_bar_if_dirty(qh);
         } else if let Some(ws) = &mut self.wallpaper_surface
-            && layer.wl_surface().id() == ws.layer.wl_surface().id()
+            && wl_id == ws.layer.wl_surface().id()
             && configure.new_size.0 > 0
             && configure.new_size.1 > 0
         {
@@ -762,6 +1385,19 @@ impl LayerShellHandler for HostState {
             let phys_h = ((ws.logical_h as f32) * ws.scale).round().max(1.0) as u32;
             self.app.on_wallpaper_viewport_size(phys_w, phys_h);
             self.commit_ready_wallpaper_if_needed();
+        } else if let Some(sid) = self.surface_id_for_wl(layer.wl_surface())
+            && let Some(ov) = self.overlays.get_mut(&sid)
+        {
+            if configure.new_size.0 > 0 {
+                ov.logical_w = configure.new_size.0;
+            }
+            if configure.new_size.1 > 0 {
+                ov.logical_h = configure.new_size.1;
+            }
+            ov.configured = true;
+            ov.layout_dirty = true;
+            ov.paint_dirty = true;
+            self.render_overlay_if_dirty(&sid, qh, Instant::now());
         }
     }
 }
@@ -770,7 +1406,6 @@ impl SeatHandler for HostState {
     fn seat_state(&mut self) -> &mut SeatState {
         &mut self.seat_state
     }
-
     fn new_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat) {}
 
     fn new_capability(
@@ -786,6 +1421,29 @@ impl SeatHandler for HostState {
         {
             self.pointer = Some(ptr);
         }
+        if capability == Capability::Keyboard && self.keyboard.is_none() {
+            match self.seat_state.get_keyboard_with_repeat(
+                qh,
+                &seat,
+                None,
+                self.loop_handle.clone(),
+                Box::new(|st: &mut HostState, _kb, ev| {
+                    st.handle_key_event(ev);
+                }),
+            ) {
+                Ok(kb) => {
+                    self.keyboard = Some(kb);
+                }
+                Err(err) => {
+                    eprintln!("[sigv-kbd] failed to bind wl_keyboard: {err}");
+                }
+            }
+            if self.text_input.is_none()
+                && let Some(mgr) = &self.text_input_manager
+            {
+                self.text_input = Some(mgr.get_text_input(&seat, qh, ()));
+            }
+        }
     }
 
     fn remove_capability(
@@ -800,9 +1458,102 @@ impl SeatHandler for HostState {
         {
             ptr.release();
         }
+        if capability == Capability::Keyboard {
+            if let Some(kb) = self.keyboard.take() {
+                kb.release();
+            }
+            if let Some(ti) = self.text_input.take() {
+                ti.destroy();
+            }
+        }
     }
 
     fn remove_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat) {}
+}
+
+impl KeyboardHandler for HostState {
+    fn update_keymap(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        _keyboard: &wl_keyboard::WlKeyboard,
+        _keymap: Keymap<'_>,
+    ) {
+        eprintln!("[sigv-kbd] XKB keymap loaded");
+    }
+
+    fn enter(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        _keyboard: &wl_keyboard::WlKeyboard,
+        surface: &wl_surface::WlSurface,
+        _serial: u32,
+        _raw: &[u32],
+        _keysyms: &[Keysym],
+    ) {
+        self.focused_keyboard_surface = self.surface_id_for_wl(surface);
+        self.modifiers = Modifiers::default();
+        eprintln!("[sigv-kbd] enter surface={:?}", self.focused_keyboard_surface);
+    }
+
+    fn leave(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        _keyboard: &wl_keyboard::WlKeyboard,
+        _surface: &wl_surface::WlSurface,
+        _serial: u32,
+    ) {
+        self.focused_keyboard_surface = None;
+        self.modifiers = Modifiers::default();
+        eprintln!("[sigv-kbd] leave");
+    }
+
+    fn press_key(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        _keyboard: &wl_keyboard::WlKeyboard,
+        _serial: u32,
+        event: KeyEvent,
+    ) {
+        self.handle_key_event(event);
+    }
+
+    fn repeat_key(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        _keyboard: &wl_keyboard::WlKeyboard,
+        _serial: u32,
+        event: KeyEvent,
+    ) {
+        self.handle_key_event(event);
+    }
+
+    fn release_key(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        _keyboard: &wl_keyboard::WlKeyboard,
+        _serial: u32,
+        _event: KeyEvent,
+    ) {
+    }
+
+    fn update_modifiers(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        _keyboard: &wl_keyboard::WlKeyboard,
+        _serial: u32,
+        modifiers: Modifiers,
+        _raw_modifiers: RawModifiers,
+        _layout: u32,
+    ) {
+        self.modifiers = modifiers;
+    }
 }
 
 impl PointerHandler for HostState {
@@ -813,41 +1564,94 @@ impl PointerHandler for HostState {
         _pointer: &wl_pointer::WlPointer,
         events: &[PointerEvent],
     ) {
-        let mut needs_redraw = false;
-        let bar_id = self.bar_layer.wl_surface().id();
+        let mut needs_sync = false;
         for ev in events {
-            // Ignore pointer events targeting the background wallpaper surface.
-            if ev.surface.id() != bar_id {
+            let Some(sid) = self.surface_id_for_wl(&ev.surface) else {
                 continue;
-            }
+            };
             let (x, y) = (ev.position.0 as f32, ev.position.1 as f32);
             self.pointer_pos = (x, y);
+
+            let hit_for = |state: &HostState, s: &SurfaceId, px: f32, py: f32| -> Option<WidgetId> {
+                if *s == SurfaceId::Bar {
+                    state.bar_scene.as_ref().and_then(|sc| sc.hit_test(px, py)).cloned()
+                } else {
+                    state
+                        .overlays
+                        .get(s)
+                        .and_then(|ov| ov.last_scene.as_ref())
+                        .and_then(|sc| sc.hit_test(px, py))
+                        .cloned()
+                }
+            };
+
             match ev.kind {
                 PointerEventKind::Enter { .. } | PointerEventKind::Motion { .. } => {
-                    let hit = self
-                        .last_scene
-                        .as_ref()
-                        .and_then(|s| s.hit_test(x, y))
-                        .cloned();
-                    if hit != self.hovered {
-                        self.hovered = hit;
-                        needs_redraw = true;
+                    let hit = hit_for(self, &sid, x, y);
+                    let changed = if sid == SurfaceId::Bar {
+                        if hit != self.bar_hovered {
+                            self.bar_hovered = hit.clone();
+                            self.dirty = true;
+                            true
+                        } else {
+                            false
+                        }
+                    } else if let Some(ov) = self.overlays.get_mut(&sid) {
+                        if hit != ov.hovered {
+                            ov.hovered = hit.clone();
+                            ov.layout_dirty = true;
+                            ov.paint_dirty = true;
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    };
+                    if changed {
+                        let _ = self.app.on_interaction(ShellInteraction::Hover {
+                            surface: sid,
+                            widget: hit,
+                        });
+                        needs_sync = true;
                     }
                 }
                 PointerEventKind::Leave { .. } => {
-                    if self.hovered.take().is_some() {
-                        needs_redraw = true;
+                    let changed = if sid == SurfaceId::Bar {
+                        if self.bar_hovered.take().is_some() {
+                            self.dirty = true;
+                            true
+                        } else {
+                            false
+                        }
+                    } else if let Some(ov) = self.overlays.get_mut(&sid) {
+                        if ov.hovered.take().is_some() {
+                            ov.layout_dirty = true;
+                            ov.paint_dirty = true;
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    };
+                    if changed {
+                        let _ = self.app.on_interaction(ShellInteraction::Hover {
+                            surface: sid,
+                            widget: None,
+                        });
+                        needs_sync = true;
                     }
                 }
                 PointerEventKind::Press { button: 0x110, .. } => {
-                    if let Some(target) = self
-                        .last_scene
-                        .as_ref()
-                        .and_then(|s| s.hit_test(x, y))
-                        .cloned()
-                        && self.app.on_interaction(ShellInteraction::Click(target))
+                    if let Some(widget) = hit_for(self, &sid, x, y)
+                        && self
+                            .app
+                            .on_interaction(ShellInteraction::Click { surface: sid, widget })
                     {
-                        needs_redraw = true;
+                        self.dirty = true;
+                        self.overlays_dirty = true;
+                        needs_sync = true;
                     }
                 }
                 PointerEventKind::Axis { vertical, .. } => {
@@ -857,16 +1661,14 @@ impl PointerHandler for HostState {
                         vertical.absolute
                     };
                     if delta.abs() > 0.01 {
-                        let target = self
-                            .last_scene
-                            .as_ref()
-                            .and_then(|s| s.hit_test(self.pointer_pos.0, self.pointer_pos.1))
-                            .cloned();
+                        let target = hit_for(self, &sid, self.pointer_pos.0, self.pointer_pos.1);
                         if self.app.on_interaction(ShellInteraction::Scroll {
+                            surface: sid,
                             target,
                             delta_y: delta,
                         }) {
-                            needs_redraw = true;
+                            self.dirty = true;
+                            needs_sync = true;
                         }
                     }
                 }
@@ -874,10 +1676,8 @@ impl PointerHandler for HostState {
             }
         }
 
-        if needs_redraw {
-            self.sync_geometry_if_changed(qh);
-            self.dirty = true;
-            self.render_if_dirty(qh);
+        if needs_sync {
+            self.sync_all_surfaces(qh, Instant::now());
         }
     }
 }
@@ -895,36 +1695,36 @@ smithay_client_toolkit::delegate_dispatch2!(HostState);
 
 impl Dispatch<ExtBackgroundEffectManagerV1, ()> for HostState {
     fn event(
-        _state: &mut Self,
-        _proxy: &ExtBackgroundEffectManagerV1,
-        _event: <ExtBackgroundEffectManagerV1 as wayland_client::Proxy>::Event,
-        _data: &(),
-        _conn: &Connection,
-        _qh: &QueueHandle<Self>,
+        _: &mut Self,
+        _: &ExtBackgroundEffectManagerV1,
+        _: <ExtBackgroundEffectManagerV1 as Proxy>::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
     ) {
     }
 }
 
 impl Dispatch<ExtBackgroundEffectSurfaceV1, ()> for HostState {
     fn event(
-        _state: &mut Self,
-        _proxy: &ExtBackgroundEffectSurfaceV1,
-        _event: <ExtBackgroundEffectSurfaceV1 as wayland_client::Proxy>::Event,
-        _data: &(),
-        _conn: &Connection,
-        _qh: &QueueHandle<Self>,
+        _: &mut Self,
+        _: &ExtBackgroundEffectSurfaceV1,
+        _: <ExtBackgroundEffectSurfaceV1 as Proxy>::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
     ) {
     }
 }
 
 impl Dispatch<WpFractionalScaleManagerV1, ()> for HostState {
     fn event(
-        _state: &mut Self,
-        _proxy: &WpFractionalScaleManagerV1,
-        _event: <WpFractionalScaleManagerV1 as wayland_client::Proxy>::Event,
-        _data: &(),
-        _conn: &Connection,
-        _qh: &QueueHandle<Self>,
+        _: &mut Self,
+        _: &WpFractionalScaleManagerV1,
+        _: <WpFractionalScaleManagerV1 as Proxy>::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
     ) {
     }
 }
@@ -932,10 +1732,10 @@ impl Dispatch<WpFractionalScaleManagerV1, ()> for HostState {
 impl Dispatch<WpFractionalScaleV1, ScaleTarget> for HostState {
     fn event(
         state: &mut Self,
-        _proxy: &WpFractionalScaleV1,
+        _: &WpFractionalScaleV1,
         event: wp_fractional_scale_v1::Event,
         target: &ScaleTarget,
-        _conn: &Connection,
+        _: &Connection,
         qh: &QueueHandle<Self>,
     ) {
         if let wp_fractional_scale_v1::Event::PreferredScale { scale } = event {
@@ -945,7 +1745,7 @@ impl Dispatch<WpFractionalScaleV1, ScaleTarget> for HostState {
                     if (new_scale - state.scale).abs() > 0.001 {
                         state.scale = new_scale;
                         state.dirty = true;
-                        state.render_if_dirty(qh);
+                        state.render_bar_if_dirty(qh);
                     }
                 }
                 ScaleTarget::Wallpaper => {
@@ -959,6 +1759,17 @@ impl Dispatch<WpFractionalScaleV1, ScaleTarget> for HostState {
                         state.commit_ready_wallpaper_if_needed();
                     }
                 }
+                ScaleTarget::Overlay(sid) => {
+                    if let Some(ov) = state.overlays.get_mut(sid)
+                        && (new_scale - ov.scale).abs() > 0.001
+                    {
+                        ov.scale = new_scale;
+                        ov.layout_dirty = true;
+                        ov.paint_dirty = true;
+                        let sid_owned = sid.clone();
+                        state.render_overlay_if_dirty(&sid_owned, qh, Instant::now());
+                    }
+                }
             }
         }
     }
@@ -966,24 +1777,106 @@ impl Dispatch<WpFractionalScaleV1, ScaleTarget> for HostState {
 
 impl Dispatch<WpViewporter, ()> for HostState {
     fn event(
-        _state: &mut Self,
-        _proxy: &WpViewporter,
-        _event: <WpViewporter as wayland_client::Proxy>::Event,
-        _data: &(),
-        _conn: &Connection,
-        _qh: &QueueHandle<Self>,
+        _: &mut Self,
+        _: &WpViewporter,
+        _: <WpViewporter as Proxy>::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
     ) {
     }
 }
 
 impl Dispatch<WpViewport, ()> for HostState {
     fn event(
-        _state: &mut Self,
-        _proxy: &WpViewport,
-        _event: <WpViewport as wayland_client::Proxy>::Event,
-        _data: &(),
-        _conn: &Connection,
-        _qh: &QueueHandle<Self>,
+        _: &mut Self,
+        _: &WpViewport,
+        _: <WpViewport as Proxy>::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
     ) {
+    }
+}
+
+impl Dispatch<ZwpTextInputManagerV3, ()> for HostState {
+    fn event(
+        _: &mut Self,
+        _: &ZwpTextInputManagerV3,
+        _: <ZwpTextInputManagerV3 as Proxy>::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<ZwpTextInputV3, ()> for HostState {
+    fn event(
+        state: &mut Self,
+        proxy: &ZwpTextInputV3,
+        event: zwp_text_input_v3::Event,
+        _: &(),
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        match event {
+            zwp_text_input_v3::Event::Enter { surface } => {
+                if state.surface_id_for_wl(&surface) != Some(SurfaceId::Launcher) {
+                    return;
+                }
+                state.ime_focused = true;
+                state.ime_pending = PendingImeUpdate::default();
+                proxy.enable();
+                proxy.set_content_type(ContentHint::None, ContentPurpose::Normal);
+                if let Some(ov) = state.overlays.get_mut(&SurfaceId::Launcher)
+                    && let Some(rect) = ov.spec.ime_cursor_rect
+                {
+                    proxy.set_cursor_rectangle(rect.0, rect.1, rect.2, rect.3);
+                    ov.last_ime_rect = Some(rect);
+                }
+                proxy.commit();
+            }
+            zwp_text_input_v3::Event::Leave { .. } => {
+                state.ime_focused = false;
+                state.ime_pending = PendingImeUpdate::default();
+                proxy.disable();
+                proxy.commit();
+                if state.app.on_ime_done(PendingImeUpdate::default()) {
+                    state.overlays_dirty = true;
+                    state.sync_all_surfaces(qh, Instant::now());
+                }
+            }
+            zwp_text_input_v3::Event::PreeditString {
+                text,
+                cursor_begin,
+                cursor_end,
+            } => {
+                state.ime_pending.preedit_updated = true;
+                state.ime_pending.preedit = text.map(|t| PreeditState {
+                    text: t,
+                    cursor_begin: cursor_begin.max(0) as usize,
+                    cursor_end: cursor_end.max(0) as usize,
+                });
+            }
+            zwp_text_input_v3::Event::CommitString { text } => {
+                state.ime_pending.commit = text;
+            }
+            zwp_text_input_v3::Event::DeleteSurroundingText {
+                before_length,
+                after_length,
+            } => {
+                state.ime_pending.delete_before = before_length;
+                state.ime_pending.delete_after = after_length;
+            }
+            zwp_text_input_v3::Event::Done { serial: _ } => {
+                let pending = std::mem::take(&mut state.ime_pending);
+                if state.app.on_ime_done(pending) {
+                    state.overlays_dirty = true;
+                    state.sync_all_surfaces(qh, Instant::now());
+                }
+            }
+            _ => {}
+        }
     }
 }

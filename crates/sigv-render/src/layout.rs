@@ -21,9 +21,15 @@ pub enum WidgetId {
     DistroMenu,
     WorkspaceSlot(u8),
     WorkspaceRail,
+    WorkspaceStep(i8),
     MediaPill,
     StatusCluster,
     ClockTrigger,
+    LauncherTab(u8),
+    LauncherItem(usize),
+    NotifyCard(u32),
+    NotifyDismiss(u32),
+    NotifyAction(u32, String),
     Custom(String),
 }
 

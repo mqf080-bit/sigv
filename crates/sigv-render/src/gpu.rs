@@ -44,14 +44,47 @@ struct QuadInstance {
     _pad: [u32; 3],
 }
 
-/// Convert 8-bit sRGB color into normalized `[0.0, 1.0]` sRGB floats for direct Wayland
-/// non-sRGB swapchain compositing (`R_fb <= A_fb` invariant guaranteed in both Dark & Light mode).
-fn rgba_to_srgb_f32(c: Rgba8) -> [f32; 4] {
+/// Per-frame GPU animation transform applied without resizing the Wayland swapchain.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FrameTransform {
+    /// Physical-pixel translation offset applied to every rendered quad.
+    pub offset_x_px: f32,
+    pub offset_y_px: f32,
+    /// Optional 90-degree hardware Scissor curtain clip rect in physical pixels.
+    pub curtain_clip: Option<PhysicalRect>,
+    /// Global alpha multiplier (`0.0..=1.0`, `1.0` for pure Slide + Clip Curtain).
+    pub opacity: f32,
+}
+
+impl Default for FrameTransform {
+    fn default() -> Self {
+        Self {
+            offset_x_px: 0.0,
+            offset_y_px: 0.0,
+            curtain_clip: None,
+            opacity: 1.0,
+        }
+    }
+}
+
+fn intersect_phys(a: PhysicalRect, b: PhysicalRect) -> PhysicalRect {
+    let x0 = a.x.max(b.x);
+    let y0 = a.y.max(b.y);
+    let x1 = (a.x + a.w).min(b.x + b.w);
+    let y1 = (a.y + a.h).min(b.y + b.h);
+    PhysicalRect {
+        x: x0,
+        y: y0,
+        w: (x1 - x0).max(0),
+        h: (y1 - y0).max(0),
+    }
+}
+fn rgba_to_srgb_f32(c: Rgba8, opacity: f32) -> [f32; 4] {
     [
         f32::from(c.r) / 255.0,
         f32::from(c.g) / 255.0,
         f32::from(c.b) / 255.0,
-        f32::from(c.a) / 255.0,
+        (f32::from(c.a) / 255.0) * opacity.clamp(0.0, 1.0),
     ]
 }
 
@@ -451,6 +484,7 @@ impl GpuContext {
         phys_w: u32,
         phys_h: u32,
         commands: &[PaintCmd],
+        transform: FrameTransform,
         engine: &mut TextAndAtlasEngine,
     ) -> Result<(), GpuError> {
         if phys_w == 0 || phys_h == 0 {
@@ -464,8 +498,16 @@ impl GpuContext {
             w: phys_w as i32,
             h: phys_h as i32,
         };
-        let mut clip_stack = vec![full_scissor];
-        let mut batches: Vec<(PhysicalRect, Vec<QuadInstance>)> = vec![(full_scissor, Vec::new())];
+        let root_scissor = match transform.curtain_clip {
+            Some(c) => intersect_phys(full_scissor, c),
+            None => full_scissor,
+        };
+        let dx = transform.offset_x_px;
+        let dy = transform.offset_y_px;
+        let opacity = transform.opacity;
+
+        let mut clip_stack = vec![root_scissor];
+        let mut batches: Vec<(PhysicalRect, Vec<QuadInstance>)> = vec![(root_scissor, Vec::new())];
 
         let push_quad = |batches: &mut Vec<(PhysicalRect, Vec<QuadInstance>)>,
                          clip: PhysicalRect,
@@ -482,7 +524,14 @@ impl GpuContext {
         for cmd in commands {
             match cmd {
                 PaintCmd::PushClip(c) => {
-                    clip_stack.push(*c);
+                    let shifted = PhysicalRect {
+                        x: c.x + dx.round() as i32,
+                        y: c.y + dy.round() as i32,
+                        w: c.w,
+                        h: c.h,
+                    };
+                    let parent = *clip_stack.last().unwrap_or(&root_scissor);
+                    clip_stack.push(intersect_phys(parent, shifted));
                 }
                 PaintCmd::PopClip => {
                     if clip_stack.len() > 1 {
@@ -493,14 +542,19 @@ impl GpuContext {
                     if rect.w <= 0 || rect.h <= 0 || color.a == 0 {
                         continue;
                     }
-                    let clip = *clip_stack.last().unwrap_or(&full_scissor);
+                    let clip = *clip_stack.last().unwrap_or(&root_scissor);
                     push_quad(
                         &mut batches,
                         clip,
                         QuadInstance {
-                            rect: [rect.x as f32, rect.y as f32, rect.w as f32, rect.h as f32],
+                            rect: [
+                                rect.x as f32 + dx,
+                                rect.y as f32 + dy,
+                                rect.w as f32,
+                                rect.h as f32,
+                            ],
                             uv: [0.0, 0.0, 1.0, 1.0],
-                            color: rgba_to_srgb_f32(*color),
+                            color: rgba_to_srgb_f32(*color, opacity),
                             mode: 0,
                             _pad: [0; 3],
                         },
@@ -512,15 +566,15 @@ impl GpuContext {
                     buffer,
                     color,
                 } => {
-                    let clip = *clip_stack.last().unwrap_or(&full_scissor);
-                    let tint = rgba_to_srgb_f32(*color);
+                    let clip = *clip_stack.last().unwrap_or(&root_scissor);
+                    let tint = rgba_to_srgb_f32(*color, opacity);
                     for run in buffer.layout_runs() {
                         let line_y = origin_y_px + run.line_y;
                         for glyph in run.glyphs {
                             let physical = glyph.physical((*origin_x_px, line_y), 1.0);
                             if let Some(cached) = engine.ensure_glyph(physical.cache_key) {
-                                let gx = (physical.x + cached.left) as f32;
-                                let gy = (physical.y - cached.top) as f32;
+                                let gx = (physical.x + cached.left) as f32 + dx;
+                                let gy = (physical.y - cached.top) as f32 + dy;
                                 let r = cached.region;
                                 push_quad(
                                     &mut batches,
@@ -552,14 +606,19 @@ impl GpuContext {
                     }
                     let size = rect.w.min(rect.h).max(8) as u32;
                     if let Some(r) = engine.ensure_svg_icon(key, svg, size) {
-                        let clip = *clip_stack.last().unwrap_or(&full_scissor);
+                        let clip = *clip_stack.last().unwrap_or(&root_scissor);
                         push_quad(
                             &mut batches,
                             clip,
                             QuadInstance {
-                                rect: [rect.x as f32, rect.y as f32, rect.w as f32, rect.h as f32],
+                                rect: [
+                                    rect.x as f32 + dx,
+                                    rect.y as f32 + dy,
+                                    rect.w as f32,
+                                    rect.h as f32,
+                                ],
                                 uv: [r.u0, r.v0, r.u1, r.v1],
-                                color: rgba_to_srgb_f32(*color),
+                                color: rgba_to_srgb_f32(*color, opacity),
                                 mode: 2,
                                 _pad: [0; 3],
                             },
