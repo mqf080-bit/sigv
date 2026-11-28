@@ -1,0 +1,5 @@
+# Clean SIGV sandbox baseline theme fixture (copied into /tmp/sigv-dev-XXXX/config/sigv/)
+polarity = "dark"
+material = "blur"
+outline_1px = true
+sync_portal_color_scheme = false

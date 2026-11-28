@@ -1,0 +1,88 @@
+// SIGV Development Nested Niri 26.04 Config
+// Designed to run as a nested winit window inside KDE Plasma (Wayland).
+// NOTE:
+// - Never launch with `niri --session` when nested; host systemd/D-Bus/xdg-desktop-portal-kde stays untouched.
+// - Inside winit, Niri automatically maps `Mod` to `Alt` (zero conflict with KDE `Super`).
+
+input {
+    keyboard {
+        xkb {}
+    }
+    mouse {}
+    touchpad {
+        tap
+        natural-scroll
+    }
+}
+
+layout {
+    gaps 12
+    center-focused-column "never"
+
+    default-column-width { proportion 0.5; }
+
+    focus-ring {
+        width 2
+        active-color "#38bdf8"
+        inactive-color "#2b303a"
+    }
+
+    border {
+        off
+    }
+}
+
+prefer-no-csd
+
+hotkey-overlay {
+    skip-at-startup
+}
+
+screenshot-path null
+
+// Niri 26.04 native ext-background-effect-v1 blur for all SIGV layer-shell surfaces
+layer-rule {
+    match namespace="^sigv-"
+    background-effect {
+        blur true
+    }
+}
+
+binds {
+    // Open a terminal inside the nested Niri window to test window tiling & occlusion
+    Mod+T { spawn-sh "command -v kitty >/dev/null && exec kitty || command -v alacritty >/dev/null && exec alacritty || exec konsole"; }
+
+    // SIGV shell quick toggles (uses SIGV_BIN + SIGV_RUNTIME_DIR exported by dev/run-nested-niri.sh)
+    Mod+Space { spawn-sh "${SIGV_BIN:-sigv} toggle launcher"; }
+    Mod+C     { spawn-sh "${SIGV_BIN:-sigv} toggle control"; }
+    Mod+N     { spawn-sh "${SIGV_BIN:-sigv} toggle inbox"; }
+    Mod+M     { spawn-sh "${SIGV_BIN:-sigv} toggle media"; }
+
+    Mod+Q repeat=false { close-window; }
+    Mod+O repeat=false { toggle-overview; }
+
+    Mod+Left  { focus-column-left; }
+    Mod+Right { focus-column-right; }
+    Mod+Down  { focus-window-down; }
+    Mod+Up    { focus-window-up; }
+    Mod+H     { focus-column-left; }
+    Mod+L     { focus-column-right; }
+    Mod+J     { focus-window-down; }
+    Mod+K     { focus-window-up; }
+
+    // Workspaces 1..9 to exercise SIGV W4 5-slot Sliding Vernier Aperture
+    Mod+1 { focus-workspace 1; }
+    Mod+2 { focus-workspace 2; }
+    Mod+3 { focus-workspace 3; }
+    Mod+4 { focus-workspace 4; }
+    Mod+5 { focus-workspace 5; }
+    Mod+6 { focus-workspace 6; }
+    Mod+7 { focus-workspace 7; }
+    Mod+8 { focus-workspace 8; }
+    Mod+9 { focus-workspace 9; }
+
+    Mod+Page_Down { focus-workspace-down; }
+    Mod+Page_Up   { focus-workspace-up; }
+
+    Mod+Shift+E { quit skip-confirmation=true; }
+}

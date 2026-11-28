@@ -1,0 +1,62 @@
+#!/usr/bin/env bash
+# Launch an isolated nested Niri 26.04 window inside KDE Plasma (Wayland)
+# with private D-Bus session, mock services, and SIGV dev config.
+#
+# Usage:
+#   ./dev/run-nested-niri.sh [--no-build] [--no-mock-bus]
+
+set -euo pipefail
+
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+DO_BUILD=1
+export SIGV_WITH_MOCK_BUS=1
+
+for arg in "$@"; do
+    case "$arg" in
+        --no-build) DO_BUILD=0 ;;
+        --no-mock-bus) export SIGV_WITH_MOCK_BUS=0 ;;
+        -h|--help)
+            echo "Usage: $0 [--no-build] [--no-mock-bus]"
+            exit 0
+            ;;
+        *)
+            echo "Unknown option: $arg" >&2
+            exit 2
+            ;;
+    esac
+done
+
+if [[ "$DO_BUILD" == "1" ]]; then
+    echo "[sigv-dev] building sigv-daemon & sigv-cli..."
+    (cd "$REPO_ROOT" && cargo build -p sigv-daemon -p sigv-cli)
+fi
+
+SANDBOX_ROOT="$(mktemp -d /tmp/sigv-dev-XXXXXX)"
+cleanup() {
+    if [[ "$(readlink /tmp/sigv-dev-latest 2>/dev/null || true)" == "$SANDBOX_ROOT" ]]; then
+        rm -f /tmp/sigv-dev-latest
+    fi
+    if [[ "${SIGV_KEEP_SANDBOX:-0}" != "1" ]]; then
+        rm -rf "$SANDBOX_ROOT"
+    else
+        echo "[sigv-dev] kept sandbox directory: $SANDBOX_ROOT"
+    fi
+}
+trap cleanup EXIT
+
+mkdir -p "$SANDBOX_ROOT/config/sigv" "$SANDBOX_ROOT/runtime" "$SANDBOX_ROOT/logs"
+cp "$REPO_ROOT/dev/fixtures/sigv/"*.toml "$SANDBOX_ROOT/config/sigv/"
+
+export SIGV_REPO_ROOT="$REPO_ROOT"
+export SIGV_DEV_ROOT="$SANDBOX_ROOT"
+export XDG_CONFIG_HOME="$SANDBOX_ROOT/config"
+export SIGV_RUNTIME_DIR="$SANDBOX_ROOT/runtime"
+export SIGV_ISOLATED=1
+export SIGV_DAEMON_BIN="$REPO_ROOT/target/debug/sigv-daemon"
+export SIGV_BIN="$REPO_ROOT/target/debug/sigv"
+
+echo "[sigv-dev] launching nested niri 26.04 (Mod = Alt, Alt+Shift+E to exit)..."
+echo "[sigv-dev] sandbox: $SANDBOX_ROOT (host KDE & xdg-desktop-portal-kde untouched)"
+
+# IMPORTANT: Never pass `--session` to nested niri!
+exec dbus-run-session -- niri -c "$REPO_ROOT/dev/niri-dev.kdl" -- "$REPO_ROOT/dev/nested-entry.sh"

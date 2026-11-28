@@ -1,0 +1,5 @@
+# Clean SIGV sandbox baseline bar fixture
+edge = "bottom"
+height_px = 38
+left_width_px = 48
+vernier_slots = 5

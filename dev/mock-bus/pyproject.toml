@@ -1,0 +1,8 @@
+[project]
+name = "sigv-mock-bus"
+version = "0.1.0"
+description = "Isolated D-Bus mock service cluster for SIGV virtual harness"
+requires-python = ">=3.12"
+# Uses system PyGObject (gi.repository.Gio / GDBus) inside a uv-managed --system-site-packages venv
+# so the virtual harness runs cleanly offline with zero third-party PyPI dependency.
+dependencies = []
