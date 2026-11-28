@@ -1,0 +1,407 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>SIGV // 01 Chroma &amp; Visual Language Tokens</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="stylesheet" href="assets/sigv.css">
+<style>
+  .chroma-stage { display: grid; grid-template-columns: 560px 1fr; gap: 20px; align-items: start; }
+  .wall-hero { border: 1px solid var(--page-line2); background: var(--page-card); }
+  .wall-hero .pic { position: relative; aspect-ratio: 16 / 9; background-size: cover; background-position: center; border-bottom: 1px solid var(--page-line); }
+  .wall-hero .pic .zones { position: absolute; inset: 0; pointer-events: none; }
+  .z-box { position: absolute; border: 1px dashed rgba(255,255,255,0.65); background: rgba(0,0,0,0.28); font-family: var(--f-mono); font-size: 9px; color: #fff; padding: 2px 5px; letter-spacing: 0.08em; }
+  .wall-hero .info { padding: 14px 16px; display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+  .peak-dots { display: flex; gap: 6px; align-items: center; }
+  .peak-dot { display: inline-flex; align-items: center; gap: 5px; border: 1px solid var(--page-line2); padding: 3px 6px; font-family: var(--f-mono); font-size: 10px; }
+  .peak-dot i { width: 10px; height: 10px; display: inline-block; }
+
+  .base6-row { display: grid; grid-template-columns: repeat(6, 1fr); gap: 6px; margin-top: 10px; }
+  .b6 { border: 1px solid var(--page-line2); background: var(--page-card); cursor: pointer; text-align: left; }
+  .b6.on { border-color: var(--v); box-shadow: inset 0 0 0 1px var(--v); }
+  .b6 .img { height: 48px; background-size: cover; background-position: center; }
+  .b6 .lb { padding: 5px 6px; font-family: var(--f-mono); font-size: 9.5px; color: var(--tx); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+  .scheme-cards { display: grid; grid-template-columns: repeat(5, 1fr); gap: 8px; margin-bottom: 14px; }
+  .sc-card { border: 1px solid var(--page-line2); background: var(--page-card); padding: 12px; cursor: pointer; text-align: left; position: relative; }
+  .sc-card.on { border-color: var(--v); background: var(--page-card2); }
+  .sc-card.on::before { content: ""; position: absolute; left: 0; top: 0; right: 0; height: 2px; background: var(--v); }
+  .sc-card .nm { font-family: var(--f-mono); font-size: 11px; font-weight: 600; color: var(--tx); }
+  .sc-card .nt { font-size: 10.5px; color: var(--page-tx3); margin-top: 3px; line-height: 14px; min-height: 28px; }
+  .sc-card .sw { display: grid; grid-template-columns: repeat(6, 1fr); height: 18px; margin-top: 10px; border: 1px solid var(--page-line2); }
+
+  .token-grid { display: grid; grid-template-columns: repeat(6, 1fr); gap: 8px; }
+  .tok { border: 1px solid var(--page-line2); background: var(--page-card); }
+  .tok .chip { height: 74px; padding: 8px 10px; display: flex; flex-direction: column; justify-content: space-between; font-family: var(--f-mono); }
+  .tok .chip .k { font-size: 10px; font-weight: 600; letter-spacing: 0.08em; }
+  .tok .chip .hx { font-size: 12px; font-weight: 600; }
+  .tok .body { padding: 10px; border-top: 1px solid var(--page-line); }
+  .tok .role { font-size: 11.5px; font-weight: 600; color: var(--tx); }
+  .tok .lch { font-family: var(--f-mono); font-size: 10px; color: var(--page-tx3); margin-top: 4px; }
+  .tok .use { font-size: 11px; color: var(--page-tx3); margin-top: 6px; line-height: 15px; }
+
+  .derived-row { display: grid; grid-template-columns: repeat(6, 1fr); gap: 8px; margin-top: 8px; }
+  .d-tok { border: 1px solid var(--page-line); background: var(--page-card); padding: 8px 10px; display: flex; align-items: center; gap: 8px; font-family: var(--f-mono); font-size: 10px; }
+  .d-tok i { width: 16px; height: 16px; flex: none; border: 1px solid var(--page-line2); }
+
+  /* 2x2 Matrix */
+  .mat-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 16px; }
+  .mat-cell { border: 1px solid var(--page-line2); }
+  .mat-hd { display: flex; align-items: center; justify-content: space-between; padding: 10px 14px; background: var(--page-card); border-bottom: 1px solid var(--page-line); font-family: var(--f-mono); font-size: 11px; }
+  .mat-stage { position: relative; height: 248px; background-size: cover; background-position: center; padding: 24px; display: flex; align-items: center; justify-content: center; overflow: hidden; }
+  .mat-panel { width: 420px; padding: 16px 18px; border: 1px solid var(--edge); position: relative; }
+  .sg[data-mat="blur"] .mat-panel { box-shadow: inset 0 1px 0 var(--spec), 0 0 0 1px var(--seam); }
+  .mat-panel::before { content: ""; position: absolute; left: 0; top: 0; bottom: 0; width: 3px; background: var(--v); }
+  .mat-panel .mp-h { display: flex; justify-content: space-between; align-items: baseline; border-bottom: 1px solid var(--hair); padding-bottom: 10px; margin-bottom: 12px; }
+  .mat-panel .mp-t { font-family: var(--f-cond); font-size: 20px; font-weight: 600; }
+  .mat-panel .mp-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-bottom: 12px; }
+  .mat-panel .mp-tile { padding: 8px 10px; background: var(--elev-a); border: 1px solid var(--hair); }
+  .mat-panel .mp-tile.on { border-left: 2px solid var(--v); background-image: linear-gradient(var(--tint), var(--tint)); }
+  .mat-panel .mp-bar { height: 4px; background: var(--hair); position: relative; }
+  .mat-panel .mp-bar b { position: absolute; left: 0; top: 0; bottom: 0; background: var(--v); width: 68%; }
+
+  /* Typography */
+  .type-grid { display: grid; grid-template-columns: 1.35fr 1fr; gap: 20px; }
+  .type-box { border: 1px solid var(--page-line2); background: var(--page-card); }
+  .t-row { display: grid; grid-template-columns: 160px 1fr 170px; align-items: center; gap: 16px; padding: 18px 20px; border-bottom: 1px solid var(--page-line); }
+  .t-row:last-child { border-bottom: 0; }
+  .t-meta { font-family: var(--f-mono); font-size: 10px; color: var(--page-tx3); line-height: 16px; }
+  .t-meta b { display: block; color: var(--v); font-size: 11px; margin-bottom: 2px; }
+
+  .tnum-proof { padding: 18px 20px; border-bottom: 1px solid var(--page-line); }
+  .tnum-cols { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; margin-top: 12px; }
+  .tnum-col { border: 1px solid var(--page-line); padding: 12px; background: var(--page-card2); font-family: var(--f-mono); font-size: 20px; line-height: 28px; position: relative; }
+  .tnum-col .guide { position: absolute; top: 0; bottom: 0; right: 12px; width: 1px; background: var(--v); opacity: 0.45; }
+  .cjk-box { padding: 18px 20px; }
+
+  /* Geometry, Icons, Controls */
+  .spec-split { display: grid; grid-template-columns: 1fr 1.15fr; gap: 20px; }
+  .panel-card { border: 1px solid var(--page-line2); background: var(--page-card); padding: 20px; }
+  .line-demos { display: flex; flex-direction: column; gap: 14px; }
+  .ld { display: grid; grid-template-columns: 150px 1fr 120px; align-items: center; gap: 14px; }
+  .icon-grid { display: grid; grid-template-columns: repeat(9, 1fr); gap: 1px; background: var(--page-line); border: 1px solid var(--page-line); }
+  .ic-cell { background: var(--page-card); height: 64px; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 6px; color: var(--tx); }
+  .ic-cell span { font-family: var(--f-mono); font-size: 9px; color: var(--page-tx3); letter-spacing: 0.04em; }
+
+  .ctrl-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 16px; margin-top: 20px; }
+  .ctrl-card { border: 1px solid var(--page-line2); background: var(--page-card); padding: 18px; display: flex; flex-direction: column; gap: 14px; }
+  .ctrl-card h4 { margin: 0; font-family: var(--f-mono); font-size: 10.5px; letter-spacing: 0.1em; color: var(--v); text-transform: uppercase; }
+  .btn-row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+  .sig-btn { height: 30px; padding: 0 14px; border: 1px solid var(--hair); background: var(--elev-sub); font-family: var(--f-mono); font-size: 11px; letter-spacing: 0.06em; display: inline-flex; align-items: center; gap: 6px; }
+  .sig-btn.pri { background: var(--v); border-color: var(--v); color: var(--onv); font-weight: 600; }
+  .sig-btn.edge { border-left: 3px solid var(--v); background: var(--tint); color: var(--tx); }
+  .sig-btn.ter { border-color: var(--ter); color: var(--ter); background: var(--ttint); }
+
+  .all29 { display: grid; grid-template-columns: repeat(10, 1fr); gap: 6px; margin-top: 12px; }
+  .all29 button { border: 1px solid var(--page-line); padding: 0; cursor: pointer; background: var(--page-card); text-align: left; }
+  .all29 button.on { border-color: var(--v); box-shadow: inset 0 0 0 1px var(--v); }
+  .all29 .th { height: 46px; background-size: cover; background-position: center; }
+  .all29 .sw3 { display: grid; grid-template-columns: repeat(3, 1fr); height: 4px; }
+  .all29 .id { padding: 3px 5px; font-family: var(--f-mono); font-size: 9px; color: var(--page-tx3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+</style>
+</head>
+<body class="page">
+<div id="top"></div>
+<main class="rv-wrap" id="app"></main>
+<script src="assets/chroma-data.js"></script>
+<script src="assets/sigv.js"></script>
+<script>
+(function () {
+  const S = window.SIGV, st = S.state;
+  const topEl = document.getElementById('top'), app = document.getElementById('app');
+
+  const TOKEN_META = [
+    ['sig-vivid', '鲜艳重点色', 'Primary Signal · ≤8% area · active edge, workspace, playhead'],
+    ['sig-soft', '低饱和度浅色', 'Soft Tint · 8% dark wash / 62% light card highlight'],
+    ['sig-secondary', '辅助强调色', 'Secondary Accent · MEM gauge, brightness fader, media'],
+    ['sig-tertiary', '语义告警色', 'Tertiary Signal · MUTE, thermal alert, critical notify'],
+    ['surface-base', '主承载底面', 'Neutral Base · warm-de-mudded obsidian / cold mineral'],
+    ['surface-elevated', '次级容器面', 'Neutral Elevated · inactive tiles, recessed wells, hairlines'],
+  ];
+
+  function render() {
+    const T = S.apply(document.body, st);
+    const w = S.WALLS[st.wall];
+    const sch = S.scheme(st.wall, st.scheme);
+    topEl.innerHTML = S.topbar('01-chroma-and-tokens.html');
+
+    const base6 = S.WALLS.filter(x => x.baseline);
+    const peaksHtml = w.peaks.map(p => `<span class="peak-dot"><i style="background:${p.hex}"></i>${p.hex} · H${Math.round(p.h)}°</span>`).join('');
+
+    const schemeCards = S.SCHEME_NAMES.map((name, i) => {
+      const sc = S.scheme(st.wall, i);
+      const tk = sc[st.pol];
+      const sw = ['sig-vivid','sig-soft','sig-secondary','sig-tertiary','surface-base','surface-elevated'].map(k => `<i style="background:${tk[k]}"></i>`).join('');
+      return `<button class="sc-card${i === st.scheme ? ' on' : ''}" data-pick-scheme="${i}">
+        <div class="nm">${i < 3 ? '0' + (i + 1) : 'P' + (i - 2)} // ${sc.name}</div>
+        <div class="nt">${sc.note}</div>
+        <div class="sw">${sw}</div>
+      </button>`;
+    }).join('');
+
+    const tokenCards = TOKEN_META.map(([k, cn, use]) => {
+      const hx = T[k], lch = S.oklch(hx), ink = S.inkOn(hx);
+      const cr = k.startsWith('surface') ? '' : ` · ${S.contrast(hx, T['surface-base']).toFixed(1)}:1`;
+      return `<div class="tok">
+        <div class="chip" style="background:${hx};color:${ink}">
+          <span class="k">${k.toUpperCase()}</span>
+          <span class="hx">${hx.toUpperCase()}</span>
+        </div>
+        <div class="body">
+          <div class="role">${cn}</div>
+          <div class="lch num">L${(lch.L * 100).toFixed(0)} C${lch.C.toFixed(3)} H${lch.H.toFixed(0)}°${cr}</div>
+          <div class="use">${use}</div>
+        </div>
+      </div>`;
+    }).join('');
+
+    const derived = [
+      ['text-primary', `TX ${T.contrast.text}:1`],
+      ['text-secondary', `TX2 ${T.contrast.secondary}:1`],
+      ['text-muted', `TX3 ${T.contrast.muted}:1`],
+      ['border-hairline', '1PX HAIR'],
+      ['border-strong', '1PX EDGE'],
+      ['on-vivid', `ON-V ${T.contrast.onVivid}:1`],
+    ].map(([k, lb]) => `<div class="d-tok"><i style="background:${T[k]}"></i><div><div><b>${k}</b></div><div style="color:var(--page-tx3)">${T[k].toUpperCase()} · ${lb}</div></div></div>`).join('');
+
+    const matPairs = [
+      ['dark', 'blur', 'DARK MODE × FROSTED BLUR (DEFAULT)'],
+      ['dark', 'matte', 'DARK MODE × MATTE SOLID (ZERO BLUR)'],
+      ['light', 'blur', 'LIGHT MODE × FROSTED BLUR'],
+      ['light', 'matte', 'LIGHT MODE × MATTE SOLID'],
+    ];
+    const matrixHtml = matPairs.map(([pol, mat, title], idx) => {
+      const tk = S.tokens(st.wall, st.scheme, pol);
+      const a = mat === 'blur' ? tk['alpha-blur'] : tk['alpha-matte'];
+      return `<div class="mat-cell">
+        <div class="mat-hd"><span><b>0${idx + 1}</b> // ${title}</span><span class="num" style="color:var(--page-tx3)">α ${a.toFixed(2)} · TX ${tk.contrast.text}:1 · VIV ${tk.contrast.vivid}:1</span></div>
+        <div class="mat-stage" data-mat-scope="${pol}-${mat}" style="background-image:url('${w.path}')">
+          <div class="sf inline mat-panel">
+            <div class="mp-h">
+              <div><div class="micro c-v">SIGV // SURFACE SPECIMEN</div><div class="mp-t">${w.label} · ${pol.toUpperCase()}</div></div>
+              <span class="tag v">${mat.toUpperCase()}</span>
+            </div>
+            <div class="mp-grid">
+              <div class="mp-tile on"><div class="micro c-v">ACTIVE STATE</div><div style="font-size:12px;font-weight:600;margin-top:3px">ATLAS-5G · 866M</div></div>
+              <div class="mp-tile"><div class="micro c-tx3">STANDBY STATE</div><div style="font-size:12px;color:var(--tx2);margin-top:3px">Night Light · Off</div></div>
+            </div>
+            <div class="mp-bar"><b></b></div>
+            <div style="display:flex;justify-content:space-between;margin-top:8px" class="micro c-tx3">
+              <span>1PX HAIRLINE + 2PX SIGNAL EDGE</span>
+              <span class="num c-tx">68% · 00:15</span>
+            </div>
+          </div>
+        </div>
+      </div>`;
+    }).join('');
+
+    const iconNames = Object.keys(S.P).slice(0, 36);
+    const iconsHtml = iconNames.map(k => `<div class="ic-cell">${S.icon(k, 16)}<span>${k}</span></div>`).join('');
+
+    app.innerHTML = `
+      <section class="rv-hero">
+        <div>
+          <div class="kicker">SPEC 01 // CHROMA ENGINE &amp; VISUAL LANGUAGE</div>
+          <h1>动态 6 色色彩系统与视觉语言标本</h1>
+          <p class="sub">参考 Samsung One UI Color Palette / HCT 感知空间逻辑，采用 OKLCH 色相聚类与暖色中性底去泥校准；所有 Token 均经过最恶劣模糊底色对比度锁死，确保暗夜与极亮雪峰壁纸下皆锋利清晰。</p>
+        </div>
+        <div class="meta-box">
+          <dl class="kv">
+            <dt>ENGINE</dt><dd>OKLCH SALIENCE CLUSTER</dd>
+            <dt>WALLPAPER</dt><dd>${w.id} ${w.file}</dd>
+            <dt>MEAN / P95 LUM</dt><dd class="num">${(w.meanY*100).toFixed(1)}% / ${(w.p95Y*100).toFixed(1)}%</dd>
+            <dt>POLARITY / MAT</dt><dd>${st.pol.toUpperCase()} · ${st.mat.toUpperCase()} · α${(st.mat==='blur'?T['alpha-blur']:T['alpha-matte']).toFixed(2)}</dd>
+          </dl>
+        </div>
+      </section>
+
+      <div class="rv-h">
+        <h2><span class="ix">01</span>真实壁纸取色与 One UI 多候选色板 // CHROMA EXTRACTION</h2>
+        <p>单张壁纸生成 3 组动态候选（01 VIVID 主鲜艳 / 02 ADJACENT 邻近次色 / 03 INDUSTRIAL 极克制工业）+ 2 套静态工业预设。</p>
+      </div>
+      <div class="chroma-stage">
+        <div>
+          <div class="wall-hero">
+            <div class="pic" style="background-image:url('${w.path}')">
+              <div class="zones">
+                <div class="z-box" style="left:0;right:0;bottom:0;height:14px">BAR LUM ${(w.zones.bar*100).toFixed(0)}%</div>
+                <div class="z-box" style="right:0;top:0;bottom:14px;width:21%">DRAWER ${(w.zones.drawer*100).toFixed(0)}%</div>
+                <div class="z-box" style="left:33%;top:22%;width:32%;height:34%">LAUNCHER ${(w.zones.center*100).toFixed(0)}%</div>
+              </div>
+            </div>
+            <div class="info">
+              <div><div class="micro c-v">${w.id} // ${w.label}</div><div class="micro c-tx3" style="margin-top:3px">${w.w}×${w.h} · ${w.mood}</div></div>
+              <div class="peak-dots">${peaksHtml}</div>
+            </div>
+          </div>
+          <div class="base6-row">
+            ${base6.map(b => {
+              const i = S.WALLS.indexOf(b);
+              return `<button class="b6${i === st.wall ? ' on' : ''}" data-pick-wall="${i}"><div class="img" style="background-image:url('${b.thumb}')"></div><div class="lb">${b.id} ${b.label}</div></button>`;
+            }).join('')}
+          </div>
+        </div>
+
+        <div>
+          <div class="micro c-tx3" style="margin-bottom:8px">ONE UI STYLE CANDIDATE PALETTES — CLICK TO HARD-SWITCH</div>
+          <div class="scheme-cards">${schemeCards}</div>
+          <div class="micro c-tx3" style="margin-bottom:8px">6 CORE SEMANTIC TOKENS — ${sch.name} (${st.pol.toUpperCase()} POLARITY)</div>
+          <div class="token-grid">${tokenCards}</div>
+          <div class="derived-row">${derived}</div>
+        </div>
+      </div>
+
+      <details style="margin-top:16px;border:1px solid var(--page-line2);background:var(--page-card);padding:12px 16px">
+        <summary class="micro" style="cursor:pointer;color:var(--tx)">EXPAND FULL 29-WALLPAPER REPOSITORY MATRIX (../../../Wallpapers/)</summary>
+        <div class="all29">
+          ${S.WALLS.map((aw, i) => {
+            const tk = aw.schemes[0][st.pol];
+            return `<button class="${i === st.wall ? 'on' : ''}" data-pick-wall="${i}" title="${aw.file}">
+              <div class="th" style="background-image:url('${aw.thumb}')"></div>
+              <div class="sw3"><i style="background:${tk['sig-vivid']}"></i><i style="background:${tk['sig-secondary']}"></i><i style="background:${tk['sig-tertiary']}"></i></div>
+              <div class="id">${aw.id} ${aw.label}</div>
+            </button>`;
+          }).join('')}
+        </div>
+      </details>
+
+      <div class="rv-h">
+        <h2><span class="ix">02</span>双极性与双材质 2×2 正交对照矩阵 // POLARITY × MATERIAL</h2>
+        <p>同屏比对 Dark/Light 与 Frosted Blur（Niri 原生模糊 + 1px 光学高光线）/ Matte Solid（零模糊工业实底）在当前真实壁纸上的切割表现。</p>
+      </div>
+      <div class="mat-grid">${matrixHtml}</div>
+
+      <div class="rv-h">
+        <h2><span class="ix">03</span>四级排版梯队与等宽数字零抖动验证 // TYPOGRAPHY &amp; TABULAR-NUMS</h2>
+        <p>严格收敛为 4 个字号梯队，IBM Plex Sans / Condensed / Mono + Noto Sans CJK SC 混排，全部动态读数强制 tabular-nums。</p>
+      </div>
+      <div class="type-grid">
+        <div class="type-box">
+          <div class="t-row">
+            <div class="t-meta"><b>TIER 01 // MICRO</b>10px–11px · IBM Plex Mono<br>Uppercase · +0.08em</div>
+            <div class="micro-l">CPU 14% · GPU 03% · MEM 38% · ATLAS-5G · NIRI 26.04 · ESC CLOSE</div>
+            <div class="t-meta" style="text-align:right">标签 / 快捷键 / 遥测代码</div>
+          </div>
+          <div class="t-row">
+            <div class="t-meta"><b>TIER 02 // BODY</b>12px–13px · IBM Plex Sans<br>Regular / Medium · 1.45 LH</div>
+            <div style="font-size:13px;line-height:19px">Release build finished · <code>sigv 0.1.0</code> 静态视觉奠基完成，所有图层严格 90° 像素对齐。</div>
+            <div class="t-meta" style="text-align:right">状态栏 / 通知正文 / 按钮</div>
+          </div>
+          <div class="t-row">
+            <div class="t-meta"><b>TIER 03 // TITLE</b>14px–16px · IBM Plex Sans<br>SemiBold · 1.3 LH</div>
+            <div style="font-size:16px;font-weight:600;line-height:21px">Hyperion Drift — 信号纪元启动令 · SIGV Shell</div>
+            <div class="t-meta" style="text-align:right">卡片标题 / 启动器主项 / 曲目</div>
+          </div>
+          <div class="t-row">
+            <div class="t-meta"><b>TIER 04 // DISPLAY</b>20px–28px · Plex Condensed<br>SemiBold · Tabular Nums</div>
+            <div style="font-family:var(--f-cond);font-size:28px;font-weight:600;line-height:32px" class="num">00:15:42 <span style="color:var(--tx3);font-weight:400">//</span> 68% <span style="color:var(--v)">518 400</span></div>
+            <div class="t-meta" style="text-align:right">抽屉大时钟 / OSD 主读数</div>
+          </div>
+        </div>
+
+        <div class="type-box">
+          <div class="tnum-proof">
+            <div class="micro c-v">TABULAR-NUMS VERTICAL ALIGNMENT PROOF (0PX JITTER)</div>
+            <div class="tnum-cols">
+              <div class="tnum-col num"><div class="guide"></div><div>00:11:11</div><div>00:15:42</div><div>23:58:88</div></div>
+              <div class="tnum-col num"><div class="guide"></div><div>CPU 01%</div><div>CPU 14%</div><div>CPU 98%</div></div>
+              <div class="tnum-col num"><div class="guide"></div><div>1,111.1</div><div>4,096.0</div><div>8,888.8</div></div>
+            </div>
+          </div>
+          <div class="cjk-box">
+            <div class="micro c-v" style="margin-bottom:8px">CJK + LATIN + MONO OPTICAL BASELINE TEST</div>
+            <div style="font-size:13px;line-height:22px;color:var(--tx)">
+              <div>当前工作区 <span class="tag v" style="vertical-align:1px">02</span> 正在运行 <span class="mono">cargo build --release</span>，核显占用 <span class="mono num c-v">0.0%</span>。</div>
+              <div style="color:var(--tx2);margin-top:6px">信号校准完成：壁纸 <span class="mono">${w.id} ${w.label}</span>，对比度 <span class="mono num">${T.contrast.text.toFixed(2)}:1</span>，绝对零圆角。</div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="rv-h">
+        <h2><span class="ix">04</span>线框纪律、几何直角图标库与原子控件标本 // GEOMETRY &amp; PRIMITIVES</h2>
+        <p>1.5px 等宽线框、square 端帽、miter 锐角拐点；全控件严格 0px 圆角，100% 轴对齐 Quad 管线友好。</p>
+      </div>
+      <div class="spec-split">
+        <div class="panel-card">
+          <div class="micro c-v" style="margin-bottom:14px">HAIRLINE · EDGE · SIGNAL BLADE SPEC</div>
+          <div class="line-demos">
+            <div class="ld"><span class="micro c-tx2">1PX HAIRLINE</span><div style="height:1px;background:var(--hair)"></div><span class="micro c-tx3">INTERNAL SPLIT</span></div>
+            <div class="ld"><span class="micro c-tx2">1PX STRONG EDGE</span><div style="height:1px;background:var(--edge)"></div><span class="micro c-tx3">SURFACE FRAME</span></div>
+            <div class="ld"><span class="micro c-v">2PX SIGNAL (VIVID)</span><div style="height:2px;background:var(--v)"></div><span class="micro c-tx3">ACTIVE / FOCUS</span></div>
+            <div class="ld"><span class="micro c-sec">2PX SECONDARY</span><div style="height:2px;background:var(--sec)"></div><span class="micro c-tx3">MEDIA / MEM / BRI</span></div>
+            <div class="ld"><span class="micro c-ter">3PX ALERT BLADE</span><div style="height:3px;background:var(--ter)"></div><span class="micro c-tx3">MUTE / CRITICAL</span></div>
+            <div class="ld"><span class="micro c-tx2">4PX BASE MODULE</span>
+              <div style="display:flex;gap:4px;align-items:flex-end">
+                ${[4,8,12,16,20,24].map(n => `<div style="width:${n}px;height:${n}px;background:var(--elev-a);border:1px solid var(--v)"></div>`).join('')}
+              </div>
+              <span class="micro c-tx3 num">4·8·12·16·20·24</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="panel-card">
+          <div class="micro c-v" style="margin-bottom:14px">36 MITERED GEOMETRIC ICONS (16×16PX · STROKE 1.5 · SQUARE CAP)</div>
+          <div class="icon-grid">${iconsHtml}</div>
+        </div>
+      </div>
+
+      <div class="ctrl-grid">
+        <div class="ctrl-card">
+          <h4>Buttons, Tags &amp; Keycaps</h4>
+          <div class="btn-row">
+            <button class="sig-btn pri">EXECUTE ↵</button>
+            <button class="sig-btn edge">ACTIVE ACTION</button>
+            <button class="sig-btn">SECONDARY</button>
+            <button class="sig-btn ter">ALERT</button>
+          </div>
+          <div class="btn-row">
+            <span class="tag solid">CMD</span>
+            <span class="tag v">APPS</span>
+            <span class="tag ter">MUTE</span>
+            <span class="tag">GHOSTTY</span>
+            <span class="key">↑↓</span><span class="key">TAB</span><span class="key">↵</span><span class="key">ESC</span>
+          </div>
+          <div class="btn-row">
+            <span class="seg"><span class="on">DARK</span><span>LIGHT</span></span>
+            <span class="seg"><span class="on">BLUR</span><span>MATTE</span></span>
+          </div>
+        </div>
+
+        <div class="ctrl-card">
+          <h4>Precision Toggle Tiles (Anti-Metro)</h4>
+          <div class="cp-grid" style="display:grid;grid-template-columns:1fr 1fr;gap:8px">
+            <div class="cp-tile on"><svg class="ic" width="16" height="16" viewBox="0 0 16 16">${S.P.wifi}</svg><div><div class="nm">Wi-Fi</div><div class="st">Atlas 5G</div></div></div>
+            <div class="cp-tile"><svg class="ic" width="16" height="16" viewBox="0 0 16 16">${S.P.night}</svg><div><div class="nm">Night Light</div><div class="st">Off</div></div></div>
+          </div>
+        </div>
+
+        <div class="ctrl-card">
+          <h4>Zero-Roundness Win8 Slider &amp; OSD</h4>
+          <div class="cp-sliders" style="margin-top:0;gap:14px">
+            <div class="sl-row">${S.icon('vol', 16)}<div class="sl-track"><span class="fill" style="width:68%"></span><span class="thumb" style="left:calc(68% - 2px)"></span></div><span class="val num">68</span></div>
+            <div class="sl-row sec">${S.icon('bri', 16)}<div class="sl-track"><span class="fill" style="width:45%"></span><span class="thumb" style="left:calc(45% - 2px)"></span></div><span class="val num">45</span></div>
+          </div>
+        </div>
+      </div>
+    `;
+
+    // Apply scoped polarity/material to the 2x2 matrix cells
+    matPairs.forEach(([pol, mat]) => {
+      const el = app.querySelector(`[data-mat-scope="${pol}-${mat}"]`);
+      if (el) S.apply(el, { wall: st.wall, scheme: st.scheme, pol, mat });
+    });
+  }
+
+  app.addEventListener('click', e => {
+    const w = e.target.closest('[data-pick-wall]');
+    if (w) { st.wall = +w.dataset.pickWall; S.saveState(st); render(); return; }
+    const sc = e.target.closest('[data-pick-scheme]');
+    if (sc) { st.scheme = +sc.dataset.pickScheme; S.saveState(st); render(); }
+  });
+  S.bindTopbar(topEl, render);
+  render();
+})();
+</script>
+</body>
+</html>

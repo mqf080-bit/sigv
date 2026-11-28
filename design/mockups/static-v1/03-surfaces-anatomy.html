@@ -1,0 +1,160 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>SIGV // 03 Surfaces Anatomy — Separated Controls, Inbox, Tray, Launcher, OSD, Notify</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="stylesheet" href="assets/sigv.css">
+<style>
+  .split-stage {
+    border: 1px solid var(--page-line2); background-size: cover; background-position: center;
+    padding: 32px; display: flex; flex-wrap: wrap; gap: 28px; align-items: flex-start; justify-content: flex-start;
+  }
+  .spec-col {
+    flex: 1 1 320px; min-width: 300px;
+    border: 1px solid var(--edge); background: var(--base-a); padding: 22px;
+    display: flex; flex-direction: column; gap: 16px;
+  }
+  .sg[data-mat="blur"] .spec-col { -webkit-backdrop-filter: blur(22px); backdrop-filter: blur(22px); }
+  .spec-col h3 { margin: 0; font-size: 18px; font-weight: 500; }
+  .callout { border-left: 2px solid var(--v); padding-left: 12px; }
+  .callout .k { font-family: var(--f-mono); font-size: 10px; letter-spacing: 0.08em; color: var(--v); margin-bottom: 4px; }
+  .callout p { margin: 0; font-size: 12px; line-height: 18px; color: var(--tx2); }
+  .col-cap {
+    margin-bottom: 10px; padding: 5px 10px; display: flex; justify-content: space-between;
+    background: rgba(8,10,12,0.82); border: 1px solid rgba(255,255,255,0.2);
+    font-family: var(--f-mono); font-size: 10px; letter-spacing: 0.08em; color: #eef0f4;
+  }
+
+  .launcher-stage {
+    border: 1px solid var(--page-line2); background-size: cover; background-position: center;
+    padding: 28px; display: grid; grid-template-columns: repeat(2, 580px); justify-content: center; gap: 28px;
+  }
+  .osd-stage {
+    border: 1px solid var(--page-line2); background-size: cover; background-position: center bottom;
+    padding: 32px 28px 24px; display: flex; flex-direction: column; gap: 22px;
+  }
+  .osd-grid { display: grid; grid-template-columns: repeat(5, 236px); justify-content: space-between; gap: 14px; }
+  .osd-wrap { display: flex; flex-direction: column; gap: 8px; }
+  .ntf-stage {
+    border: 1px solid var(--page-line2); background-size: cover; background-position: right top;
+    padding: 28px; display: grid; grid-template-columns: repeat(4, 344px); justify-content: space-between; gap: 18px; align-items: start;
+  }
+</style>
+</head>
+<body class="page">
+<div id="top"></div>
+<main class="rv-wrap" id="app"></main>
+<script src="assets/chroma-data.js"></script>
+<script src="assets/sigv.js"></script>
+<script>
+(function () {
+  const S = window.SIGV, st = S.state;
+  const topEl = document.getElementById('top'), app = document.getElementById('app');
+
+  function render() {
+    const T = S.apply(document.body, st);
+    const w = S.WALLS[st.wall];
+    const curLayout = S.CTRL_MODES.find(x => x.id === st.ctrl) || S.CTRL_MODES[0];
+    topEl.innerHTML = S.topbar('03-surfaces-anatomy.html', `<div class="ctl"><span class="btnseg"><button data-grid="1" class="${st.grid ? 'on' : ''}">4PX GRID</button></span></div>`);
+    document.body.classList.toggle('grid-on', !!st.grid);
+
+    app.innerHTML = `
+      <section class="rv-hero">
+        <div>
+          <div class="kicker">SPEC 03 // FANCY DE-MICROSOFTED SURFACES ANATOMY</div>
+          <h1>锁定骨架下的全表面逐件解剖</h1>
+          <p class="sub">L2 动态高度控制中心（C1 竖向推子 / C2 Bento + 性能示波条）、专辑独立取色声波 M1 媒体卡、双阶气象太阳轨 Inbox 与极简 T2 横向托盘条。</p>
+        </div>
+        <div class="meta-box">
+          <dl class="kv">
+            <dt>CTRL MODE</dt><dd>${curLayout.name}</dd>
+            <dt>DISTRO / WS</dt><dd>${st.distro.toUpperCase()} · W4 VERNIER LOCKED</dd>
+            <dt>BACKDROP</dt><dd>${w.id} ${w.label}</dd>
+            <dt>MODE</dt><dd>${st.pol.toUpperCase()} · ${st.mat.toUpperCase()} · ${st.stroke==='off'?'0PX':'1PX'}</dd>
+          </dl>
+        </div>
+      </section>
+
+      <!-- 01 CONTROL -->
+      <div class="rv-h">
+        <h2><span class="ix">01</span>sigv-control 建筑化 Bento-0px 控制中心 // C2 ACTIVE · C2 ALERT · C1 ALT</h2>
+        <p>锁定 C2 主案（统一 6px Bento + 42px 凹槽标尺推子 + CPU 示波 / 内存分配格），并对照静音高负载态与 C1 备选态。</p>
+      </div>
+      <div class="split-stage" style="background-image:url('${w.path}')">
+        <div><div class="col-cap"><span>C2 // ARCHITECTURAL BENTO (LOCKED)</span><span>396PX</span></div>${S.control({ cls: 'sf inline', variant: 'A', mode: 'c2' }, st)}</div>
+        <div><div class="col-cap"><span>C2 // MUTED · THERMAL LOAD</span><span>396PX</span></div>${S.control({ cls: 'sf inline', variant: 'B', mode: 'c2' }, st)}</div>
+        <div><div class="col-cap"><span>C1 // VERTICAL BRAUN FADERS (ALT)</span><span>396PX</span></div>${S.control({ cls: 'sf inline', variant: 'A', mode: 'c1' }, st)}</div>
+      </div>
+
+      <!-- 02 MEDIA POSTER -->
+      <div class="rv-h">
+        <h2><span class="ix">02</span>sigv-media 专辑独立取色 + 实时 FFT 频谱与线性进度条 // M1 CENTER POSTER</h2>
+        <p>每张封面独立抽取专属色板（同步驱动底栏媒体按钮）；32 频段实时音频可视化与下方 2px 线性进度条严格区分语义。</p>
+      </div>
+      <div class="split-stage" style="background-image:url('${w.path}')">
+        <div><div class="col-cap"><span>TRACK 01 // CRIMSON CHROMA</span><span>388PX</span></div>${S.mediaPoster({ cls: 'sf inline', trackIdx: 0 }, st)}</div>
+        <div><div class="col-cap"><span>TRACK 02 // EMBER CHROMA</span><span>388PX</span></div>${S.mediaPoster({ cls: 'sf inline', trackIdx: 1 }, st)}</div>
+        <div><div class="col-cap"><span>TRACK 03 // BOTANICAL CHROMA</span><span>388PX</span></div>${S.mediaPoster({ cls: 'sf inline', trackIdx: 2 }, st)}</div>
+      </div>
+
+      <!-- 03 INBOX + T2 TRAY -->
+      <div class="rv-h">
+        <h2><span class="ix">03</span>sigv-inbox 双阶气象太阳轨 &amp; sigv-tray T2 极简图标细条</h2>
+        <p>顶部固定时钟+气象+太阳位置轨，下方通知流动态增高并在超出视口时平滑滚动；系统托盘锁定为极简 46px 横向细条。</p>
+      </div>
+      <div class="split-stage" style="background-image:url('${w.path}')">
+        <div><div class="col-cap"><span>INBOX // WEEK STRIP + 3 ITEMS</span><span>392PX</span></div>${S.inbox({ cls: 'sf inline', variant: 'A', expanded: false }, st)}</div>
+        <div><div class="col-cap"><span>INBOX // EXPANDED MONTH + SCROLL</span><span>EXPANDABLE</span></div>${S.inbox({ cls: 'sf inline', variant: 'A', extraItems: true, expanded: true }, st)}</div>
+        <div><div class="col-cap"><span>T2 // MINIMAL HORIZONTAL TRAY STRIP</span><span>46PX HEIGHT</span></div>${S.trayPopover({ cls: 'sf inline' })}</div>
+      </div>
+
+      <!-- 04 LAUNCHER -->
+      <div class="rv-h">
+        <h2><span class="ix">04</span>sigv-launcher 双阶指挥台 // BENTO PINS · FOCUS INSPECTOR · NIRI IPC · CALC</h2>
+        <p>与 C2 统一双阶面层与 Bento 模数：空态 4 格快速启动、检索态右侧深阶焦点详情栏、Niri 快捷键帽与 1px 网格计算器。</p>
+      </div>
+      <div class="launcher-stage" style="background-image:url('${w.path}')">
+        <div><div class="col-cap"><span>L1 // EMPTY · BENTO PINS + RECENT</span><span>620PX</span></div>${S.launcher({ cls: 'sf inline', mode: 'empty' })}</div>
+        <div><div class="col-cap"><span>L2 // SEARCH + FOCUS INSPECTOR</span><span>"fi"</span></div>${S.launcher({ cls: 'sf inline', mode: 'search' })}</div>
+        <div><div class="col-cap"><span>L3 // COMMAND MODE · NIRI IPC</span><span>"&gt;"</span></div>${S.launcher({ cls: 'sf inline', mode: 'cmd' })}</div>
+        <div><div class="col-cap"><span>L4 // GRATICULE CALCULATOR</span><span>"="</span></div>${S.launcher({ cls: 'sf inline', mode: 'calc' })}</div>
+      </div>
+
+      <!-- 05 OSD -->
+      <div class="rv-h">
+        <h2><span class="ix">05</span>sigv-osd 凹槽标尺棱镜 // UNIFIED WITH C2 METER FADERS (6 STATES)</h2>
+        <p>与 C2 共享同一套 48px 凹槽标尺语言：透明色洗 + 2px 垂直信号刀锋 + 底缘微刻度，新增即时模式切换态。</p>
+      </div>
+      <div class="osd-stage" style="background-image:url('${w.path}')">
+        <div class="osd-grid" style="grid-template-columns:repeat(3,auto)">
+          <div class="osd-wrap"><div class="col-cap"><span>VOLUME</span><span>72</span></div>${S.osd({ cls: 'sf inline', kind: 'vol', value: 72 })}</div>
+          <div class="osd-wrap"><div class="col-cap"><span>MUTED</span><span>ALERT</span></div>${S.osd({ cls: 'sf inline', kind: 'mute', value: 0 })}</div>
+          <div class="osd-wrap"><div class="col-cap"><span>OVERDRIVE</span><span>96</span></div>${S.osd({ cls: 'sf inline', kind: 'peak', value: 96 })}</div>
+          <div class="osd-wrap"><div class="col-cap"><span>BRIGHTNESS</span><span>45</span></div>${S.osd({ cls: 'sf inline', kind: 'bri', value: 45 })}</div>
+          <div class="osd-wrap"><div class="col-cap"><span>MIC GAIN</span><span>60</span></div>${S.osd({ cls: 'sf inline', kind: 'mic', value: 60 })}</div>
+          <div class="osd-wrap"><div class="col-cap"><span>PROFILE</span><span>TOGGLE</span></div>${S.osd({ cls: 'sf inline', kind: 'prof', value: 0 })}</div>
+        </div>
+        <div style="position:relative;height:38px">${S.bar({ cls: 'sf inline', density: 'std', unread: 3 })}</div>
+      </div>
+
+      <!-- 06 NOTIFY -->
+      <div class="rv-h">
+        <h2><span class="ix">06</span>sigv-notify 浮动通知卡片 // 4 CLEAN TYPES</h2>
+        <p>自然大小写来源名替代刺眼全大写 HUD 标签，留白更从容，仅靠单侧 3px 语义边线与底缘 2px 倒计时细线保持锐度。</p>
+      </div>
+      <div class="ntf-stage" style="background-image:url('${w.path}')">
+        <div><div class="col-cap"><span>PLAIN</span><span>VIVID</span></div>${S.notify('plain', { cls: 'sf inline', countdown: 68 })}</div>
+        <div><div class="col-cap"><span>ACTIONABLE</span><span>SPLIT</span></div>${S.notify('build', { cls: 'sf inline', countdown: 72 })}</div>
+        <div><div class="col-cap"><span>THUMBNAIL</span><span>90° AVATAR</span></div>${S.notify('msg', { cls: 'sf inline', countdown: 82 })}</div>
+        <div><div class="col-cap"><span>CRITICAL</span><span>TERTIARY</span></div>${S.notify('alert', { cls: 'sf inline', countdown: 100 })}</div>
+      </div>
+    `;
+  }
+
+  S.bindTopbar(topEl, render);
+  render();
+})();
+</script>
+</body>
+</html>

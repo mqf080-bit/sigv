@@ -1,0 +1,310 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>SIGV // Stage 2 — Desktop Simulation &amp; Non-Linear Motion Lab</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="stylesheet" href="assets/surfaces.css">
+<link rel="stylesheet" href="assets/motion.css">
+<link rel="stylesheet" href="assets/lab.css">
+</head>
+<body>
+
+<div class="viewport-host" id="viewportHost">
+  <div class="desk sg" id="desk" data-pol="dark" data-mat="blur" data-stroke="on" data-edge="bottom" data-reveal="curtain" data-start-style="blade">
+    <div class="wallimg" id="wallImg"></div>
+
+    <!-- Lightweight draggable mock windows for blur & 1px outline testing (NOT Niri tiling) -->
+    <div class="win-layer" id="winLayer"></div>
+
+    <!-- 8 Locked v1.0 SIGV Shell Surfaces -->
+    <div class="sf bar" id="sigvBar" data-edge="bottom"></div>
+    <div class="sf ctrl-l2 sigv-surf" id="sigvControl" aria-label="SIGV Control Center"></div>
+    <div class="sf inbox-sheet sigv-surf" id="sigvInbox" aria-label="SIGV Inbox"></div>
+    <div class="sf media-m1 sigv-surf sg" id="sigvMedia" aria-label="SIGV Media"></div>
+    <div class="sf tray-strip sigv-surf" id="sigvTray" aria-label="SIGV Tray"></div>
+    <div class="sf launcher sigv-surf" id="sigvLauncher" aria-label="SIGV Launcher"></div>
+    <div class="sf osd sigv-surf" id="sigvOsd" aria-label="SIGV OSD"></div>
+    <div class="ntf-stack" id="sigvNotify" aria-label="SIGV Notifications"></div>
+
+    <!-- Simulated hardware display luminance & Night Light overlays -->
+    <div class="desk-brightness" id="deskBrightness"></div>
+    <div class="desk-night" id="deskNight"></div>
+  </div>
+</div>
+
+<!-- Unobtrusive Collapsible Lab Trigger Pill -->
+<button class="lab-pill" id="labPill" title="Toggle Motion &amp; Sandbox Lab (` or F1)">
+  <span class="led" id="pillLed"></span>
+  <span id="pillStatus">MOTION LAB · IDLE</span>
+  <span class="k">`</span>
+</button>
+
+<!-- Collapsible Motion & Sandbox Lab Drawer -->
+<aside class="lab-drawer" id="labDrawer" aria-label="SIGV Motion and Sandbox Lab">
+  <header class="lab-hd">
+    <div class="lab-hd-row">
+      <div class="lab-brand">SIGV // MOTION &amp; SANDBOX LAB</div>
+      <button class="lab-close" id="labClose" title="Collapse Lab (` or F1)">×</button>
+    </div>
+    <div class="idle-strip" id="idleStrip">
+      <span class="st-l"><span class="st-dot"></span><span id="idleMain">IDLE · 0.0% GPU · 0 WAKEUPS/S</span></span>
+      <span class="st-r num" id="idleTags">REST</span>
+    </div>
+  </header>
+
+  <nav class="lab-tabs" id="labTabs">
+    <button data-tab="motion" class="on">Motion</button>
+    <button data-tab="chroma">Chroma</button>
+    <button data-tab="sandbox">Sandbox</button>
+    <button data-tab="export">Export</button>
+  </nav>
+
+  <div class="lab-body">
+    <!-- TAB 1: MOTION -->
+    <section class="lab-pane on" data-pane="motion">
+      <div class="lab-sec">
+        <div class="lab-sh"><span>Global Slow-Motion Inspector</span><b id="slowLabel">1.0× REALTIME</b></div>
+        <div class="lseg" id="slowSeg">
+          <button data-slow="1" class="on">1.0× Realtime</button>
+          <button data-slow="2">0.5× Half</button>
+          <button data-slow="4">0.25× Frame</button>
+        </div>
+      </div>
+
+      <div class="lab-sec">
+        <div class="lab-sh"><span>Motion Personality Presets</span><b>0% BOUNCE</b></div>
+        <div class="lgrid2" id="presetGrid"></div>
+      </div>
+
+      <div class="lab-sec">
+        <div class="lab-sh"><span>Cubic-Bezier Velocity Curve</span><b id="curveLockTag">ENTER · NO OVERSHOOT</b></div>
+        <div class="lseg" id="curveEditSeg">
+          <button data-curve="enter" class="on">Edit Enter (Vivid)</button>
+          <button data-curve="exit">Edit Exit (Sec)</button>
+        </div>
+        <div class="bez-box">
+          <div class="bez-svg-wrap">
+            <svg class="bez-svg" id="bezSvg" viewBox="0 0 146 146"></svg>
+            <div class="bez-meta">
+              <div class="bez-readout" id="bezEnterOut"><em>Enter Curve</em>0.08, 0.57, 0.27, 1.00</div>
+              <div class="bez-readout sec" id="bezExitOut"><em>Exit Curve</em>0.53, 0.00, 0.99, 0.36</div>
+              <div class="lgrid2">
+                <div class="lrange"><div class="lr-top"><span>X1</span><b id="valX1">0.08</b></div><input type="range" id="slX1" min="0" max="1" step="0.01"></div>
+                <div class="lrange"><div class="lr-top"><span>Y1</span><b id="valY1">0.57</b></div><input type="range" id="slY1" min="0" max="1" step="0.01"></div>
+                <div class="lrange"><div class="lr-top"><span>X2</span><b id="valX2">0.27</b></div><input type="range" id="slX2" min="0" max="1" step="0.01"></div>
+                <div class="lrange"><div class="lr-top"><span>Y2</span><b id="valY2">1.00</b></div><input type="range" id="slY2" min="0" max="1" step="0.01"></div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="lab-sec">
+        <div class="lab-sh"><span>Timing, Displacement &amp; Stagger</span><b>CAP ≤60MS</b></div>
+        <div class="lgrid2">
+          <div class="lrange"><div class="lr-top"><span>Enter</span><b id="valEnterMs">200ms</b></div><input type="range" id="slEnterMs" min="0" max="400" step="5"></div>
+          <div class="lrange"><div class="lr-top"><span>Exit</span><b id="valExitMs">155ms</b></div><input type="range" id="slExitMs" min="0" max="300" step="5"></div>
+          <div class="lrange"><div class="lr-top"><span>Axial Shift</span><b id="valShiftPx">14px</b></div><input type="range" id="slShiftPx" min="0" max="32" step="1"></div>
+          <div class="lrange"><div class="lr-top"><span>Stagger</span><b id="valStaggerMs">14ms</b></div><input type="range" id="slStaggerMs" min="0" max="20" step="1"></div>
+        </div>
+      </div>
+
+      <div class="lab-sec">
+        <div class="lab-sh"><span>Reveal Grammar</span><b>90° BLADE</b></div>
+        <div class="lseg" id="revealSeg">
+          <button data-reveal="curtain" class="on">Slide + Clip</button>
+          <button data-reveal="slide">Slide + Fade</button>
+          <button data-reveal="blade">Pure Clip</button>
+        </div>
+      </div>
+
+      <div class="lab-sec">
+        <div class="lab-sh"><span>Quick Surface &amp; OSD Stress Triggers</span><b>REPLAY</b></div>
+        <div class="lgrid3" id="triggerGrid">
+          <button class="lbtn" data-trig="control">Control</button>
+          <button class="lbtn" data-trig="inbox">Inbox</button>
+          <button class="lbtn" data-trig="media">Media</button>
+          <button class="lbtn" data-trig="tray">Tray</button>
+          <button class="lbtn" data-trig="launcher">Launcher</button>
+          <button class="lbtn" data-trig="closeAll">Close All</button>
+          <button class="lbtn" data-trig="osdVol">OSD Vol</button>
+          <button class="lbtn" data-trig="osdBri">OSD Bri</button>
+          <button class="lbtn warn" data-trig="osdPeak">OSD 96%</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 2: CHROMA -->
+    <section class="lab-pane" data-pane="chroma">
+      <div class="lab-sec">
+        <div class="lab-sh"><span>Live Local Wallpaper Extractor</span><b>CANVAS OKLCH</b></div>
+        <button class="drop-box" id="uploadWallBtn" type="button">
+          <div>
+            <div class="dt">Drop or Upload Any Wallpaper</div>
+            <div class="ds">Client-side OKLCH 6-color + WCAG auto-guard</div>
+          </div>
+          <span class="lbtn pri" style="pointer-events:none">Browse</span>
+        </button>
+        <input type="file" id="wallFileInput" accept="image/*" hidden>
+      </div>
+
+      <div class="lab-sec">
+        <div class="lab-sh"><span>6 Baseline + 29 Real Wallpapers</span><b id="wallCountBadge">29 LIB</b></div>
+        <div class="wall-thumbs" id="baselineGrid"></div>
+        <select class="lsel" id="wallSelect" aria-label="Select Wallpaper"></select>
+      </div>
+
+      <div class="lab-sec">
+        <div class="lab-sh"><span>One UI 5-Scheme Palette Candidates</span><b id="schemeNameBadge">VIVID</b></div>
+        <div class="pal-grid" id="palGrid"></div>
+      </div>
+
+      <div class="lab-sec">
+        <div class="lab-sh"><span>Polarity, Material &amp; Surface Edge</span><b>0PX LOCKED</b></div>
+        <div class="lgrid3">
+          <div class="lseg" id="polSeg">
+            <button data-pol="dark" class="on">Dark</button>
+            <button data-pol="light">Light</button>
+          </div>
+          <div class="lseg" id="matSeg">
+            <button data-mat="blur" class="on">Blur</button>
+            <button data-mat="matte">Matte</button>
+          </div>
+          <div class="lseg" id="strokeSeg">
+            <button data-stroke="on" class="on">1px</button>
+            <button data-stroke="off">0px</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="lab-sec">
+        <div class="lab-sh"><span>Active 6-Color Tokens &amp; WCAG Audit</span><b id="alphaBadge">α0.81</b></div>
+        <div class="tok6" id="tok6Grid"></div>
+        <div class="wcag-bar" id="wcagBar"></div>
+      </div>
+    </section>
+
+    <!-- TAB 3: SANDBOX -->
+    <section class="lab-pane" data-pane="sandbox">
+      <div class="lab-sec">
+        <div class="lab-sh"><span>sigv-bar Edge Anchor &amp; Mirroring</span><b id="edgeBadge">BOTTOM 38PX</b></div>
+        <div class="lseg" id="edgeSeg">
+          <button data-edge="bottom" class="on">Bottom</button>
+          <button data-edge="top">Top</button>
+          <button data-edge="left">Left 48px</button>
+        </div>
+      </div>
+
+      <div class="lab-sec">
+        <div class="lab-sh"><span>Niri Dynamic Workspaces (W4 Aperture · Wheel)</span><b id="wsCountBadge">5 WS · FIT</b></div>
+        <div class="lseg" id="wsCountSeg">
+          <button data-ws-count="5" class="on">5 WS</button>
+          <button data-ws-count="8">8 WS</button>
+          <button data-ws-count="12">12 WS</button>
+          <button data-ws-count="16">16 WS</button>
+        </div>
+      </div>
+
+      <div class="lab-sec">
+        <div class="lab-sh"><span>Distro Start Emblem &amp; Active Grammar</span><b>NF + SVG</b></div>
+        <div class="lseg" id="distroSeg">
+          <button data-distro="eos" class="on">EOS</button>
+          <button data-distro="arch">Arch</button>
+          <button data-distro="nix">Nix</button>
+          <button data-distro="sigv">SIGV</button>
+          <button data-distro="fedora">Fed</button>
+          <button data-distro="tux">Tux</button>
+        </div>
+        <div class="lseg" id="startStyleSeg">
+          <button data-start-style="blade" class="on">Start: Unified 2px Blade</button>
+          <button data-start-style="solid">Start: Solid Vivid</button>
+        </div>
+      </div>
+
+      <div class="lab-sec">
+        <div class="lab-sh"><span>Inbox Clock &amp; Day/Night Solar Test</span><b id="clockModeBadge">LIVE SYNC</b></div>
+        <div class="lgrid2">
+          <button class="lbtn on" id="btnLiveClock">Live System Clock</button>
+          <div class="lgrid2">
+            <button class="lbtn" data-set-time="75">01:15 Night</button>
+            <button class="lbtn" data-set-time="825">13:45 Day</button>
+          </div>
+        </div>
+        <div class="lrange">
+          <div class="lr-top"><span>Scrub Solar Time (Sunrise 07:12 · Sunset 17:48)</span><b id="valClockScrub">14:00</b></div>
+          <input type="range" id="slClock" min="0" max="1439" step="5">
+        </div>
+      </div>
+
+      <div class="lab-sec">
+        <div class="lab-sh"><span>Mock Application Windows (Blur &amp; Edge Test)</span><b>DRAGGABLE</b></div>
+        <div class="lgrid3">
+          <button class="lbtn on" id="btnWinGhostty">Ghostty</button>
+          <button class="lbtn on" id="btnWinHelix">Helix</button>
+          <button class="lbtn" id="btnWinSpec">White Spec</button>
+        </div>
+        <div class="lgrid2">
+          <button class="lbtn" id="btnSpecTheme">Toggle Spec Light/Dark</button>
+          <button class="lbtn" id="btnWinReset">Reset Positions</button>
+        </div>
+        <div class="lgrid2">
+          <button class="lbtn" id="btnViewportMode">Stage: Full Viewport</button>
+          <button class="lbtn" id="btnGridOverlay">4px Pixel Grid: Off</button>
+        </div>
+      </div>
+
+      <div class="lab-sec">
+        <div class="lab-sh"><span>Fire sigv-notify Test Stack (Max 3 · Hover Pause)</span><b>QUEUE</b></div>
+        <div class="lgrid2" id="notifyBtnGrid">
+          <button class="lbtn" data-fire-ntf="build">1 · Cargo Build</button>
+          <button class="lbtn" data-fire-ntf="msg">2 · Message + Thumb</button>
+          <button class="lbtn warn" data-fire-ntf="alert">3 · Battery Alert</button>
+          <button class="lbtn" data-fire-ntf="sys">4 · System Signal</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 4: EXPORT -->
+    <section class="lab-pane" data-pane="export">
+      <div class="lab-sec">
+        <div class="lab-sh"><span>Rust Pipeline Token Export</span><b>SCTK + WGPU</b></div>
+        <div class="lseg" id="exportKindSeg">
+          <button data-exp="motion" class="on">motion-tokens.json</button>
+          <button data-exp="chroma">chroma-tokens.json</button>
+        </div>
+        <div class="lgrid2">
+          <button class="lbtn pri" id="btnCopyJson">Copy JSON</button>
+          <button class="lbtn" id="btnDownloadJson">Download .json</button>
+        </div>
+        <pre class="json-pre" id="jsonPreview"></pre>
+      </div>
+      <div class="lab-sec">
+        <div class="lab-sh"><span>Keyboard Cheatsheet</span><b>SHORTCUTS</b></div>
+        <div class="bez-readout" style="font-size:9.5px;line-height:16px">
+          <b>` / F1</b> Lab Drawer · <b>Esc</b> Close Surface<br>
+          <b>1–5</b> W4 Workspaces · <b>/</b> Launcher · <b>C</b> Control<br>
+          <b>I</b> Inbox · <b>A</b> Media · <b>T</b> Tray · <b>N</b> Notify<br>
+          <b>- / =</b> Volume OSD · <b>M</b> Mute · <b>[ / ]</b> Bri · <b>P</b> Profile<br>
+          <b>E</b> Bar Edge · <b>D</b> Dark/Light · <b>B</b> Blur/Matte · <b>S</b> Slow-Mo
+        </div>
+      </div>
+    </section>
+  </div>
+</aside>
+
+<!-- Full-Window Drag & Drop Wallpaper Overlay -->
+<div class="drop-overlay" id="dropOverlay">
+  <div class="drop-frame">
+    <span class="dk">SIGV // LIVE OKLCH CHROMA ENGINE</span>
+    <h3>Drop Wallpaper Image</h3>
+    <p>Instant Canvas quantization · 6-color semantic tokens · WCAG worst-case blur guard</p>
+  </div>
+</div>
+
+<script src="../static/assets/chroma-data.js"></script>
+<script src="assets/chroma-live.js"></script>
+<script src="assets/motion-engine.js"></script>
+<script src="assets/sim.js"></script>
+</body>
+</html>

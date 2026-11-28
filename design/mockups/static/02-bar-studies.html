@@ -1,0 +1,175 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>SIGV // 02 sigv-bar &amp; System Tray Studies</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="stylesheet" href="assets/sigv.css">
+<style>
+  .stress-list { display: flex; flex-direction: column; gap: 14px; }
+  .stress-row { border: 1px solid var(--page-line2); background: var(--page-card); }
+  .stress-hd { display: flex; align-items: center; justify-content: space-between; padding: 8px 14px; border-bottom: 1px solid var(--page-line); font-family: var(--f-mono); font-size: 10.5px; }
+  .bar-slice { position: relative; height: 88px; overflow: hidden; background-size: cover; background-position: center bottom; }
+  .bar-slice + .bar-slice { border-top: 1px solid var(--page-line2); }
+  .bar-slice .tag-corner { position: absolute; left: 10px; top: 8px; padding: 2px 7px; background: rgba(8,10,12,0.78); border: 1px solid rgba(255,255,255,0.22); font-family: var(--f-mono); font-size: 9.5px; letter-spacing: 0.08em; color: #eef0f4; }
+
+  .dens-list { display: flex; flex-direction: column; gap: 14px; }
+  .dens-card { border: 1px solid var(--page-line2); background: var(--page-card); }
+  .dens-hd { display: flex; align-items: center; justify-content: space-between; padding: 9px 14px; border-bottom: 1px solid var(--page-line); font-family: var(--f-mono); font-size: 10.5px; }
+  .dens-stage { position: relative; height: 84px; background-size: cover; background-position: center 75%; }
+
+  .edge-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 16px; }
+  .edge-card { border: 1px solid var(--page-line2); background: var(--page-card); }
+  .edge-hd { display: flex; align-items: center; justify-content: space-between; padding: 10px 14px; border-bottom: 1px solid var(--page-line); font-family: var(--f-mono); font-size: 10.5px; }
+  .edge-vp { position: relative; height: 340px; overflow: hidden; background-size: cover; background-position: center; }
+  .edge-vp .mini-win { position: absolute; background: rgba(11,13,16,0.84); border: 1px solid rgba(255,255,255,0.14); font-family: var(--f-mono); font-size: 9px; color: #8c939e; padding: 8px 10px; }
+  .sg[data-pol="light"] .edge-vp .mini-win { background: rgba(246,247,250,0.9); border-color: rgba(15,20,28,0.16); color: #58606b; }
+  .edge-vp .sc-bar { position: absolute; left: 0; width: 1520px; transform-origin: 0 100%; transform: scale(0.39); }
+  .edge-vp .sc-bar.top { top: 0; transform-origin: 0 0; }
+  .edge-vp .sc-bar-left { position: absolute; left: 0; top: 0; width: 48px; height: 540px; transform-origin: 0 0; transform: scale(0.6296); }
+  .edge-foot { padding: 10px 14px; border-top: 1px solid var(--page-line); font-size: 11.5px; color: var(--page-tx3); line-height: 17px; }
+</style>
+</head>
+<body class="page">
+<div id="top"></div>
+<main class="rv-wrap" id="app"></main>
+<script src="assets/chroma-data.js"></script>
+<script src="assets/sigv.js"></script>
+<script>
+(function () {
+  const S = window.SIGV, st = S.state;
+  const topEl = document.getElementById('top'), app = document.getElementById('app');
+
+  function render() {
+    const T = S.apply(document.body, st);
+    document.body.removeAttribute('data-style');
+    const w = S.WALLS[st.wall];
+    topEl.innerHTML = S.topbar('02-bar-studies.html', `<div class="ctl"><span class="btnseg"><button data-grid="1" class="${st.grid ? 'on' : ''}">4PX GRID</button></span></div>`);
+    document.body.classList.toggle('grid-on', !!st.grid);
+
+    const base6 = S.WALLS.filter(x => x.baseline);
+    const stressRows = base6.map(bw => {
+      const idx = S.WALLS.indexOf(bw);
+      const td = bw.schemes[st.scheme < 3 ? st.scheme : 0].dark;
+      const tl = bw.schemes[st.scheme < 3 ? st.scheme : 0].light;
+      return `<div class="stress-row">
+        <div class="stress-hd">
+          <span><b>${bw.id} · ${bw.label}</b> <span style="color:var(--page-tx3)">· ${bw.file}</span></span>
+          <span class="num" style="color:var(--page-tx3)">DARK TX ${td.contrast.text}:1 · LIGHT TX ${tl.contrast.text}:1</span>
+        </div>
+        <div class="bar-slice" data-slice="${idx}-dark" style="background-image:url('${bw.path}')">
+          <span class="tag-corner">DARK · ${st.mat.toUpperCase()} · α${(st.mat==='blur'?td['alpha-blur']:td['alpha-matte']).toFixed(2)}</span>
+          ${S.bar({ edge: 'bottom', density: 'std', unread: 3 })}
+        </div>
+        <div class="bar-slice" data-slice="${idx}-light" style="background-image:url('${bw.path}')">
+          <span class="tag-corner">LIGHT · ${st.mat.toUpperCase()} · α${(st.mat==='blur'?tl['alpha-blur']:tl['alpha-matte']).toFixed(2)}</span>
+          ${S.bar({ edge: 'bottom', density: 'std', unread: 3 })}
+        </div>
+      </div>`;
+    }).join('');
+
+    const densities = [
+      ['D1 // CLEAN DEFAULT (RECOMMENDED)', '极净标准态：发行版单色徽标 + W3 工作区 + 轻窗口名 + 系统托盘（拼 + 3 常用 + ▴5）+ 硬件快捷 + 时钟，彻底删除杂乱遥测字堆。', { density: 'std', unread: 3 }],
+      ['D2 // MINIMAL CALM', '极致冷静：隐藏窗口标题与音量数值，仅留最简图标、工作区、托盘与时钟。', { density: 'min', unread: 0 }],
+      ['D3 // TELEMETRY OPT-IN', '按需开启轻量 CPU / GPU / MEM 单行遥测读数（无多余外框，仅高负载时切告警色）。', { density: 'tele', cpu: 14, gpu: 3, mem: 38, unread: 3 }],
+      ['D4 // MEDIA + ALERT STATES', '中央极简播放条 + 高温/CPU 94% 告警 + 静音 + DND 红点与边缘信号线。', { density: 'media', cpu: 94, hotCpu: true, muted: true, dnd: true, control: true, unread: 0 }],
+    ];
+
+    app.innerHTML = `
+      <section class="rv-hero">
+        <div>
+          <div class="kicker">SPEC 02 // sigv-bar + SYSTEM TRAY (SNI &amp; IME)</div>
+          <h1>sigv-bar 底部主状态栏与系统托盘研究</h1>
+          <p class="sub">重构后的底栏已替换发行版单色徽标并锁定 W3 瑞士出血工作区：默认隐藏非必要遥测噪声，清晰落位 <b>输入法（拼）+ Wayland SNI 系统托盘</b>，右侧三大分区（托盘 / 硬件控制 / 时钟通知）各对应独立动态高度浮层，中央播放态直接承接 M1 海报播放器。</p>
+        </div>
+        <div class="meta-box">
+          <dl class="kv">
+            <dt>WORKSPACES</dt><dd>${st.ws.toUpperCase()} (W4 VERNIER LOCKED)</dd>
+            <dt>SYSTEM TRAY</dt><dd>IME + 3 PINNED + ▴ LIST/STRIP (SNI)</dd>
+            <dt>TRIGGERS</dt><dd>CENTER → M1 MEDIA · HW → CTRL · CLK → INBOX</dd>
+          </dl>
+        </div>
+      </section>
+
+      <div class="rv-h">
+        <h2><span class="ix">01</span>四种底栏桌面切换器方案对照 // 4 BAR WORKSPACE LANGUAGES</h2>
+        <p>顶部 <code>WS</code> 按钮可全局切换任意方案：W1 瑞士字阶反差 · W2 Niri 列数几何信号 · W3 满高出血编号 · W4 徕卡游标尺。</p>
+      </div>
+      <div class="dens-list" data-active-style="1">
+        ${S.WS_MODES.map(m => `<div class="dens-card">
+          <div class="dens-hd"><span><b>${m.name}</b></span><span style="color:var(--page-tx3)">${m.desc}</span></div>
+          <div class="dens-stage" style="background-image:url('${w.path}')">${S.bar({ density: 'std', wsMode: m.id, unread: 3 })}</div>
+        </div>`).join('')}
+      </div>
+
+      <div class="rv-h">
+        <h2><span class="ix">02</span>信息密度与状态变体 // DENSITY &amp; ALERT STUDIES</h2>
+        <p>默认不再强制塞入 CPU/GPU/MEM 遥测条，让底栏像真正的前卫 OS 外壳而非系统监控插件，同时保留 D3 按需开启能力。</p>
+      </div>
+      <div class="dens-list" data-active-style="1">
+        ${densities.map(([title, desc, opts]) => `<div class="dens-card">
+          <div class="dens-hd"><span><b>${title}</b></span><span style="color:var(--page-tx3)">${desc}</span></div>
+          <div class="dens-stage" style="background-image:url('${w.path}')">${S.bar(opts)}</div>
+        </div>`).join('')}
+      </div>
+
+      <div class="rv-h">
+        <h2><span class="ix">03</span>6 张极端壁纸 × Dark/Light 实景高压对照 // BACKDROP STRESS</h2>
+        <p>覆盖极亮雪峰（W04 Snow Glare）、高彩绿叶（W05 Acid Canopy）与深暗夜空（W06 Violet Deep）的真实对比度表现。</p>
+      </div>
+      <div class="stress-list">${stressRows}</div>
+
+      <div class="rv-h">
+        <h2><span class="ix">04</span>边缘可定制性映射 // BOTTOM (PRIMARY) · TOP · LEFT (48PX)</h2>
+        <p>含系统托盘与 IME 在内，同一套三段区抽象无缝映射至底栏、顶栏与左侧 48px 竖栏。</p>
+      </div>
+      <div class="edge-grid" data-active-style="1">
+        <div class="edge-card">
+          <div class="edge-hd"><span><b>BOTTOM EDGE</b> (PRIMARY)</span><span class="c-v">DEFAULT</span></div>
+          <div class="edge-vp" style="background-image:url('${w.path}')">
+            <div class="mini-win" style="left:16px;top:16px;width:44%;height:230px">ghostty</div>
+            <div class="mini-win" style="left:calc(44% + 24px);top:16px;width:46%;height:230px">helix</div>
+            <div class="sc-bar" style="bottom:0">${S.bar({ edge: 'bottom', density: 'std', unread: 3 })}</div>
+          </div>
+          <div class="edge-foot">默认起步位置：底部 0px 贴边全宽，托盘/控制/通知三大入口从右向左清晰排布。</div>
+        </div>
+        <div class="edge-card">
+          <div class="edge-hd"><span><b>TOP EDGE</b></span><span style="color:var(--page-tx3)">MIRRORED</span></div>
+          <div class="edge-vp" style="background-image:url('${w.path}')">
+            <div class="sc-bar top">${S.bar({ edge: 'top', density: 'std', unread: 3 })}</div>
+            <div class="mini-win" style="left:16px;top:30px;width:44%;height:230px">ghostty</div>
+            <div class="mini-win" style="left:calc(44% + 24px);top:30px;width:46%;height:230px">helix</div>
+          </div>
+          <div class="edge-foot">翻转 <code>data-edge="top"</code> 后，边框与 2px 信号线自动镜像至朝向窗口的底缘。</div>
+        </div>
+        <div class="edge-card">
+          <div class="edge-hd"><span><b>LEFT EDGE</b> (VERTICAL)</span><span style="color:var(--page-tx3)">48PX RAIL</span></div>
+          <div class="edge-vp" style="background-image:url('${w.path}')">
+            <div class="sc-bar-left">${S.bar({ edge: 'left', unread: 3 })}</div>
+            <div class="mini-win" style="left:64px;top:16px;width:40%;height:260px">ghostty</div>
+            <div class="mini-win" style="left:calc(40% + 74px);top:16px;width:42%;height:260px">helix</div>
+          </div>
+          <div class="edge-foot">宽屏纵向空间最大化：工作区、IME + 托盘图标与双行时钟自然竖排。</div>
+        </div>
+      </div>
+    `;
+
+    app.querySelectorAll('[data-active-style]').forEach(el => S.apply(el, st));
+    app.querySelectorAll('[data-style-demo]').forEach(el => {
+      S.apply(el, { wall: st.wall, scheme: st.scheme, pol: st.pol, mat: st.mat, stroke: st.stroke, style: el.dataset.styleDemo });
+    });
+    base6.forEach(bw => {
+      const idx = S.WALLS.indexOf(bw);
+      ['dark', 'light'].forEach(pol => {
+        const el = app.querySelector(`[data-slice="${idx}-${pol}"]`);
+        if (el) S.apply(el, { wall: idx, scheme: st.scheme, pol, mat: st.mat, stroke: st.stroke, style: st.style });
+      });
+    });
+  }
+
+  S.bindTopbar(topEl, render);
+  render();
+})();
+</script>
+</body>
+</html>

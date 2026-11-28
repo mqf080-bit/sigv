@@ -1,0 +1,171 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>SIGV // Stage 1 Static Visual Lock — Review Index</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="stylesheet" href="assets/sigv.css">
+<style>
+  .style-banner {
+    display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px;
+  }
+  .sb-card {
+    border: 1px solid var(--page-line2); background: var(--page-card); padding: 18px 20px;
+    text-decoration: none; color: inherit; position: relative; display: flex; flex-direction: column; gap: 8px;
+  }
+  .sb-card.on { border-color: var(--v); background: var(--page-card2); }
+  .sb-card.on::before { content: ""; position: absolute; left: 0; top: 0; right: 0; height: 2px; background: var(--v); }
+  .sb-card .top { display: flex; align-items: center; justify-content: space-between; }
+  .sb-card h3 { margin: 0; font-size: 18px; font-weight: 500; }
+  .sb-card p { margin: 0; font-size: 12px; line-height: 18px; color: var(--page-tx3); }
+
+  .deliver-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 16px; }
+  .d-card {
+    display: flex; flex-direction: column;
+    border: 1px solid var(--page-line2); background: var(--page-card);
+    text-decoration: none; color: inherit;
+  }
+  .d-card:hover { border-color: var(--v); }
+  .d-card:hover .d-go { background: var(--v); color: var(--onv); border-color: var(--v); }
+  .d-head { display: flex; align-items: center; justify-content: space-between; padding: 12px 16px; border-bottom: 1px solid var(--page-line); }
+  .d-head .ix { font-family: var(--f-mono); font-size: 10.5px; letter-spacing: 0.1em; color: var(--v); font-weight: 600; }
+  .d-head .file { font-family: var(--f-mono); font-size: 10.5px; color: var(--page-tx3); }
+  .d-body { padding: 16px; flex: 1; display: flex; flex-direction: column; gap: 8px; }
+  .d-body h3 { margin: 0; font-size: 18px; font-weight: 500; line-height: 24px; }
+  .d-body p { margin: 0; font-size: 12px; line-height: 18px; color: var(--page-tx3); }
+  .d-foot { display: flex; align-items: center; justify-content: space-between; padding: 10px 16px; border-top: 1px solid var(--page-line); background: var(--page-card2); }
+  .d-go { display: inline-flex; align-items: center; gap: 6px; height: 24px; padding: 0 10px; border: 1px solid var(--page-line2); font-family: var(--f-mono); font-size: 10px; letter-spacing: 0.08em; }
+
+  .wall-strip { display: grid; grid-template-columns: repeat(6, 1fr); gap: 8px; }
+  .w-tile { border: 1px solid var(--page-line2); background: var(--page-card); cursor: pointer; text-align: left; }
+  .w-tile.on { border-color: var(--v); box-shadow: inset 0 0 0 1px var(--v); }
+  .w-tile .img { height: 74px; background-size: cover; background-position: center; }
+  .w-tile .sw6 { display: grid; grid-template-columns: repeat(6, 1fr); height: 6px; }
+  .w-tile .meta { padding: 8px 10px; }
+  .w-tile .meta .nm { font-family: var(--f-mono); font-size: 10px; font-weight: 600; color: var(--tx); }
+  .w-tile .meta .md { font-family: var(--f-mono); font-size: 9.5px; color: var(--page-tx3); margin-top: 2px; }
+
+  .audit-table { width: 100%; border-collapse: collapse; border: 1px solid var(--page-line2); background: var(--page-card); font-family: var(--f-mono); font-size: 11px; }
+  .audit-table th, .audit-table td { padding: 10px 14px; text-align: left; border-bottom: 1px solid var(--page-line); }
+  .audit-table th { background: var(--page-card2); color: var(--page-tx3); font-size: 10px; letter-spacing: 0.08em; text-transform: uppercase; font-weight: 600; }
+  .audit-table .pass { color: var(--v); font-weight: 600; }
+  .audit-table .num { text-align: right; }
+</style>
+</head>
+<body class="page">
+<div id="top"></div>
+<main class="rv-wrap" id="app"></main>
+<script src="assets/chroma-data.js"></script>
+<script src="assets/sigv.js"></script>
+<script>
+(function () {
+  const S = window.SIGV, st = S.state;
+  const topEl = document.getElementById('top'), app = document.getElementById('app');
+
+  function render() {
+    const T = S.apply(document.body, st);
+    const w = S.WALLS[st.wall];
+    const sch = S.scheme(st.wall, st.scheme);
+    topEl.innerHTML = S.topbar('index.html');
+    const base6 = S.WALLS.filter(x => x.baseline);
+
+    const pages = [
+      ['★ SETTINGS + OSD/LC', '07-settings-window.html', 'SIGV 设置窗口 + 升级 OSD & 启动器（v0.8 新品）', '独立 Wayland 设置窗口（可编辑 Controls 模块蓝图 + 实时 TOML + 0px 开关）、与 C2 统一的 48px 凹槽标尺 OSD、以及带 Focus Inspector 与 Bento 置顶的双阶启动器。', 'SETTINGS · OSD · LAUNCHER'],
+      ['★ FANCY LAB', '06-neo-metro-lab.html', 'C2 建筑化 Bento · 可展开月历 · Nerd Font 发行版标', '锁定 C2 控制中心（42px 凹槽推子 + CPU 示波/内存分配格）、居中太阳与周/月展开日历、单曲独立封面取色 M1 海报与标准单色发行版标。', 'C2 BENTO · EXPAND CAL'],
+      ['SPEC 04', '04-desktop-stills.html', '1920×1080 静态桌面实景（8 场景含 Settings）', '外置极薄控制条瞬切 A–H 八大场景（含 Scene H 独立设置窗口）、29 张壁纸、明暗与模糊（快捷键 1-8 · E 展开日历 · T 切歌 · L 切发行版标）。', '8 SCENES · LIVE'],
+      ['SPEC 03', '03-surfaces-anatomy.html', '全表面 1:1 逐件解剖', '逐件检视 sigv-control、sigv-media、sigv-inbox、sigv-tray、sigv-launcher、sigv-osd 与 sigv-notify 全状态。', 'ALL SURFACES'],
+      ['SPEC 02', '02-bar-studies.html', 'sigv-bar、W3 工作区与系统托盘研究', '锁定 W3 Swiss Bleed Strip 工作区 + IME/SNI 系统托盘 + 6 极端壁纸高压对照 + Bottom/Top/Left 映射。', 'W3 LOCKED · TRAY'],
+      ['SPEC 01', '01-chroma-and-tokens.html', '动态 6 色色彩与排版视觉标本', '29 张真实壁纸动态提取、One UI 多候选色板、Dark/Light × Blur/Matte 矩阵与直角图标集。', 'OKLCH 6-COLOR'],
+    ];
+
+    const auditRows = base6.map(bw => {
+      const d = bw.schemes[0].dark, l = bw.schemes[0].light;
+      return `<tr>
+        <td><b>${bw.id}</b> ${bw.label}</td>
+        <td style="color:var(--page-tx3)">${bw.file}</td>
+        <td class="num">${(bw.meanY * 100).toFixed(1)}%</td>
+        <td><span style="display:inline-block;width:10px;height:10px;background:${d['sig-vivid']};vertical-align:-1px;margin-right:6px"></span>${d['sig-vivid']}</td>
+        <td class="num pass">${d.contrast.text.toFixed(2)}:1 / ${d.contrast.vivid.toFixed(2)}:1</td>
+        <td><span style="display:inline-block;width:10px;height:10px;background:${l['sig-vivid']};vertical-align:-1px;margin-right:6px"></span>${l['sig-vivid']}</td>
+        <td class="num pass">${l.contrast.text.toFixed(2)}:1 / ${l.contrast.vivid.toFixed(2)}:1</td>
+      </tr>`;
+    }).join('');
+
+    app.innerHTML = `
+      <section class="rv-hero">
+        <div>
+          <div class="kicker">SIGV // STAGE 1 STATIC VISUAL LOCK (V0.7 · ELEVATED C2 BENTO · EXPANDABLE CALENDAR)</div>
+          <h1>SIGV — Signal · Vector · Velocity</h1>
+          <p class="sub">已收敛并打磨至正式视觉骨架：<b>1) 锁定 C2 建筑化 Bento-0px 控制中心</b>（6px 统一模数 + 42px 凹槽标尺推子 + CPU 示波与内存左起分配矩阵）；<b>2) 标准单色发行版图标</b>（直接调用 <code>Symbols Nerd Font</code> 官方 <code>font-logos</code>，并保留定制 <code>SIGV</code> 标）；<b>3) 可展开月历 Inbox</b>（居中太阳气象 + 太阳昼夜轨 + 周条/完整月历瞬切 + 未来日程扩展插槽 + 溢出内滚）；<b>4) M1 居中媒体海报</b>（单曲封面独立取色 + 44 柱几何声波）。</p>
+        </div>
+        <div class="meta-box">
+          <dl class="kv">
+            <dt>LOCKED SPINE</dt><dd>C2 BENTO · T2 STRIP · W4 VERNIER · M1 · 1PX SOFT</dd>
+            <dt>DISTRO / CTRL</dt><dd>${st.distro.toUpperCase()} · ${st.ctrl.toUpperCase()}</dd>
+            <dt>WALLPAPER</dt><dd>${w.id} ${w.label} · ${sch.name}</dd>
+            <dt>RADIUS AUDIT</dt><dd class="c-v" id="radiusAudit">0PX VERIFIED</dd>
+          </dl>
+        </div>
+      </section>
+
+      <div class="rv-h">
+        <h2><span class="ix">01</span>去微软化 L2 构图实验 // C1 VERT FADERS vs C2 BENTO-0PX</h2>
+        <p>点击直接进入 1920×1080 实景对比，或首看 <code>★ FANCY LAB</code> 总览全套新实验。</p>
+      </div>
+      <div class="style-banner" style="grid-template-columns:repeat(2,1fr)">
+        ${S.CTRL_MODES.map(s => `<a class="sb-card${st.ctrl === s.id ? ' on' : ''}" href="04-desktop-stills.html?ctrl=${s.id}&scene=B">
+          <div class="top"><h3>${s.name}</h3><span class="tag ${st.ctrl === s.id ? 'solid' : 'v'}">${st.ctrl === s.id ? 'ACTIVE' : 'PREVIEW'}</span></div>
+          <p>${s.desc}</p>
+        </a>`).join('')}
+      </div>
+
+      <div class="rv-h">
+        <h2><span class="ix">02</span>审阅页面索引 // DELIVERABLES</h2>
+        <p>所有页面共享壁纸、风格、色板、明暗与模糊状态，支持直接本地打开与 1920×1080 截图核验。</p>
+      </div>
+      <div class="deliver-grid">
+        ${pages.map(([ix, f, t, d, tag]) => `<a class="d-card" href="${f}">
+          <div class="d-head"><span class="ix">${ix}</span><span class="file">${f}</span></div>
+          <div class="d-body"><h3>${t}</h3><p>${d}</p></div>
+          <div class="d-foot"><span class="micro c-tx3">${tag}</span><span class="d-go">OPEN ${S.icon('arrow', 12)}</span></div>
+        </a>`).join('')}
+      </div>
+
+      <div class="rv-h">
+        <h2><span class="ix">03</span>基线壁纸与对比度验收 // 6 EXTREME WALLPAPERS</h2>
+        <p>点击任意基线壁纸全局切换动态 6 色主题（顶部栏可切换全部 29 张真实壁纸）。</p>
+      </div>
+      <div class="wall-strip" style="margin-bottom:16px">
+        ${base6.map(bw => {
+          const idx = S.WALLS.indexOf(bw);
+          const tk = bw.schemes[0][st.pol];
+          const sw6 = ['sig-vivid','sig-soft','sig-secondary','sig-tertiary','surface-base','surface-elevated'].map(k => `<i style="background:${tk[k]}"></i>`).join('');
+          return `<button class="w-tile${idx === st.wall ? ' on' : ''}" data-pick-wall="${idx}">
+            <div class="img" style="background-image:url('${bw.thumb}')"></div>
+            <div class="sw6">${sw6}</div>
+            <div class="meta"><div class="nm">${bw.id} ${bw.label}</div><div class="md">${bw.mood}</div></div>
+          </button>`;
+        }).join('')}
+      </div>
+      <table class="audit-table">
+        <thead><tr><th>WALLPAPER</th><th>FILE</th><th class="num">MEAN LUM</th><th>DARK VIVID</th><th class="num">DARK TX / VIV</th><th>LIGHT VIVID</th><th class="num">LIGHT TX / VIV</th></tr></thead>
+        <tbody>${auditRows}</tbody>
+      </table>
+    `;
+
+    let bad = 0;
+    document.querySelectorAll('*').forEach(el => { const br = getComputedStyle(el).borderRadius; if (br && br !== '0px') bad++; });
+    document.getElementById('radiusAudit').textContent = bad === 0 ? '0PX VERIFIED (0 VIOLATIONS)' : `${bad} VIOLATIONS`;
+  }
+
+  app.addEventListener('click', e => {
+    const b = e.target.closest('[data-pick-wall]');
+    if (!b) return;
+    st.wall = +b.dataset.pickWall; S.saveState(st); render();
+  });
+  S.bindTopbar(topEl, render);
+  render();
+})();
+</script>
+</body>
+</html>

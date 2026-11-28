@@ -1,0 +1,159 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>SIGV // Fancy De-Microsofted Neo-Metro Lab (v0.6)</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="stylesheet" href="assets/sigv.css">
+<style>
+  .lab-2 { display: grid; grid-template-columns: repeat(2, 1fr); gap: 18px; }
+  .lab-3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 18px; }
+  .lab-card { border: 1px solid var(--page-line2); background: var(--page-card); display: flex; flex-direction: column; }
+  .lab-hd { padding: 14px 18px; border-bottom: 1px solid var(--page-line); display: flex; align-items: baseline; justify-content: space-between; gap: 12px; }
+  .lab-hd h3 { margin: 0; font-size: 16px; font-weight: 500; }
+  .lab-hd span { font-family: var(--f-mono); font-size: 10px; color: var(--page-tx3); letter-spacing: 0.08em; }
+  .lab-desc { padding: 10px 18px; border-bottom: 1px solid var(--page-line); font-size: 12px; line-height: 18px; color: var(--page-tx3); }
+  .lab-stage {
+    position: relative; padding: 32px 24px; background-size: cover; background-position: center;
+    display: flex; align-items: center; justify-content: center; flex: 1; min-height: 480px; overflow: hidden;
+  }
+  .lab-foot { padding: 10px 18px; border-top: 1px solid var(--page-line); background: var(--page-card2); display: flex; align-items: center; justify-content: space-between; font-family: var(--f-mono); font-size: 10px; color: var(--page-tx3); }
+  .lab-btn { padding: 4px 10px; border: 1px solid var(--v); color: var(--v); text-decoration: none; cursor: pointer; font-family: var(--f-mono); font-size: 10px; letter-spacing: 0.06em; }
+  .lab-btn.pri { background: var(--v); color: var(--onv); font-weight: 600; }
+
+  .distro-row { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; }
+  .d-box { border: 1px solid var(--page-line2); background: var(--page-card); display: flex; flex-direction: column; }
+  .d-box.on { border-color: var(--v); }
+  .d-bar { position: relative; height: 74px; overflow: hidden; background-size: cover; background-position: left bottom; }
+  .d-ft { padding: 10px 14px; display: flex; align-items: center; justify-content: space-between; font-family: var(--f-mono); font-size: 10.5px; }
+  .d-ft .nm { display: inline-flex; align-items: center; gap: 10px; color: var(--tx); }
+  .d-ft .src { font-size: 9.5px; color: var(--page-tx3); margin-left: 4px; }
+</style>
+</head>
+<body class="page">
+<div id="top"></div>
+<main class="rv-wrap" id="app"></main>
+<script src="assets/chroma-data.js"></script>
+<script src="assets/sigv.js"></script>
+<script>
+(function () {
+  const S = window.SIGV, st = S.state;
+  const topEl = document.getElementById('top'), app = document.getElementById('app');
+
+  function render() {
+    const T = S.apply(document.body, st);
+    const w = S.WALLS[st.wall];
+    topEl.innerHTML = S.topbar('06-neo-metro-lab.html');
+
+    app.innerHTML = `
+      <section class="rv-hero">
+        <div>
+          <div class="kicker">NEO-METRO // ELEVATED C2 BENTO · EXPANDABLE CALENDAR · NERD FONT DISTRO (V0.7)</div>
+          <h1>C2 建筑化进化、可展开日历与系统标准发行版图标</h1>
+          <p class="sub">根据审阅精修四处关键细节：<b>① 弃用手绘 distro 轮廓</b>，直接调用本机 <code>Symbols Nerd Font</code> 官方 <code>font-logos</code> 单色字形（EndeavourOS / Arch / NixOS / Fedora / Tux），并保留定制 <code>SIGV Vector</code> 图标；<b>② 升级 C2 控制中心</b>（消除信号格与圆点打架、给 4 格开关统一沉底面节奏、把微软细线滑块全面重构为 42px Bento 凹槽标尺推子、修复 Memory 变为左起 24 格分配矩阵）；<b>③ 居中校准太阳 SVG</b> 与 12h 温差曲线；<b>④ Inbox 日历支持周条 ↔ 完整月历展开</b>，底部预留日程/未来扩展插槽。</p>
+        </div>
+        <div class="meta-box">
+          <dl class="kv">
+            <dt>LOCKED SPINE</dt><dd>C2 BENTO · T2 STRIP · W3 · M1 · 0PX</dd>
+            <dt>START LOGO</dt><dd>${(S.DISTROS.find(d=>d.id===st.distro)||S.DISTROS[0]).name}</dd>
+            <dt>CALENDAR</dt><dd>WEEK STRIP ↔ FULL MONTH GRID</dd>
+            <dt>WALL / MODE</dt><dd>${w.id} ${w.label} · ${st.pol.toUpperCase()} · ${st.mat.toUpperCase()}</dd>
+          </dl>
+        </div>
+      </section>
+
+      <!-- 01 DISTRO MONOCHROME START EMBLEMS (OFFICIAL NERD FONT + SIGV) -->
+      <div class="rv-h">
+        <h2><span class="ix">01</span>标准单色发行版图标 + 保留 SIGV 徽标 // SYMBOLS NERD FONT (font-logos) + SIGV</h2>
+        <p>不再手绘任何发行版路径：Linux 端直接从 <code>/etc/os-release</code> 映射到 <code>Symbols Nerd Font (U+F300–U+F375)</code> 官方单色矢量字形，并保留 SIGV 自研 0px 几何标。</p>
+      </div>
+      <div class="distro-row">
+        ${S.DISTROS.map(d => `
+          <div class="d-box${st.distro === d.id ? ' on' : ''}">
+            <div class="d-bar" style="background-image:url('${w.path}')">
+              <div style="position:absolute;left:0;bottom:0;width:1400px;height:36px">${S.bar({ edge: 'bottom', distro: d.id, density: 'min', unread: 0 })}</div>
+            </div>
+            <div class="d-ft">
+              <span class="nm">${S.distroMark(d.id, false)}<b>${d.name}</b><span class="src">${d.source}</span></span>
+              <button class="lab-btn${st.distro===d.id?' pri':''}" data-pick-distro="${d.id}">${st.distro===d.id?'ACTIVE':'USE'}</button>
+            </div>
+          </div>
+        `).join('')}
+      </div>
+
+      <!-- 02 ELEVATED C2 ARCHITECTURAL BENTO-0PX CONTROLS -->
+      <div class="rv-h">
+        <h2><span class="ix">02</span>全面进化的 C2 建筑化 Bento 控制中心 // ELEVATED C2 (ACTIVE vs ALERT) + C1</h2>
+        <p>统一 6px 网格沟槽、42px 凹槽标尺推子替代细线滑块、Wi-Fi 信号格去冗余冲突、CPU 真实阈值波形柱 + Memory 左起 24 格容量分配矩阵。</p>
+      </div>
+      <div class="lab-2">
+        <div class="lab-card">
+          <div class="lab-hd"><h3>C2 · Architectural Bento-0px（常规激活态 · 锁定主案）</h3><span>396PX · UNIFIED 6PX BENTO</span></div>
+          <div class="lab-desc">Atlas 5G 宽卡（信号格即状态 + 展开微标）、4 枚沉底平面开关、两根 42px 全宽凹槽标尺推子（Speakers / Display）、底部 CPU 示波 + Memory 左起分配格。</div>
+          <div class="lab-stage" style="background-image:url('${w.path}')">${S.control({ cls: 'sf inline', mode: 'c2', variant: 'A' }, st)}</div>
+          <div class="lab-foot">
+            <button class="lab-btn${st.ctrl==='c2'?' pri':''}" data-pick-ctrl="c2">${st.ctrl==='c2'?'ACTIVE (LOCKED)':'USE C2'}</button>
+            <a class="lab-btn pri" href="04-desktop-stills.html?ctrl=c2&scene=B">1920×1080 实景 →</a>
+          </div>
+        </div>
+
+        <div class="lab-card">
+          <div class="lab-hd"><h3>C2 · Muted &amp; Thermal Load（静音 + 高负载态）</h3><span>396PX · ALERT SEMANTICS</span></div>
+          <div class="lab-desc">验证极限状态：静音推子切告警底面与 <code>MUTED</code> 徽标、Mic 静音告警、CPU 84% 高温峰值自动切 <code>--ter</code> 告警柱、Memory 64% 分配格右移。</div>
+          <div class="lab-stage" style="background-image:url('${w.path}')">${S.control({ cls: 'sf inline', mode: 'c2', variant: 'B' }, st)}</div>
+          <div class="lab-foot">
+            <button class="lab-btn${st.ctrl==='c1'?' pri':''}" data-pick-ctrl="c1">${st.ctrl==='c1'?'C1 ACTIVE':'COMPARE C1'}</button>
+            <a class="lab-btn pri" href="04-desktop-stills.html?ctrl=c2&scene=B&pol=light">LIGHT 极亮雪峰 →</a>
+          </div>
+        </div>
+      </div>
+
+      <!-- 03 TWO-TONE WEATHER + EXPANDABLE CALENDAR INBOX -->
+      <div class="rv-h">
+        <h2><span class="ix">03</span>居中太阳气象 + 可展开月历 Inbox // COLLAPSED WEEK vs EXPANDED MONTH</h2>
+        <p>太阳 SVG 已校准至与 <code>14°</code> 视觉中轴齐平；点击日历栏右侧 <code>MONTH ▾ / WEEK ▴</code> 可即时瞬切完整月历并露出底部扩展日程槽，通知超出自动内滚。</p>
+      </div>
+      <div class="lab-2">
+        <div class="lab-card">
+          <div class="lab-hd"><h3>Inbox · Compact Week Strip（默认收起态）</h3><span>392PX · NATURAL HEIGHT</span></div>
+          <div class="lab-stage" style="background-image:url('${w.path}');min-height:660px">${S.inbox({ cls: 'sf inline', variant: 'A', expanded: false }, st)}</div>
+          <div class="lab-foot"><span>CLICK MONTH ▾ IN LIVE VIEW TO EXPAND</span><a class="lab-btn pri" href="04-desktop-stills.html?scene=C&cal=0">1920×1080 收起态 →</a></div>
+        </div>
+        <div class="lab-card">
+          <div class="lab-hd"><h3>Inbox · Expanded Month Grid + Extensible Slot（展开态 + 6 条滚动）</h3><span>CLAMPED HEIGHT · SCROLLABLE FEED</span></div>
+          <div class="lab-stage" style="background-image:url('${w.path}');min-height:660px">${S.inbox({ cls: 'sf inline', variant: 'A', extraItems: true, expanded: true }, st)}</div>
+          <div class="lab-foot"><span>NOV 2026 FULL GRID · EVENT DOTS · AGENDA SLOT</span><a class="lab-btn pri" href="04-desktop-stills.html?scene=C&cal=1">1920×1080 展开态 →</a></div>
+        </div>
+      </div>
+
+      <!-- 04 M1 MEDIA: PER-TRACK ALBUM CHROMA + LIVE PIPEWIRE FFT VISUALIZER -->
+      <div class="rv-h">
+        <h2><span class="ix">04</span>M1 媒体海报：单曲封面独立取色 + 实时音频频谱可视化 // LIVE FFT + SEEKBAR</h2>
+        <p>无论桌面当前是什么壁纸，居中 M1 播放器与底栏媒体胶囊均从<b>当前歌曲专辑封面</b>独立提取专属色板；上方 32 频段为实时 PipeWire FFT 音频可视化，下方为独立线性 MPRIS2 进度条（语义完全分离）。</p>
+      </div>
+      <div class="lab-3">
+        ${[0, 1, 2].map(ti => `
+          <div class="lab-card">
+            <div class="lab-hd"><h3>Track 0${ti+1} · ${S.TRACKS[ti].title}</h3><span>INDEPENDENT ALBUM PALETTE</span></div>
+            <div class="lab-stage" style="background-image:url('${w.path}');min-height:600px">${S.mediaPoster({ cls: 'sf inline', trackIdx: ti }, st)}</div>
+            <div class="lab-foot">
+              <button class="lab-btn${st.track===ti?' pri':''}" data-pick-track="${ti}">${st.track===ti?'ACTIVE TRACK':'PREVIEW IN DESKTOP'}</button>
+              <a class="lab-btn pri" href="04-desktop-stills.html?track=${ti}&scene=D">1920×1080 →</a>
+            </div>
+          </div>
+        `).join('')}
+      </div>
+    `;
+  }
+
+  app.addEventListener('click', e => {
+    const d = e.target.closest('[data-pick-distro]'); if (d) { st.distro = d.dataset.pickDistro; S.saveState(st); render(); return; }
+    const c = e.target.closest('[data-pick-ctrl]');   if (c) { st.ctrl = c.dataset.pickCtrl; S.saveState(st); render(); return; }
+    const t = e.target.closest('[data-pick-track]');  if (t) { st.track = +t.dataset.pickTrack; S.saveState(st); render(); }
+  });
+  S.bindTopbar(topEl, render);
+  render();
+})();
+</script>
+</body>
+</html>

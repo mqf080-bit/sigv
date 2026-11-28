@@ -1,0 +1,574 @@
+/* ==========================================================================
+   SIGV // Stage 2 — Win8-Inspired Non-Linear Motion Grammar
+   Velocity: Instantaneous Launch · Long Caliper Deceleration · Zero Overshoot.
+   All durations scale cleanly via --motion-scale (1 / 2 / 4 for 1x / 0.5x / 0.25x).
+   Zero ambient/idle loops; every surface settles to 0% GPU on completion.
+   ========================================================================== */
+
+:root {
+  --motion-scale: 1;
+  --m-enter-ease: cubic-bezier(0.08, 0.57, 0.27, 1.00);
+  --m-exit-ease:  cubic-bezier(0.53, 0.00, 0.99, 0.36);
+  --m-enter-ms:   200ms;
+  --m-exit-ms:    155ms;
+  --m-osd-in-ms:  115ms;
+  --m-osd-out-ms: 85ms;
+  --m-osd-trk-ms: 95ms;
+  --m-blade-ms:   160ms;
+  --m-shift:      14px;
+  --m-stagger:    14ms;
+}
+
+/* ==========================================================================
+   Anchored Surface State Machine (unmapped -> open -> closing -> unmapped)
+   ========================================================================== */
+.sigv-surf {
+  --sx: 0px;
+  --sy: 0px;
+  --tx-base: 0px;
+  --ty-base: 0px;
+  --clip-closed: inset(0 0 0 0);
+  --dur-in:  calc(var(--m-enter-ms) * var(--motion-scale));
+  --dur-out: calc(var(--m-exit-ms) * var(--motion-scale));
+  opacity: 0;
+  pointer-events: none;
+  visibility: hidden;
+  transform: translate3d(calc(var(--tx-base) + var(--sx)), calc(var(--ty-base) + var(--sy)), 0);
+  clip-path: var(--clip-closed);
+  transition:
+    transform var(--dur-out) var(--m-exit-ease),
+    clip-path var(--dur-out) var(--m-exit-ease),
+    opacity   calc(var(--dur-out) * 0.85) linear,
+    visibility 0s linear var(--dur-out);
+}
+
+.sigv-surf.is-open {
+  opacity: 1;
+  pointer-events: auto;
+  visibility: visible;
+  transform: translate3d(var(--tx-base), var(--ty-base), 0);
+  clip-path: inset(0 0 0 0);
+  transition:
+    transform var(--dur-in) var(--m-enter-ease),
+    clip-path var(--dur-in) var(--m-enter-ease),
+    opacity   calc(var(--dur-in) * 0.45) linear,
+    visibility 0s linear 0s;
+}
+
+/* Centering offsets preserved cleanly across edges */
+.sg[data-edge="bottom"] .media-m1.sigv-surf,
+.sg[data-edge="top"] .media-m1.sigv-surf,
+.sg[data-edge="bottom"] .osd.sigv-surf,
+.sg[data-edge="top"] .osd.sigv-surf,
+.sg[data-edge="left"] .osd.sigv-surf,
+.launcher.sigv-surf {
+  --tx-base: -50%;
+}
+.sg[data-edge="left"] .media-m1.sigv-surf {
+  --tx-base: 0px;
+  --ty-base: -50%;
+}
+
+/* ==========================================================================
+   Edge-Adaptive Axial Vectors & Rectangular Blade Clip Curtains
+   ========================================================================== */
+/* BOTTOM edge: surfaces emerge UPWARD from the bar */
+.sg[data-edge="bottom"] .ctrl-l2.sigv-surf,
+.sg[data-edge="bottom"] .inbox-sheet.sigv-surf,
+.sg[data-edge="bottom"] .media-m1.sigv-surf {
+  --sy: var(--m-shift);
+  --clip-closed: inset(100% 0 0 0);
+}
+.sg[data-edge="bottom"] .tray-strip.sigv-surf {
+  --sy: calc(var(--m-shift) * 0.72);
+  --clip-closed: inset(100% 0 0 0);
+}
+.sg[data-edge="bottom"] .osd.sigv-surf {
+  --sy: calc(var(--m-shift) * 0.72);
+  --clip-closed: inset(100% 0 0 0);
+  --dur-in:  calc(var(--m-osd-in-ms) * var(--motion-scale));
+  --dur-out: calc(var(--m-osd-out-ms) * var(--motion-scale));
+}
+
+/* TOP edge: surfaces emerge DOWNWARD from the bar */
+.sg[data-edge="top"] .ctrl-l2.sigv-surf,
+.sg[data-edge="top"] .inbox-sheet.sigv-surf,
+.sg[data-edge="top"] .media-m1.sigv-surf {
+  --sy: calc(var(--m-shift) * -1);
+  --clip-closed: inset(0 0 100% 0);
+}
+.sg[data-edge="top"] .tray-strip.sigv-surf {
+  --sy: calc(var(--m-shift) * -0.72);
+  --clip-closed: inset(0 0 100% 0);
+}
+.sg[data-edge="top"] .osd.sigv-surf {
+  --sy: calc(var(--m-shift) * -0.72);
+  --clip-closed: inset(0 0 100% 0);
+  --dur-in:  calc(var(--m-osd-in-ms) * var(--motion-scale));
+  --dur-out: calc(var(--m-osd-out-ms) * var(--motion-scale));
+}
+
+/* LEFT edge: surfaces emerge RIGHTWARD from the 48px vertical rail */
+.sg[data-edge="left"] .ctrl-l2.sigv-surf,
+.sg[data-edge="left"] .inbox-sheet.sigv-surf,
+.sg[data-edge="left"] .media-m1.sigv-surf {
+  --sx: calc(var(--m-shift) * -1);
+  --clip-closed: inset(0 100% 0 0);
+}
+.sg[data-edge="left"] .tray-strip.sigv-surf {
+  --sx: calc(var(--m-shift) * -0.72);
+  --clip-closed: inset(0 100% 0 0);
+}
+.sg[data-edge="left"] .osd.sigv-surf {
+  --sy: calc(var(--m-shift) * 0.72);
+  --clip-closed: inset(100% 0 0 0);
+  --dur-in:  calc(var(--m-osd-in-ms) * var(--motion-scale));
+  --dur-out: calc(var(--m-osd-out-ms) * var(--motion-scale));
+}
+
+/* Centered Launcher: crisp downward axial drop + top-anchored razor curtain */
+.launcher.sigv-surf {
+  --sy: calc(var(--m-shift) * -0.85);
+  --clip-closed: inset(0 0 36% 0);
+}
+
+/* ==========================================================================
+   3 Selectable Reveal Grammars (Motion Lab Switchable)
+   - curtain (default): Slide + Rectangular Clip Curtain + Fast Fade
+   - slide:             Slide + Fade (no clip-path crop)
+   - blade:             Pure Clip Blade (zero displacement, sharp geometric wipe)
+   ========================================================================== */
+.sg[data-reveal="slide"] .sigv-surf {
+  --clip-closed: inset(0 0 0 0);
+}
+.sg[data-reveal="blade"] .sigv-surf {
+  --sx: 0px !important;
+  --sy: 0px !important;
+}
+
+/* Zero-Motion Accessibility / Eco Mode */
+.sg[data-zero-motion="1"] .sigv-surf,
+.sg[data-zero-motion="1"] .sigv-surf.is-open,
+.sg[data-zero-motion="1"] .stg,
+.sg[data-zero-motion="1"] .ws-blade,
+.sg[data-zero-motion="1"] .ws-track,
+.sg[data-zero-motion="1"] .ws-ov,
+.sg[data-zero-motion="1"] .bar .ws-track[data-ws="w4"] i,
+.sg[data-zero-motion="1"] .bar .ws-track[data-ws="w4"] i::before,
+.sg[data-zero-motion="1"] .bar .ws-track[data-ws="w4"] i .ws-num,
+.sg[data-zero-motion="1"] .bar .focus,
+.sg[data-zero-motion="1"] .lc-piv-blade,
+.sg[data-zero-motion="1"] .osd .fill,
+.sg[data-zero-motion="1"] .cal-body-stage,
+.sg[data-zero-motion="1"] .ntf {
+  transition: none !important;
+}
+
+/* ==========================================================================
+   Capped Internal Micro-Stagger (Hard-Capped <= 60ms base)
+   ========================================================================== */
+.sigv-surf .stg {
+  --st-i: 0;
+  --st-delay: min(calc(var(--st-i) * var(--m-stagger)), 60ms);
+  opacity: 0;
+  transform: translate3d(0, 6px, 0);
+  transition:
+    transform calc(var(--m-exit-ms) * var(--motion-scale) * 0.7) var(--m-exit-ease) 0s,
+    opacity   calc(var(--m-exit-ms) * var(--motion-scale) * 0.6) linear 0s;
+}
+.sg[data-edge="top"] .sigv-surf .stg {
+  transform: translate3d(0, -6px, 0);
+}
+.sg[data-edge="left"] .sigv-surf .stg {
+  transform: translate3d(-6px, 0, 0);
+}
+.launcher.sigv-surf .stg {
+  transform: translate3d(0, -5px, 0);
+}
+
+.sigv-surf.is-open .stg {
+  opacity: 1;
+  transform: translate3d(0, 0, 0);
+  transition:
+    transform calc(var(--m-enter-ms) * var(--motion-scale)) var(--m-enter-ease) calc(var(--st-delay) * var(--motion-scale)),
+    opacity   calc(var(--m-enter-ms) * var(--motion-scale) * 0.55) linear calc(var(--st-delay) * var(--motion-scale));
+}
+
+/* Disable internal stagger while typing inside launcher so search is 0ms instant */
+.launcher.no-stagger .stg {
+  transition: none !important;
+  opacity: 1 !important;
+  transform: none !important;
+}
+
+/* ==========================================================================
+   Precision Signal Tracking: W4 Sliding Vernier Rail · Blade · Pivot · OSD
+   ========================================================================== */
+.bar .ws-track {
+  transition: transform calc(var(--m-blade-ms) * var(--motion-scale)) var(--m-enter-ease);
+}
+
+.bar .ws-ov {
+  transition: opacity calc(var(--m-blade-ms) * var(--motion-scale) * 0.7) linear;
+}
+
+.bar .ws-track .ws-blade {
+  transition: transform calc(var(--m-blade-ms) * var(--motion-scale)) var(--m-enter-ease);
+}
+
+.bar .ws-track[data-ws="w4"] i {
+  transition:
+    width   calc(var(--m-blade-ms) * var(--motion-scale)) var(--m-enter-ease),
+    height  calc(var(--m-blade-ms) * var(--motion-scale)) var(--m-enter-ease),
+    padding calc(var(--m-blade-ms) * var(--motion-scale)) var(--m-enter-ease);
+}
+
+.bar .ws-track[data-ws="w4"] i::before {
+  transition:
+    height           calc(var(--m-blade-ms) * var(--motion-scale)) var(--m-enter-ease),
+    width            calc(var(--m-blade-ms) * var(--motion-scale)) var(--m-enter-ease),
+    opacity          calc(var(--m-blade-ms) * var(--motion-scale) * 0.65) linear,
+    background-color calc(var(--m-blade-ms) * var(--motion-scale) * 0.65) linear;
+}
+
+.bar .ws-track[data-ws="w4"] i .ws-num {
+  transition:
+    transform calc(var(--m-blade-ms) * var(--motion-scale)) var(--m-enter-ease),
+    opacity   calc(var(--m-blade-ms) * var(--motion-scale) * 0.7) linear;
+}
+
+.bar .ws-track[data-ws="w4"] i .ws-num.enter-pos {
+  transition: none !important;
+  opacity: 0;
+  transform: translate3d(6px, 0, 0);
+}
+.bar .ws-track[data-ws="w4"] i .ws-num.enter-neg {
+  transition: none !important;
+  opacity: 0;
+  transform: translate3d(-6px, 0, 0);
+}
+.bar[data-edge="left"] .ws-track[data-ws="w4"] i .ws-num.enter-pos {
+  transform: translate3d(0, 6px, 0);
+}
+.bar[data-edge="left"] .ws-track[data-ws="w4"] i .ws-num.enter-neg {
+  transform: translate3d(0, -6px, 0);
+}
+
+.bar .focus {
+  transition:
+    transform calc(var(--m-blade-ms) * var(--motion-scale)) var(--m-enter-ease),
+    opacity   calc(var(--m-blade-ms) * var(--motion-scale) * 0.7) linear;
+}
+.bar .focus.swap-pos {
+  transition: none !important;
+  opacity: 0;
+  transform: translate3d(8px, 0, 0);
+}
+.bar .focus.swap-neg {
+  transition: none !important;
+  opacity: 0;
+  transform: translate3d(-8px, 0, 0);
+}
+
+.lc-modes .lc-piv-blade {
+  transition:
+    transform calc(var(--m-blade-ms) * var(--motion-scale)) var(--m-enter-ease),
+    width     calc(var(--m-blade-ms) * var(--motion-scale)) var(--m-enter-ease);
+}
+
+/* OSD meter fill & 2px blade rapid Leica focus-ring tracking */
+.osd .fill {
+  transition: width calc(var(--m-osd-trk-ms) * var(--motion-scale)) var(--m-enter-ease);
+}
+.osd.instant .fill { transition: none; }
+
+/* Calendar non-linear expand & collapse shutter (both start and settle on-screen -> enter curve) */
+.cal-body-stage {
+  transition: height calc(var(--m-enter-ms) * var(--motion-scale)) var(--m-enter-ease);
+}
+.cal-body-stage.collapsing {
+  transition: height calc(var(--m-exit-ms) * var(--motion-scale)) var(--m-enter-ease);
+}
+.cal-inner {
+  transition:
+    transform calc(var(--m-enter-ms) * var(--motion-scale)) var(--m-enter-ease),
+    opacity   calc(var(--m-enter-ms) * var(--motion-scale) * 0.6) linear;
+}
+.cal-month-over {
+  transition:
+    transform calc(var(--m-exit-ms) * var(--motion-scale)) var(--m-enter-ease),
+    opacity   calc(var(--m-exit-ms) * var(--motion-scale) * 0.85) linear;
+}
+.cal-nav-wrap {
+  transition:
+    transform calc(var(--m-blade-ms) * var(--motion-scale)) var(--m-enter-ease),
+    opacity   calc(var(--m-blade-ms) * var(--motion-scale) * 0.7) linear;
+}
+.cal-tog .ic {
+  transition: transform calc(var(--m-blade-ms) * var(--motion-scale)) var(--m-enter-ease);
+}
+
+/* ==========================================================================
+   Win8 / SIGV Tactile Button & Toggle Motion (Zero Overshoot · Zero Idle)
+   Scales cleanly with --motion-scale & zeros cleanly in Zero Motion mode.
+   ========================================================================== */
+.bar .b-start,
+.bar .b-ctrl,
+.bar .b-clk,
+.bar .b-media,
+.bar .tray {
+  transition:
+    background-color calc(var(--m-blade-ms) * var(--motion-scale)) var(--m-enter-ease),
+    color            calc(var(--m-blade-ms) * var(--motion-scale)) linear;
+}
+.bar .b-start > *,
+.bar .b-ctrl > *,
+.bar .b-clk > *,
+.bar .b-media > *,
+.bar .tray > * {
+  transition: transform calc(var(--m-blade-ms) * 0.85 * var(--motion-scale)) var(--m-enter-ease);
+}
+.bar .b-start:active > *,
+.bar .b-start.sigv-press > *,
+.bar .b-ctrl:active > *,
+.bar .b-ctrl.sigv-press > *,
+.bar .b-clk:active > *,
+.bar .b-clk.sigv-press > *,
+.bar .b-media:active > *,
+.bar .b-media.sigv-press > *,
+.bar .tray:active > *,
+.bar .tray.sigv-press > * {
+  transform: translate3d(0, 1.5px, 0);
+  transition-duration: calc(45ms * var(--motion-scale));
+}
+.bar[data-edge="left"] .b-start:active > *,
+.bar[data-edge="left"] .b-start.sigv-press > *,
+.bar[data-edge="left"] .b-ctrl:active > *,
+.bar[data-edge="left"] .b-ctrl.sigv-press > *,
+.bar[data-edge="left"] .b-clk:active > *,
+.bar[data-edge="left"] .b-clk.sigv-press > *,
+.bar[data-edge="left"] .b-media:active > *,
+.bar[data-edge="left"] .b-media.sigv-press > *,
+.bar[data-edge="left"] .tray:active > *,
+.bar[data-edge="left"] .tray.sigv-press > * {
+  transform: translate3d(1.5px, 0, 0);
+}
+.bar .b-start::after,
+.bar .b-ctrl::after,
+.bar .b-clk::after,
+.bar .tray::after,
+.bar .b-media::after {
+  transition:
+    transform calc(var(--m-blade-ms) * var(--motion-scale)) var(--m-enter-ease),
+    opacity   calc(var(--m-blade-ms) * 0.65 * var(--motion-scale)) linear;
+}
+
+/* Bento tiles, cards, launcher pins & Lab preset/palette cards */
+.bento-hero,
+.bento-sec,
+.bento-sq,
+.lc-pin,
+.preset-card,
+.pal-btn,
+.wall-th,
+.drop-box {
+  transition:
+    transform        calc(var(--m-blade-ms) * 0.9 * var(--motion-scale)) var(--m-enter-ease),
+    background-color calc(var(--m-blade-ms) * var(--motion-scale)) var(--m-enter-ease),
+    border-color     calc(var(--m-blade-ms) * var(--motion-scale)) linear,
+    color            calc(var(--m-blade-ms) * 0.8 * var(--motion-scale)) linear;
+}
+.bento-hero:active,
+.bento-hero.sigv-press,
+.bento-sec:active,
+.bento-sec.sigv-press,
+.bento-sq:active,
+.bento-sq.sigv-press,
+.lc-pin:active,
+.lc-pin.sigv-press,
+.preset-card:active,
+.preset-card.sigv-press,
+.pal-btn:active,
+.pal-btn.sigv-press,
+.wall-th:active,
+.wall-th.sigv-press,
+.drop-box:active,
+.drop-box.sigv-press {
+  transform: scale(0.965);
+  transition-duration: calc(50ms * var(--motion-scale));
+}
+
+/* Registration square (■) scale-in/out on Bento tiles & Tray active bar */
+.bento-sec::after,
+.bento-sq::after,
+.ts-btn::after {
+  transition:
+    transform        calc(var(--m-blade-ms) * var(--motion-scale)) var(--m-enter-ease),
+    opacity          calc(var(--m-blade-ms) * 0.65 * var(--motion-scale)) linear,
+    background-color calc(var(--m-blade-ms) * 0.7 * var(--motion-scale)) linear;
+}
+.bento-hero .ic,
+.bento-sec .ic,
+.bento-sq .ic,
+.bento-hero .sig-bars b {
+  transition:
+    color            calc(var(--m-blade-ms) * 0.85 * var(--motion-scale)) linear,
+    background-color calc(var(--m-blade-ms) * 0.85 * var(--motion-scale)) linear;
+}
+
+/* Control 42px recessed meter fader fill glide (0ms while pointer-dragging) */
+.mf {
+  transition: background-color calc(var(--m-blade-ms) * var(--motion-scale)) linear;
+}
+.mf .fill {
+  transition:
+    width            calc(var(--m-osd-trk-ms) * var(--motion-scale)) var(--m-enter-ease),
+    background-color calc(var(--m-blade-ms) * var(--motion-scale)) linear;
+}
+.mf.dragging .fill {
+  transition: none !important;
+}
+
+/* Compact icon, transport, calendar, window & Lab controls */
+.cp-pw button,
+.mp-trans button,
+.mp-vol-mini button,
+.ts-btn,
+.cal-d,
+.wd,
+.cal-tog,
+.cal-nav,
+.cal-add,
+.in-nh .clr,
+.in-item .ih .ix,
+.ntf .nh .x,
+.ntf .inline-act,
+.txt-sw button,
+.ic-btn,
+.win .wh .w-pill,
+.win .wh .w-close,
+.lbtn,
+.lseg button,
+.lab-tabs button,
+.lab-close,
+.lab-pill,
+.bar .tray .ime {
+  transition:
+    transform        calc(var(--m-blade-ms) * 0.85 * var(--motion-scale)) var(--m-enter-ease),
+    background-color calc(var(--m-blade-ms) * 0.85 * var(--motion-scale)) var(--m-enter-ease),
+    border-color     calc(var(--m-blade-ms) * 0.85 * var(--motion-scale)) linear,
+    color            calc(var(--m-blade-ms) * 0.75 * var(--motion-scale)) linear,
+    opacity          calc(var(--m-blade-ms) * 0.75 * var(--motion-scale)) linear;
+}
+.cp-pw button:active,
+.cp-pw button.sigv-press,
+.mp-trans button:active,
+.mp-trans button.sigv-press,
+.mp-vol-mini button:active,
+.mp-vol-mini button.sigv-press,
+.ts-btn:active,
+.ts-btn.sigv-press,
+.cal-d:active,
+.cal-d.sigv-press,
+.wd:active,
+.wd.sigv-press,
+.cal-tog:active,
+.cal-tog.sigv-press,
+.cal-nav:active,
+.cal-nav.sigv-press,
+.cal-add:active,
+.cal-add.sigv-press,
+.in-nh .clr:active,
+.in-nh .clr.sigv-press,
+.in-item .ih .ix:active,
+.in-item .ih .ix.sigv-press,
+.ntf .nh .x:active,
+.ntf .nh .x.sigv-press,
+.txt-sw button:active,
+.txt-sw button.sigv-press,
+.ic-btn:active,
+.ic-btn.sigv-press,
+.win .wh .w-pill:active,
+.win .wh .w-pill.sigv-press,
+.win .wh .w-close:active,
+.win .wh .w-close.sigv-press,
+.lbtn:active,
+.lbtn.sigv-press,
+.lseg button:active,
+.lseg button.sigv-press,
+.lab-close:active,
+.lab-close.sigv-press,
+.lab-pill:active,
+.lab-pill.sigv-press,
+.bar .tray .ime:active,
+.bar .tray .ime.sigv-press,
+.bar .ws-ov.active:active,
+.bar .ws-ov.active.sigv-press {
+  transform: scale(0.92);
+  transition-duration: calc(45ms * var(--motion-scale));
+}
+
+/* Launcher & Media Queue rows: subtle horizontal detent + blade scale */
+.lr,
+.mp-qrow {
+  transition:
+    transform        calc(var(--m-blade-ms) * 0.8 * var(--motion-scale)) var(--m-enter-ease),
+    background-color calc(var(--m-blade-ms) * 0.85 * var(--motion-scale)) var(--m-enter-ease);
+}
+.lr:active,
+.lr.sigv-press,
+.mp-qrow:active,
+.mp-qrow.sigv-press {
+  transform: translate3d(2px, 0, 0);
+  transition-duration: calc(45ms * var(--motion-scale));
+}
+
+/* Subtle crisp feedback on night-light & brightness overlays */
+.desk-night {
+  transition: opacity calc(180ms * var(--motion-scale)) var(--m-enter-ease);
+}
+
+/* ==========================================================================
+   Notification Stack Motion (Right-Edge Blade Enter + FLIP Reflow)
+   ========================================================================== */
+.ntf {
+  opacity: 0;
+  transform: translate3d(24px, 0, 0);
+  clip-path: inset(0 0 0 100%);
+  transition:
+    transform calc(var(--m-enter-ms) * var(--motion-scale)) var(--m-enter-ease),
+    clip-path calc(var(--m-enter-ms) * var(--motion-scale)) var(--m-enter-ease),
+    opacity   calc(var(--m-enter-ms) * var(--motion-scale) * 0.45) linear;
+}
+.sg[data-reveal="slide"] .ntf {
+  clip-path: inset(0 0 0 0);
+}
+.sg[data-reveal="blade"] .ntf {
+  transform: translate3d(0, 0, 0);
+}
+.ntf.in {
+  opacity: 1;
+  transform: translate3d(0, 0, 0);
+  clip-path: inset(0 0 0 0);
+}
+.ntf.out {
+  opacity: 0;
+  transform: translate3d(24px, 0, 0);
+  clip-path: inset(0 0 0 100%);
+  pointer-events: none;
+  transition:
+    transform calc(var(--m-exit-ms) * var(--motion-scale)) var(--m-exit-ease),
+    clip-path calc(var(--m-exit-ms) * var(--motion-scale)) var(--m-exit-ease),
+    opacity   calc(var(--m-exit-ms) * var(--motion-scale) * 0.75) linear;
+}
+
+/* Inbox notification dismiss collapse */
+.in-item {
+  transition:
+    opacity   calc(var(--m-exit-ms) * var(--motion-scale)) var(--m-exit-ease),
+    transform calc(var(--m-exit-ms) * var(--motion-scale)) var(--m-exit-ease);
+}
+.in-item.removing {
+  opacity: 0;
+  transform: translate3d(18px, 0, 0);
+}

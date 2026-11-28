@@ -1,0 +1,24 @@
+# Local third-party high-res wallpaper test vault (kept locally, not committed)
+/Wallpapers/
+
+# Rust build artifacts
+/target/
+**/*.rs.bk
+
+# Python helper artifacts & virtualenvs
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+
+# Editor / OS / local scratch
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+*~
+.idea/
+.vscode/
+*.log

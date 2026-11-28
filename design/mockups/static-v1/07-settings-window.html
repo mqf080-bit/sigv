@@ -1,0 +1,127 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>SIGV // Settings Window &amp; Modular Controls Editor (v0.8)</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="stylesheet" href="assets/sigv.css">
+<style>
+  .win-stage {
+    padding: 36px 28px; background-size: cover; background-position: center;
+    border: 1px solid var(--page-line2);
+    display: flex; flex-direction: column; align-items: center; gap: 22px;
+  }
+  .tab-bar { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 14px; }
+  .tab-pill {
+    height: 28px; padding: 0 12px; border: 1px solid var(--page-line2); background: var(--page-card);
+    font-family: var(--f-mono); font-size: 10.5px; letter-spacing: 0.06em; text-transform: uppercase;
+    color: var(--page-tx3); cursor: pointer; display: inline-flex; align-items: center; gap: 7px;
+  }
+  .tab-pill.on { border-color: var(--v); background: var(--tint); color: var(--tx); font-weight: 600; }
+  .osd-row { display: grid; grid-template-columns: repeat(3, 1fr); gap: 16px; }
+  .osd-box { border: 1px solid var(--page-line2); background: var(--page-card); }
+  .osd-box .hd { padding: 10px 14px; border-bottom: 1px solid var(--page-line); font-family: var(--f-mono); font-size: 10px; color: var(--page-tx3); display: flex; justify-content: space-between; }
+  .osd-box .st { padding: 28px 20px; background-size: cover; background-position: center; display: flex; justify-content: center; align-items: center; }
+  .lc-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 18px; }
+  .lc-card { border: 1px solid var(--page-line2); background: var(--page-card); display: flex; flex-direction: column; }
+  .lc-card .hd { padding: 12px 16px; border-bottom: 1px solid var(--page-line); font-family: var(--f-mono); font-size: 10.5px; display: flex; justify-content: space-between; }
+  .lc-card .st { padding: 28px 20px; background-size: cover; background-position: center; display: flex; justify-content: center; align-items: flex-start; flex: 1; }
+</style>
+</head>
+<body class="page">
+<div id="top"></div>
+<main class="rv-wrap" id="app"></main>
+<script src="assets/chroma-data.js"></script>
+<script src="assets/sigv.js"></script>
+<script>
+(function () {
+  const S = window.SIGV, st = S.state;
+  const topEl = document.getElementById('top'), app = document.getElementById('app');
+
+  function render() {
+    const T = S.apply(document.body, st);
+    const w = S.WALLS[st.wall];
+    topEl.innerHTML = S.topbar('07-settings-window.html');
+
+    app.innerHTML = `
+      <section class="rv-hero">
+        <div>
+          <div class="kicker">SPEC 05 // SIGV STUDIO SETTINGS (V0.9 · TOP PIVOT + LIVE 1:1 STAGE)</div>
+          <h1>SIGV Studio 设置窗口、升级启动器与凹槽标尺 OSD</h1>
+          <p class="sub">彻底推翻传统左侧边栏表单套壳：<b>① 顶部大字阶 Zune / 瑞士编辑型 Pivot 导航</b>（释放 100% 宽度，天然适配 Niri 滚动列）；<b>② 左侧 444px 真实壁纸 1:1 实时表面舞台</b>（告别小示意图，在 <code>Controls</code> 页开关模块直接实时增删真实 C2 控制中心、在 <code>Appearance</code> 直接点选壁纸与 6 色色板、在 <code>Inbox</code> 直接切周/月日历）；<b>③ 右侧 6px 模数建筑化 Bento 控件画布</b>，消灭死白空洞。</p>
+        </div>
+        <div class="meta-box">
+          <dl class="kv">
+            <dt>ARCHITECTURE</dt><dd>1180×760PX · TOP PIVOT + LIVE STAGE</dd>
+            <dt>ACTIVE TAB</dt><dd>${st.setTab.toUpperCase()} (INTERACTIVE)</dd>
+            <dt>OSD / LAUNCH</dt><dd>48PX METER PRISM · SPLIT DECK</dd>
+            <dt>DESKTOP VIEW</dt><dd><a href="04-desktop-stills.html?scene=H" style="color:var(--v);text-decoration:none">OPEN SCENE H (1920×1080) →</a></dd>
+          </dl>
+        </div>
+      </section>
+
+      <!-- 01 INTERACTIVE SETTINGS WINDOW -->
+      <div class="rv-h">
+        <h2><span class="ix">01</span>sigv-settings · SIGV Studio 独立设置窗口 // ZERO SIDEBAR · LIVE 1:1 STAGE</h2>
+        <p>直接点击窗口顶部大字号 Pivot 导航（<code>Appearance / Controls / Bar &amp; Tray / Inbox / Media / Launcher / System</code>）或卡片内控件，左侧真实壁纸上的 1:1 表面会同步瞬切更新。</p>
+      </div>
+      <div class="tab-bar">
+        ${S.SET_TABS.map(([id, ic, nm]) => `<button class="tab-pill${st.setTab === id ? ' on' : ''}" data-set-tab="${id}">${S.icon(ic, 13)}<span>${nm}</span></button>`).join('')}
+        <a class="tab-pill" href="04-desktop-stills.html?scene=H" style="margin-left:auto;border-color:var(--v);color:var(--v);text-decoration:none">1920×1080 桌面实景 (SCENE H) →</a>
+      </div>
+      <div class="win-stage" style="background-image:url('${w.path}')">
+        ${S.settingsWindow({}, st)}
+      </div>
+
+      <!-- 02 ELEVATED OSD -->
+      <div class="rv-h">
+        <h2><span class="ix">02</span>sigv-osd 凹槽标尺棱镜 // UNIFIED WITH C2 METER FADERS (6 STATES)</h2>
+        <p>彻底淘汰旧细线滑块，与 <code>C2</code> 控制中心共享同一套 48px 通高色洗填充 + 2px 垂直信号刀锋 + 底缘微刻度，纯 3 Quad 零核显负担。</p>
+      </div>
+      <div class="osd-row">
+        ${[
+          ['VOLUME · 72', 'VIVID METER', 'vol', 72],
+          ['MUTED · ALERT', 'TERTIARY BLADE', 'mute', 0],
+          ['OVERDRIVE · 92', 'PEAK WARNING', 'peak', 92],
+          ['BRIGHTNESS · 45', 'SECONDARY METER', 'bri', 45],
+          ['MIC GAIN · 60', 'INPUT LEVEL', 'mic', 60],
+          ['PROFILE TOGGLE', 'INSTANT PRISM', 'prof', 0],
+        ].map(([t, s, k, v]) => `<div class="osd-box">
+          <div class="hd"><span><b>${t}</b></span><span>${s}</span></div>
+          <div class="st" style="background-image:url('${w.path}')">${S.osd({ cls: 'sf inline', kind: k, value: v })}</div>
+        </div>`).join('')}
+      </div>
+
+      <!-- 03 ELEVATED LAUNCHER -->
+      <div class="rv-h">
+        <h2><span class="ix">03</span>sigv-launcher 宽幅指挥台 // TOP PIVOT · 58PX TWO-LINE APP TILES · ZERO CRAMPING</h2>
+        <p>彻底移除挤压列表的右侧黑栏与顶栏打架的标签：顶部左对齐 Pivot 模式条与全宽 28px 输入行分离，应用行全面升级为 58px 宽裕双行 + 34×34px 0px 图标块，四态骨架 100% 对齐。</p>
+      </div>
+      <div class="lc-grid">
+        <div class="lc-card">
+          <div class="hd"><span><b>L1 // SEARCH · SPACIOUS TWO-LINE TILES</b> ("fi")</span><span style="color:var(--page-tx3)">640PX · FULL WIDTH</span></div>
+          <div class="st" style="background-image:url('${w.path}')">${S.launcher({ cls: 'sf inline', mode: 'search' })}</div>
+        </div>
+        <div class="lc-card">
+          <div class="hd"><span><b>L2 // EMPTY · BENTO QUICK PINS</b></span><span style="color:var(--page-tx3)">4-PACK BENTO + RECENT</span></div>
+          <div class="st" style="background-image:url('${w.path}')">${S.launcher({ cls: 'sf inline', mode: 'empty' })}</div>
+        </div>
+        <div class="lc-card">
+          <div class="hd"><span><b>L3 // NIRI IPC &amp; SHELL COMMANDS</b> ("&gt;")</span><span style="color:var(--page-tx3)">TWO-LINE + KEYCAPS</span></div>
+          <div class="st" style="background-image:url('${w.path}')">${S.launcher({ cls: 'sf inline', mode: 'cmd' })}</div>
+        </div>
+        <div class="lc-card">
+          <div class="hd"><span><b>L4 // GRATICULE CALCULATOR</b> ("=")</span><span style="color:var(--page-tx3)">HEX · OCT · RATIO</span></div>
+          <div class="st" style="background-image:url('${w.path}')">${S.launcher({ cls: 'sf inline', mode: 'calc' })}</div>
+        </div>
+      </div>
+    `;
+  }
+
+  S.bindSettings(app, render);
+  S.bindTopbar(topEl, render);
+  render();
+})();
+</script>
+</body>
+</html>
