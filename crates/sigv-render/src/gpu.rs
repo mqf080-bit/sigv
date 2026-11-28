@@ -625,6 +625,36 @@ impl GpuContext {
                         );
                     }
                 }
+                PaintCmd::RgbaImage {
+                    rect,
+                    key,
+                    width,
+                    height,
+                    rgba,
+                } => {
+                    if rect.w <= 0 || rect.h <= 0 {
+                        continue;
+                    }
+                    if let Some(r) = engine.ensure_rgba_image(key, *width, *height, rgba) {
+                        let clip = *clip_stack.last().unwrap_or(&root_scissor);
+                        push_quad(
+                            &mut batches,
+                            clip,
+                            QuadInstance {
+                                rect: [
+                                    rect.x as f32 + dx,
+                                    rect.y as f32 + dy,
+                                    rect.w as f32,
+                                    rect.h as f32,
+                                ],
+                                uv: [r.u0, r.v0, r.u1, r.v1],
+                                color: [1.0, 1.0, 1.0, opacity.clamp(0.0, 1.0)],
+                                mode: 2,
+                                _pad: [0; 3],
+                            },
+                        );
+                    }
+                }
             }
         }
 

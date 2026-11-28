@@ -1739,6 +1739,7 @@ dependencies = [
  "calloop",
  "chrono",
  "clap",
+ "image",
  "serde_json",
  "sigv-chroma",
  "sigv-config",
@@ -1808,6 +1809,7 @@ dependencies = [
 name = "sigv-sys"
 version = "0.1.0"
 dependencies = [
+ "async-channel",
  "futures-lite",
  "serde",
  "thiserror",

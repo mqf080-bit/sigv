@@ -1,0 +1,107 @@
+//! Lightweight PipeWire (`wpctl`) / PulseAudio (`pactl`) volume and sysfs backlight control.
+//!
+//! When running inside an isolated dev sandbox (`SIGV_ISOLATED=1`), host audio & backlight
+//! hardware are never mutated so testing never blares host speakers or dims the host monitor.
+
+use std::fs;
+use std::path::Path;
+use std::process::Command;
+
+/// Read current default audio sink volume (`0..=150`) and mute state.
+pub fn read_audio_volume() -> Option<(u32, bool)> {
+    if std::env::var("SIGV_ISOLATED").as_deref() == Ok("1") {
+        return None;
+    }
+    let out = Command::new("wpctl")
+        .args(["get-volume", "@DEFAULT_AUDIO_SINK@"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    parse_wpctl_volume(&text)
+}
+
+/// Set default audio sink volume percentage (`0..=120`) without touching host audio in sandbox mode.
+pub fn set_audio_volume_pct(pct: u32) {
+    if std::env::var("SIGV_ISOLATED").as_deref() == Ok("1") {
+        return;
+    }
+    let clamped = pct.min(120);
+    let _ = Command::new("wpctl")
+        .args([
+            "set-volume",
+            "@DEFAULT_AUDIO_SINK@",
+            &format!("{clamped}%"),
+        ])
+        .status();
+}
+
+/// Set default audio sink mute state without touching host audio in sandbox mode.
+pub fn set_audio_muted(muted: bool) {
+    if std::env::var("SIGV_ISOLATED").as_deref() == Ok("1") {
+        return;
+    }
+    let _ = Command::new("wpctl")
+        .args([
+            "set-mute",
+            "@DEFAULT_AUDIO_SINK@",
+            if muted { "1" } else { "0" },
+        ])
+        .status();
+}
+
+/// Read current backlight percentage (`0..=100`) from `/sys/class/backlight/*`.
+pub fn read_backlight_pct() -> Option<u32> {
+    let dir = Path::new("/sys/class/backlight");
+    let entries = fs::read_dir(dir).ok()?;
+    for entry in entries.flatten() {
+        let p = entry.path();
+        let cur = fs::read_to_string(p.join("brightness"))
+            .ok()
+            .and_then(|s| s.trim().parse::<f64>().ok());
+        let max = fs::read_to_string(p.join("max_brightness"))
+            .ok()
+            .and_then(|s| s.trim().parse::<f64>().ok());
+        if let (Some(c), Some(m)) = (cur, max)
+            && m > 0.0
+        {
+            return Some(((c / m) * 100.0).round().clamp(0.0, 100.0) as u32);
+        }
+    }
+    None
+}
+
+/// Apply display brightness percentage via `brightnessctl` outside isolated sandboxes.
+pub fn set_backlight_pct(pct: u32) {
+    if std::env::var("SIGV_ISOLATED").as_deref() == Ok("1") {
+        return;
+    }
+    let clamped = pct.clamp(5, 100);
+    let _ = Command::new("brightnessctl")
+        .args(["set", &format!("{clamped}%")])
+        .status();
+}
+
+fn parse_wpctl_volume(raw: &str) -> Option<(u32, bool)> {
+    // Example: "Volume: 0.68" or "Volume: 0.68 [MUTED]"
+    let muted = raw.contains("[MUTED]");
+    let num_str = raw.split_whitespace().nth(1)?;
+    let v = num_str.parse::<f32>().ok()?;
+    Some(((v * 100.0).round().clamp(0.0, 150.0) as u32, muted))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_wpctl_volume_output() {
+        assert_eq!(parse_wpctl_volume("Volume: 0.68\n"), Some((68, false)));
+        assert_eq!(
+            parse_wpctl_volume("Volume: 1.05 [MUTED]\n"),
+            Some((105, true))
+        );
+    }
+}

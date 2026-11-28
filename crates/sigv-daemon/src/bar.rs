@@ -23,6 +23,7 @@ use sigv_render::layout::{
     Element, PaintCmd, WidgetId, canvas, col, row, spacer, square, svg_icon, text,
 };
 use sigv_render::{LogicalRect, PhysicalRect, snap_hairline_px};
+use sigv_sys::{PlaybackStatus, SystemSnapshot};
 
 const SIGV_MARK_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="#ffffff" stroke-width="1.5" stroke-linecap="square" stroke-linejoin="miter">
   <rect x="2" y="2" width="12" height="12"/>
@@ -273,7 +274,11 @@ fn clean_app_label(app_id: Option<&str>) -> String {
 pub fn build_sigv_bar(
     config: &SigvConfig,
     tokens: &PolarityTokens,
+    album_tokens: &PolarityTokens,
     compositor: &CompositorSnapshot,
+    sys: &SystemSnapshot,
+    volume_pct: u32,
+    muted: bool,
     mapped_surfaces: &BTreeSet<String>,
     w4_motion: &W4MotionState,
     motion: MotionSpec,
@@ -308,6 +313,7 @@ pub fn build_sigv_bar(
     let control_open = mapped_surfaces.contains("sigv-control");
     let inbox_open = mapped_surfaces.contains("sigv-inbox");
     let tray_open = mapped_surfaces.contains("sigv-tray");
+    let media_open = mapped_surfaces.contains("sigv-media");
 
     let mut root = if vertical {
         col().w(logical_w).h(logical_h).align_stretch()
@@ -540,7 +546,25 @@ pub fn build_sigv_bar(
         );
     }
 
-    let bat_pct = read_sysfs_battery_pct().unwrap_or(82);
+    let bat_pct = if sys.battery.percentage > 0.0 {
+        sys.battery.percentage.round() as u32
+    } else {
+        read_sysfs_battery_pct().unwrap_or(82)
+    };
+    let tray_count = sys.tray_items.len();
+    let has_media = !sys.media.title.is_empty();
+    let media_playing = sys.media.status == PlaybackStatus::Playing;
+    let media_frac = if sys.media.length_us > 0 {
+        (sys.media.position_us as f64 / sys.media.length_us as f64).clamp(0.0, 1.0) as f32
+    } else {
+        0.0
+    };
+    let album_v = album_tokens.sig_vivid;
+    let album_tint = if dark {
+        album_tokens.sig_soft.with_alpha_f32(0.14)
+    } else {
+        album_tokens.sig_soft.with_alpha_f32(0.66)
+    };
     let unread_color = if unread_count > 0 {
         tokens.sig_vivid
     } else {
@@ -555,6 +579,28 @@ pub fn build_sigv_bar(
             .align_center()
             .justify_center()
             .child(text("EN", FontRole::SansMedium, 10.5, tokens.text_primary));
+
+        let mut media_vert = col()
+            .w(logical_w)
+            .h(42.0)
+            .align_center()
+            .justify_center()
+            .gap(4.0)
+            .hover_bg(elev_sub)
+            .id(WidgetId::MediaPill)
+            .children([
+                row().align_center().gap(2.0).children([
+                    row().w(2.0).h(if media_playing { 8.0 } else { 3.0 }).bg(album_v),
+                    row().w(2.0).h(if media_playing { 12.0 } else { 3.0 }).bg(album_v),
+                    row().w(2.0).h(if media_playing { 6.0 } else { 3.0 }).bg(album_v),
+                ]),
+                row().w(22.0).h(2.0).bg(hair).child(
+                    row().w((22.0 * media_frac).max(2.0)).h(2.0).bg(album_v),
+                ),
+            ]);
+        if media_open {
+            media_vert = media_vert.bg(album_tint).border_right(2.0, album_v);
+        }
 
         let ctrl_col = col()
             .w(logical_w)
@@ -590,6 +636,8 @@ pub fn build_sigv_bar(
             start_btn,
             ws_wrap,
             spacer(),
+            media_vert,
+            row().w(16.0).h(1.0).bg(hair),
             ime_chip,
             row().w(16.0).h(1.0).bg(hair),
             ctrl_col,
@@ -602,7 +650,7 @@ pub fn build_sigv_bar(
             .focused_window_title
             .as_deref()
             .filter(|t| !t.trim().is_empty())
-            .map(|t| truncate_chars(t, 42))
+            .map(|t| truncate_chars(t, 36))
             .unwrap_or_else(|| "Desktop".to_string());
 
         let focus_el = row()
@@ -615,6 +663,58 @@ pub fn build_sigv_bar(
                 text("·", FontRole::SansRegular, 12.0, tokens.text_muted),
                 text(win_title, FontRole::SansRegular, 12.5, tokens.text_muted),
             ]);
+
+        // Centered Media Capsule colored by independent Per-Track Album Chroma (Zero-Idle static EQ)
+        let eq_col = if media_playing {
+            album_v
+        } else {
+            album_v.with_alpha_f32(0.45)
+        };
+        let eq_bars = row().h(10.0).align_center().gap(2.0).children([
+            row().w(2.0).h(if media_playing { 6.0 } else { 2.0 }).bg(eq_col),
+            row().w(2.0).h(if media_playing { 10.0 } else { 2.0 }).bg(eq_col),
+            row().w(2.0).h(if media_playing { 4.0 } else { 2.0 }).bg(eq_col),
+            row().w(2.0).h(if media_playing { 8.0 } else { 2.0 }).bg(eq_col),
+        ]);
+        let media_label = if has_media {
+            truncate_chars(&sys.media.title, 20)
+        } else {
+            "Media".to_string()
+        };
+        let media_artist = if !sys.media.artist.is_empty() {
+            truncate_chars(&sys.media.artist, 14)
+        } else {
+            String::new()
+        };
+        let mut media_pill = row()
+            .h(logical_h)
+            .px(14.0)
+            .align_center()
+            .gap(9.0)
+            .hover_bg(elev_sub)
+            .id(WidgetId::MediaPill)
+            .child(eq_bars)
+            .child(text(media_label, FontRole::SansMedium, 12.0, tokens.text_primary));
+        if !media_artist.is_empty() {
+            media_pill = media_pill
+                .child(text("·", FontRole::SansRegular, 11.5, tokens.text_muted))
+                .child(text(media_artist, FontRole::SansRegular, 11.5, tokens.text_muted));
+        }
+        media_pill = media_pill.child(
+            row()
+                .w(44.0)
+                .h(2.0)
+                .bg(hair)
+                .child(row().w((44.0 * media_frac).max(2.0)).h(2.0).bg(album_v)),
+        );
+        if media_open {
+            media_pill = media_pill.bg(album_tint);
+            media_pill = match config.bar.edge {
+                BarEdge::Bottom => media_pill.border_top(2.0, album_v),
+                BarEdge::Top => media_pill.border_bottom(2.0, album_v),
+                BarEdge::Left => media_pill,
+            };
+        }
 
         let vsep = || row().w(1.0).h(12.0).bg(hair).shrink(0.0);
 
@@ -637,7 +737,7 @@ pub fn build_sigv_bar(
                 svg_icon("proxy", ICON_PROXY_SVG, 14.0, tokens.sig_secondary),
                 svg_icon("shield", ICON_SHIELD_SVG, 14.0, tokens.text_secondary),
                 text(
-                    format!("{fold_glyph} 2"),
+                    format!("{fold_glyph} {tray_count}"),
                     FontRole::Mono,
                     10.0,
                     if tray_open { tokens.sig_vivid } else { tokens.text_muted },
@@ -645,8 +745,23 @@ pub fn build_sigv_bar(
             ]);
         if tray_open {
             tray_zone = tray_zone.bg(tint);
+            tray_zone = match config.bar.edge {
+                BarEdge::Bottom => tray_zone.border_top(2.0, tokens.sig_vivid),
+                BarEdge::Top => tray_zone.border_bottom(2.0, tokens.sig_vivid),
+                BarEdge::Left => tray_zone,
+            };
         }
 
+        let vol_str = if muted {
+            "MUTE".to_string()
+        } else {
+            format!("{volume_pct}")
+        };
+        let vol_col = if muted || volume_pct > config.controls.overdrive_threshold_pct {
+            tokens.sig_tertiary
+        } else {
+            tokens.text_primary
+        };
         let mut ctrl_zone = row()
             .h(logical_h)
             .px(14.0)
@@ -655,14 +770,32 @@ pub fn build_sigv_bar(
             .hover_bg(elev_sub)
             .id(WidgetId::StatusCluster)
             .children([
-                svg_icon("wifi", ICON_WIFI_SVG, 15.0, tokens.text_secondary),
+                svg_icon(
+                    "wifi",
+                    ICON_WIFI_SVG,
+                    15.0,
+                    if sys.network.wifi_enabled {
+                        tokens.text_secondary
+                    } else {
+                        tokens.text_muted
+                    },
+                ),
                 row().align_center().gap(5.0).children([
                     svg_icon("vol", ICON_VOL_SVG, 15.0, tokens.text_secondary),
-                    text("68", FontRole::Mono, 12.0, tokens.text_primary),
+                    text(vol_str, FontRole::Mono, 12.0, vol_col),
                 ]),
                 row().align_center().gap(5.0).children([
                     svg_icon("bat", ICON_BAT_SVG, 15.0, tokens.text_secondary),
-                    text(format!("{bat_pct}%"), FontRole::Mono, 12.0, tokens.text_primary),
+                    text(
+                        if sys.battery.charging {
+                            format!("+{bat_pct}%")
+                        } else {
+                            format!("{bat_pct}%")
+                        },
+                        FontRole::Mono,
+                        12.0,
+                        tokens.text_primary,
+                    ),
                 ]),
             ]);
         if control_open {
@@ -697,18 +830,33 @@ pub fn build_sigv_bar(
             };
         }
 
-        root = root.children([
-            start_btn,
-            ws_wrap,
-            focus_el,
-            spacer(),
-            row().h(logical_h).align_center().child(vsep()),
-            tray_zone,
-            row().h(logical_h).align_center().child(vsep()),
-            ctrl_zone,
-            row().h(logical_h).align_center().child(vsep()),
-            clk_zone,
-        ]);
+        // True 3-column symmetric flex layout (1fr | auto | 1fr) so `media_pill` locks to
+        // pixel-exact screen center directly below `sigv-media` regardless of title/cluster width.
+        let left_wing = row()
+            .grow(1.0)
+            .basis(0.0)
+            .min_w(0.0)
+            .h(logical_h)
+            .align_center()
+            .clip()
+            .children([start_btn.shrink(0.0), ws_wrap.shrink(0.0), focus_el]);
+
+        let right_wing = row()
+            .grow(1.0)
+            .basis(0.0)
+            .h(logical_h)
+            .align_center()
+            .justify_end()
+            .children([
+                row().h(logical_h).align_center().shrink(0.0).child(vsep()),
+                tray_zone.shrink(0.0),
+                row().h(logical_h).align_center().shrink(0.0).child(vsep()),
+                ctrl_zone.shrink(0.0),
+                row().h(logical_h).align_center().shrink(0.0).child(vsep()),
+                clk_zone.shrink(0.0),
+            ]);
+
+        root = root.children([left_wing, media_pill.shrink(0.0), right_wing]);
     }
 
     root
@@ -779,5 +927,54 @@ mod tests {
         w4.observe_workspaces(&ws9, 5, motion, t1);
         assert!((w4.current_blade_slot_offset(motion, t1) - 3.0).abs() < 0.001);
         assert!(!w4.is_gliding(motion, t1));
+    }
+
+    #[test]
+    fn horizontal_bar_centers_media_pill_at_exact_screen_midpoint() {
+        let cfg = SigvConfig::default();
+        let tokens = sigv_chroma::static_preset(ChromaScheme::Obsidian)
+            .for_polarity(sigv_chroma::ChromaPolarity::Dark)
+            .clone();
+        let comp = CompositorSnapshot {
+            backend_name: "mock".into(),
+            workspaces: mk_ws(4, 1),
+            focused_window_app_id: Some("kitty".into()),
+            focused_window_title: Some("Very long window title that must never push the centered media pill off axis".into()),
+        };
+        let mut sys = SystemSnapshot::default();
+        sys.media.title = "Aruarian Dance".into();
+        sys.media.artist = "Nujabes".into();
+        sys.media.status = PlaybackStatus::Playing;
+        let mapped = BTreeSet::new();
+        let w4 = W4MotionState::default();
+        let motion = MotionSpec::default();
+        let now = Instant::now();
+        let mut engine = sigv_render::atlas::TextAndAtlasEngine::new();
+
+        for bar_w in [1280.0_f32, 1920.0_f32] {
+            let root = build_sigv_bar(
+                &cfg, &tokens, &tokens, &comp, &sys, 68, false, &mapped, &w4, motion, 0, bar_w, 38.0,
+                now,
+            );
+            let scene = sigv_render::layout::compute_scene(
+                root,
+                Some(bar_w),
+                Some(38.0),
+                1.0,
+                None,
+                &mut engine,
+            );
+            let pill = scene
+                .hits
+                .iter()
+                .find(|h| h.id == WidgetId::MediaPill)
+                .expect("media pill hit rect");
+            let pill_center = pill.rect.x + pill.rect.w * 0.5;
+            assert!(
+                (pill_center - bar_w * 0.5).abs() <= 1.0,
+                "media pill center {pill_center} != bar midpoint {} for width {bar_w}",
+                bar_w * 0.5
+            );
+        }
     }
 }

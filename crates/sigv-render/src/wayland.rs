@@ -55,9 +55,13 @@ use wayland_protocols::wp::viewporter::client::{
 
 use crate::atlas::TextAndAtlasEngine;
 use crate::gpu::{FrameTransform, GpuContext, GpuError, GpuSurface};
-use crate::layout::{ComputedScene, Element, WidgetId, compute_scene};
+use crate::layout::{
+    ClickPulse, ComputedScene, Element, SceneInteraction, WidgetId, compute_scene_interactive,
+};
 use crate::text_input::{PendingImeUpdate, PreeditState};
-use crate::{PhysicalRect, SurfaceId};
+use crate::{LogicalRect, PhysicalRect, SurfaceId};
+use sigv_chroma::Rgba8;
+use sigv_motion::CubicBezier;
 
 /// Pre-rasterized `Xrgb8888` wallpaper buffer prepared off the main Wayland thread.
 #[derive(Clone)]
@@ -119,9 +123,12 @@ pub enum OverlayLayer {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OverlayAnchor {
     BottomCenter,
+    BottomRight,
+    BottomLeft,
     TopCenter,
-    LeftCenter,
     TopRight,
+    TopLeft,
+    LeftCenter,
     Center,
 }
 
@@ -129,9 +136,12 @@ impl OverlayAnchor {
     fn to_wlr(self) -> Anchor {
         match self {
             Self::BottomCenter => Anchor::BOTTOM,
+            Self::BottomRight => Anchor::BOTTOM | Anchor::RIGHT,
+            Self::BottomLeft => Anchor::BOTTOM | Anchor::LEFT,
             Self::TopCenter => Anchor::TOP,
-            Self::LeftCenter => Anchor::LEFT,
             Self::TopRight => Anchor::TOP | Anchor::RIGHT,
+            Self::TopLeft => Anchor::TOP | Anchor::LEFT,
+            Self::LeftCenter => Anchor::LEFT,
             Self::Center => Anchor::empty(),
         }
     }
@@ -254,6 +264,8 @@ pub struct OverlaySpec {
     pub blur_enabled: bool,
     /// Optional explicit logical blur rects `(x, y, w, h)`. When empty, blurs the full surface.
     pub blur_rects: Vec<(i32, i32, i32, i32)>,
+    /// Optional explicit logical pointer input rects `(x, y, w, h)` for click-through padding.
+    pub input_rects: Vec<(i32, i32, i32, i32)>,
     pub animating: bool,
     /// When `false`, pure transform/curtain animation frames reuse the cached `ComputedScene`
     /// without re-running `taffy` layout or `cosmic-text` shaping.
@@ -269,6 +281,11 @@ pub enum ShellInteraction {
     Click {
         surface: SurfaceId,
         widget: WidgetId,
+    },
+    Drag {
+        surface: SurfaceId,
+        widget: WidgetId,
+        fraction_x: f32,
     },
     Hover {
         surface: SurfaceId,
@@ -298,6 +315,8 @@ pub trait ShellApp {
     /// Return `Some(path)` when SIGV should manage a built-in `Layer::Background` surface.
     fn builtin_wallpaper_path(&self) -> Option<PathBuf>;
     fn on_wallpaper_viewport_size(&mut self, phys_w: u32, phys_h: u32);
+    /// Notify application of the active output's logical viewport dimensions `(w, h)`.
+    fn on_output_logical_size(&mut self, _logical_w: u32, _logical_h: u32) {}
     fn ready_wallpaper(&self) -> Option<ReadyWallpaper>;
     fn build_bar(&self, logical_w: f32, logical_h: f32, scale: f32) -> Element;
 
@@ -322,6 +341,14 @@ pub trait ShellApp {
     fn on_ime_done(&mut self, pending: PendingImeUpdate) -> bool;
     fn on_tick_or_wake(&mut self) -> bool;
     fn secs_until_next_clock_tick(&self) -> u64;
+    /// Return the active accent color (`sig-vivid` or Album Chroma) for button shutter pulses.
+    fn press_accent_color(&self, _surface: &SurfaceId) -> Rgba8 {
+        Rgba8::rgba(255, 255, 255, 255)
+    }
+    /// Scaled click shutter pulse duration in ms (`0.0` when `ZeroMotion` is active).
+    fn press_pulse_duration_ms(&self) -> f32 {
+        180.0
+    }
     fn should_exit(&self) -> bool;
 }
 
@@ -383,7 +410,11 @@ struct OverlaySurface {
     frame_callback_pending: bool,
     last_scene: Option<ComputedScene>,
     hovered: Option<WidgetId>,
+    pressed: Option<WidgetId>,
+    press_pulse: Option<(WidgetId, Instant, f32)>,
     last_ime_rect: Option<(i32, i32, i32, i32)>,
+    last_applied_blur: Option<Vec<(i32, i32, i32, i32)>>,
+    last_applied_input: Option<Vec<(i32, i32, i32, i32)>>,
 }
 
 impl Drop for OverlaySurface {
@@ -449,7 +480,11 @@ struct HostState {
     telemetry: Arc<RenderTelemetry>,
     bar_scene: Option<ComputedScene>,
     pointer_pos: (f32, f32),
+    active_drag: Option<(SurfaceId, WidgetId, LogicalRect)>,
     bar_hovered: Option<WidgetId>,
+    bar_pressed: Option<WidgetId>,
+    bar_press_pulse: Option<(WidgetId, Instant, f32)>,
+    last_applied_bar_blur: Option<Vec<(i32, i32, i32, i32)>>,
     app: Box<dyn ShellApp>,
 
     // Keep Wayland Connection last so wl_display outlives every Vulkan & Wayland proxy.
@@ -471,6 +506,29 @@ impl Drop for HostState {
             vp.destroy();
         }
     }
+}
+
+fn sample_press_pulse(
+    pulse: &mut Option<(WidgetId, Instant, f32)>,
+    dur_ms: f32,
+    now: Instant,
+) -> (Option<(WidgetId, f32, f32, f32)>, bool) {
+    let Some((wid, started, origin_x)) = pulse.as_ref() else {
+        return (None, false);
+    };
+    if dur_ms <= 1.0 {
+        *pulse = None;
+        return (None, true);
+    }
+    let elapsed = now.saturating_duration_since(*started).as_secs_f32() * 1000.0;
+    if elapsed >= dur_ms {
+        *pulse = None;
+        return (None, true);
+    }
+    let t = (elapsed / dur_ms).clamp(0.0, 1.0);
+    // SIGV Expo ballistic launch + razor caliper deceleration.
+    let eased = CubicBezier::clamped(0.08, 0.57, 0.27, 1.00).sample(t);
+    (Some((wid.clone(), t, eased, *origin_x)), false)
 }
 
 impl HostState {
@@ -519,76 +577,104 @@ impl HostState {
         self.dirty = true;
     }
 
-    fn sync_bar_blur_region(&self) {
+    fn sync_bar_blur_region(&mut self) {
         let Some(effect) = &self.bar_bg_effect else {
             return;
         };
-        if self.bar_geom.blur_enabled && self.logical_w > 0 && self.logical_h > 0 {
-            if let Ok(region) = Region::new(&self.compositor_state) {
-                region.add(0, 0, self.logical_w as i32, self.logical_h as i32);
-                effect.set_blur_region(Some(region.wl_region()));
-            }
+        let desired = if self.bar_geom.blur_enabled && self.logical_w > 0 && self.logical_h > 0 {
+            vec![(0, 0, self.logical_w as i32, self.logical_h as i32)]
         } else {
-            effect.set_blur_region(None);
+            Vec::new()
+        };
+        if self.last_applied_bar_blur.as_ref() == Some(&desired) {
+            return;
+        }
+        // Always submit an explicit wl_region (empty when blur is off) so compositor
+        // layer-rules (`blur true`) never fall back to full-surface blur in Matte mode.
+        if let Ok(region) = Region::new(&self.compositor_state) {
+            for &(x, y, w, h) in &desired {
+                region.add(x, y, w, h);
+            }
+            effect.set_blur_region(Some(region.wl_region()));
+            self.last_applied_bar_blur = Some(desired);
         }
     }
 
-    fn sync_overlay_blur(compositor: &CompositorState, ov: &OverlaySurface) {
+    fn sync_overlay_blur(compositor: &CompositorState, ov: &mut OverlaySurface) {
         let Some(effect) = &ov.bg_effect else {
             return;
         };
-        if !ov.spec.blur_enabled || ov.logical_w == 0 || ov.logical_h == 0 {
-            effect.set_blur_region(None);
-            return;
-        }
         let lw = ov.logical_w as i32;
         let lh = ov.logical_h as i32;
-        // Intersect blur region with the active logical curtain clip so frosted glass sweeps
-        // cleanly with the 90-degree GPU Scissor curtain instead of popping full-size.
-        let curtain = ov.spec.transform.logical_curtain_rect(lw, lh);
-        if let Some((_, _, cw, ch)) = curtain
-            && (cw <= 0 || ch <= 0)
-        {
-            effect.set_blur_region(None);
-            return;
-        }
+        let mut desired: Vec<(i32, i32, i32, i32)> = Vec::new();
 
-        let intersect = |a: (i32, i32, i32, i32), b: (i32, i32, i32, i32)| -> (i32, i32, i32, i32) {
-            let x0 = a.0.max(b.0);
-            let y0 = a.1.max(b.1);
-            let x1 = (a.0 + a.2).min(b.0 + b.2);
-            let y1 = (a.1 + a.3).min(b.1 + b.3);
-            (x0, y0, (x1 - x0).max(0), (y1 - y0).max(0))
-        };
-
-        if let Ok(region) = Region::new(compositor) {
-            let mut added = false;
-            if ov.spec.blur_rects.is_empty() {
-                let r = match curtain {
-                    Some(c) => intersect((0, 0, lw, lh), c),
-                    None => (0, 0, lw, lh),
-                };
-                if r.2 > 0 && r.3 > 0 {
-                    region.add(r.0, r.1, r.2, r.3);
-                    added = true;
-                }
-            } else {
-                for &(x, y, w, h) in &ov.spec.blur_rects {
+        if ov.spec.blur_enabled && lw > 0 && lh > 0 {
+            // Intersect blur region with the active logical curtain clip so frosted glass sweeps
+            // cleanly with the 90-degree GPU Scissor curtain instead of popping full-size.
+            let curtain = ov.spec.transform.logical_curtain_rect(lw, lh);
+            let curtain_empty = matches!(curtain, Some((_, _, cw, ch)) if cw <= 0 || ch <= 0);
+            if !curtain_empty {
+                let intersect =
+                    |a: (i32, i32, i32, i32), b: (i32, i32, i32, i32)| -> (i32, i32, i32, i32) {
+                        let x0 = a.0.max(b.0);
+                        let y0 = a.1.max(b.1);
+                        let x1 = (a.0 + a.2).min(b.0 + b.2);
+                        let y1 = (a.1 + a.3).min(b.1 + b.3);
+                        (x0, y0, (x1 - x0).max(0), (y1 - y0).max(0))
+                    };
+                if ov.spec.blur_rects.is_empty() {
                     let r = match curtain {
-                        Some(c) => intersect((x, y, w, h), c),
-                        None => (x, y, w, h),
+                        Some(c) => intersect((0, 0, lw, lh), c),
+                        None => (0, 0, lw, lh),
                     };
                     if r.2 > 0 && r.3 > 0 {
-                        region.add(r.0, r.1, r.2, r.3);
-                        added = true;
+                        desired.push(r);
+                    }
+                } else {
+                    for &(x, y, w, h) in &ov.spec.blur_rects {
+                        let r = match curtain {
+                            Some(c) => intersect((x, y, w, h), c),
+                            None => (x, y, w, h),
+                        };
+                        if r.2 > 0 && r.3 > 0 {
+                            desired.push(r);
+                        }
                     }
                 }
             }
-            if added {
-                effect.set_blur_region(Some(region.wl_region()));
-            } else {
-                effect.set_blur_region(None);
+        }
+
+        if ov.last_applied_blur.as_ref() == Some(&desired) {
+            return;
+        }
+        // Submit an explicit wl_region (empty when blur is disabled or clipped to 0) so
+        // Niri `layer-rule { blur true }` never blurs empty/matte pixels outside active cards.
+        if let Ok(region) = Region::new(compositor) {
+            for &(x, y, w, h) in &desired {
+                region.add(x, y, w, h);
             }
+            effect.set_blur_region(Some(region.wl_region()));
+            ov.last_applied_blur = Some(desired);
+        }
+    }
+
+    fn sync_overlay_input_region(compositor: &CompositorState, ov: &mut OverlaySurface) {
+        if ov.last_applied_input.as_ref() == Some(&ov.spec.input_rects) {
+            return;
+        }
+        if ov.spec.input_rects.is_empty() {
+            ov.layer.wl_surface().set_input_region(None);
+            ov.last_applied_input = Some(Vec::new());
+            return;
+        }
+        if let Ok(region) = Region::new(compositor) {
+            for &(x, y, w, h) in &ov.spec.input_rects {
+                if w > 0 && h > 0 {
+                    region.add(x, y, w, h);
+                }
+            }
+            ov.layer.wl_surface().set_input_region(Some(region.wl_region()));
+            ov.last_applied_input = Some(ov.spec.input_rects.clone());
         }
     }
 
@@ -739,9 +825,13 @@ impl HostState {
                     || ov.spec.margin != spec.margin
                     || ov.spec.keyboard_exclusive != spec.keyboard_exclusive;
                 let blur_changed = ov.spec.blur_enabled != spec.blur_enabled
-                    || ov.spec.blur_rects != spec.blur_rects;
+                    || ov.spec.blur_rects != spec.blur_rects
+                    || ov.spec.input_rects != spec.input_rects;
                 let transform_changed = ov.spec.transform != spec.transform;
                 let ime_changed = ov.spec.ime_cursor_rect != spec.ime_cursor_rect;
+                // Ensure the exact final resting frame of any relayout animation (e.g. inbox
+                // calendar collapse or item dismiss) is ALWAYS laid out before going Zero-Idle.
+                let anim_settled = ov.spec.relayout_while_animating && !spec.animating;
                 ov.spec = spec;
                 if geom_changed {
                     ov.layer.set_anchor(ov.spec.anchor.to_wlr());
@@ -757,8 +847,14 @@ impl HostState {
                 }
                 if blur_changed {
                     Self::sync_overlay_blur(&self.compositor_state, ov);
+                    Self::sync_overlay_input_region(&self.compositor_state, ov);
                 }
-                if geom_changed || blur_changed || ime_changed || self.overlays_dirty {
+                if geom_changed
+                    || blur_changed
+                    || ime_changed
+                    || anim_settled
+                    || self.overlays_dirty
+                {
                     ov.layout_dirty = true;
                     ov.paint_dirty = true;
                 } else if transform_changed {
@@ -819,7 +915,11 @@ impl HostState {
                     frame_callback_pending: false,
                     last_scene: None,
                     hovered: None,
+                    pressed: None,
+                    press_pulse: None,
                     last_ime_rect: None,
+                    last_applied_blur: None,
+                    last_applied_input: None,
                     spec: spec.clone(),
                 };
                 self.overlays.insert(spec.id, ov);
@@ -862,7 +962,13 @@ impl HostState {
     }
 
     fn render_bar_if_dirty(&mut self, qh: &QueueHandle<Self>) {
-        let animating = self.app.bar_is_animating();
+        let now = Instant::now();
+        let pulse_dur = self.app.press_pulse_duration_ms();
+        let (bar_pulse, pulse_settled) = sample_press_pulse(&mut self.bar_press_pulse, pulse_dur, now);
+        let animating = self.app.bar_is_animating() || bar_pulse.is_some();
+        if pulse_settled {
+            self.dirty = true;
+        }
         if !self.configured
             || (!self.dirty && !animating)
             || self.logical_w == 0
@@ -886,15 +992,26 @@ impl HostState {
         }
         self.sync_bar_blur_region();
 
+        let accent = self.app.press_accent_color(&SurfaceId::Bar);
         let root = self
             .app
             .build_bar(self.logical_w as f32, self.logical_h as f32, self.scale);
-        let scene = compute_scene(
+        let scene = compute_scene_interactive(
             root,
             Some(self.logical_w as f32),
             Some(self.logical_h as f32),
             self.scale,
-            self.bar_hovered.as_ref(),
+            SceneInteraction {
+                hovered: self.bar_hovered.as_ref(),
+                pressed: self.bar_pressed.as_ref(),
+                pulse: bar_pulse.as_ref().map(|(w, progress, eased, ox)| ClickPulse {
+                    widget: w,
+                    progress: *progress,
+                    eased: *eased,
+                    origin_x: *ox,
+                }),
+                accent,
+            },
             &mut self.text_engine,
         );
 
@@ -924,11 +1041,24 @@ impl HostState {
     }
 
     fn render_overlay_if_dirty(&mut self, id: &SurfaceId, qh: &QueueHandle<Self>, now: Instant) {
-        let Some(ov) = self.overlays.get(id) else {
+        let pulse_dur = self.app.press_pulse_duration_ms();
+        let (ov_pulse, pulse_settled) = {
+            let Some(ov) = self.overlays.get_mut(id) else {
+                return;
+            };
+            sample_press_pulse(&mut ov.press_pulse, pulse_dur, now)
+        };
+        let Some(ov) = self.overlays.get_mut(id) else {
             return;
         };
+        if pulse_settled {
+            ov.layout_dirty = true;
+            ov.paint_dirty = true;
+        }
+        let pulse_active = ov_pulse.is_some();
+        let animating = ov.spec.animating || pulse_active;
         if !ov.configured
-            || (!ov.layout_dirty && !ov.paint_dirty && !ov.spec.animating)
+            || (!ov.layout_dirty && !ov.paint_dirty && !animating)
             || ov.logical_w == 0
             || ov.logical_h == 0
             || ov.frame_callback_pending
@@ -939,27 +1069,39 @@ impl HostState {
         let logical_w = ov.logical_w;
         let logical_h = ov.logical_h;
         let scale = ov.scale;
-        let animating = ov.spec.animating;
         let transform = ov.spec.transform;
         let hovered = ov.hovered.clone();
+        let pressed = ov.pressed.clone();
         let ime_rect = ov.spec.ime_cursor_rect;
         let need_layout = ov.last_scene.is_none()
             || ov.layout_dirty
-            || (animating && ov.spec.relayout_while_animating);
+            || pulse_active
+            || (ov.spec.animating && ov.spec.relayout_while_animating);
 
         let new_scene = if need_layout {
+            let accent = self.app.press_accent_color(id);
             let Some(root) = self
                 .app
                 .build_overlay(id, logical_w as f32, logical_h as f32, now)
             else {
                 return;
             };
-            Some(compute_scene(
+            Some(compute_scene_interactive(
                 root,
                 Some(logical_w as f32),
                 Some(logical_h as f32),
                 scale,
-                hovered.as_ref(),
+                SceneInteraction {
+                    hovered: hovered.as_ref(),
+                    pressed: pressed.as_ref(),
+                    pulse: ov_pulse.as_ref().map(|(w, progress, eased, ox)| ClickPulse {
+                        widget: w,
+                        progress: *progress,
+                        eased: *eased,
+                        origin_x: *ox,
+                    }),
+                    accent,
+                },
                 &mut self.text_engine,
             ))
         } else {
@@ -976,9 +1118,9 @@ impl HostState {
         if let Some(sc) = new_scene {
             ov.last_scene = Some(sc);
         }
-        let Some(scene) = ov.last_scene.as_ref() else {
+        if ov.last_scene.is_none() {
             return;
-        };
+        }
 
         if let Some(vp) = &ov.viewport {
             vp.set_destination(logical_w as i32, logical_h as i32);
@@ -988,6 +1130,7 @@ impl HostState {
                 .set_buffer_scale(scale.round().max(1.0) as i32);
         }
         Self::sync_overlay_blur(&self.compositor_state, ov);
+        Self::sync_overlay_input_region(&self.compositor_state, ov);
 
         // Request next frame callback ONLY while this overlay's animation is active (Zero-Idle!).
         if animating {
@@ -996,6 +1139,9 @@ impl HostState {
             ov.frame_callback_pending = true;
         }
 
+        let Some(scene) = ov.last_scene.as_ref() else {
+            return;
+        };
         if let Some(gpu_surface) = &mut ov.gpu_surface {
             match self.gpu_ctx.render_commands(
                 gpu_surface,
@@ -1165,7 +1311,11 @@ pub fn run_wayland_shell<A: ShellApp + 'static>(
         telemetry,
         bar_scene: None,
         pointer_pos: (0.0, 0.0),
+        active_drag: None,
         bar_hovered: None,
+        bar_pressed: None,
+        bar_press_pulse: None,
+        last_applied_bar_blur: None,
         app: Box::new(app),
     };
 
@@ -1296,7 +1446,10 @@ impl CompositorHandler for HostState {
             ov.frame_callback_pending = false;
             ov.paint_dirty = true;
         }
-        self.app.tick(now);
+        if self.app.tick(now) {
+            self.dirty = true;
+            self.overlays_dirty = true;
+        }
         self.sync_all_surfaces(qh, now);
     }
 
@@ -1323,8 +1476,24 @@ impl OutputHandler for HostState {
     fn output_state(&mut self) -> &mut OutputState {
         &mut self.output_state
     }
-    fn new_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
-    fn update_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
+    fn new_output(&mut self, _: &Connection, _: &QueueHandle<Self>, output: wl_output::WlOutput) {
+        if let Some(info) = self.output_state.info(&output)
+            && let Some((w, h)) = info.logical_size
+            && w > 0
+            && h > 0
+        {
+            self.app.on_output_logical_size(w as u32, h as u32);
+        }
+    }
+    fn update_output(&mut self, _: &Connection, _: &QueueHandle<Self>, output: wl_output::WlOutput) {
+        if let Some(info) = self.output_state.info(&output)
+            && let Some((w, h)) = info.logical_size
+            && w > 0
+            && h > 0
+        {
+            self.app.on_output_logical_size(w as u32, h as u32);
+        }
+    }
     fn output_destroyed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
 }
 
@@ -1381,6 +1550,8 @@ impl LayerShellHandler for HostState {
             ws.logical_w = configure.new_size.0;
             ws.logical_h = configure.new_size.1;
             ws.configured = true;
+            self.app
+                .on_output_logical_size(ws.logical_w, ws.logical_h);
             let phys_w = ((ws.logical_w as f32) * ws.scale).round().max(1.0) as u32;
             let phys_h = ((ws.logical_h as f32) * ws.scale).round().max(1.0) as u32;
             self.app.on_wallpaper_viewport_size(phys_w, phys_h);
@@ -1572,22 +1743,45 @@ impl PointerHandler for HostState {
             let (x, y) = (ev.position.0 as f32, ev.position.1 as f32);
             self.pointer_pos = (x, y);
 
-            let hit_for = |state: &HostState, s: &SurfaceId, px: f32, py: f32| -> Option<WidgetId> {
+            let hit_for = |state: &HostState,
+                           s: &SurfaceId,
+                           px: f32,
+                           py: f32|
+             -> Option<(WidgetId, LogicalRect)> {
                 if *s == SurfaceId::Bar {
-                    state.bar_scene.as_ref().and_then(|sc| sc.hit_test(px, py)).cloned()
+                    state
+                        .bar_scene
+                        .as_ref()
+                        .and_then(|sc| sc.hit_test_with_rect(px, py))
+                        .map(|(w, r)| (w.clone(), r))
                 } else {
                     state
                         .overlays
                         .get(s)
                         .and_then(|ov| ov.last_scene.as_ref())
-                        .and_then(|sc| sc.hit_test(px, py))
-                        .cloned()
+                        .and_then(|sc| sc.hit_test_with_rect(px, py))
+                        .map(|(w, r)| (w.clone(), r))
                 }
             };
 
             match ev.kind {
                 PointerEventKind::Enter { .. } | PointerEventKind::Motion { .. } => {
-                    let hit = hit_for(self, &sid, x, y);
+                    if let Some((drag_sid, drag_wid, drag_rect)) = self.active_drag.clone()
+                        && drag_sid == sid
+                    {
+                        let frac = ((x - drag_rect.x) / drag_rect.w.max(1.0)).clamp(0.0, 1.0);
+                        if self.app.on_interaction(ShellInteraction::Drag {
+                            surface: sid,
+                            widget: drag_wid,
+                            fraction_x: frac,
+                        }) {
+                            self.dirty = true;
+                            self.overlays_dirty = true;
+                            needs_sync = true;
+                        }
+                        continue;
+                    }
+                    let hit = hit_for(self, &sid, x, y).map(|(w, _)| w);
                     let changed = if sid == SurfaceId::Bar {
                         if hit != self.bar_hovered {
                             self.bar_hovered = hit.clone();
@@ -1617,15 +1811,20 @@ impl PointerHandler for HostState {
                     }
                 }
                 PointerEventKind::Leave { .. } => {
+                    self.active_drag = None;
                     let changed = if sid == SurfaceId::Bar {
-                        if self.bar_hovered.take().is_some() {
+                        let c1 = self.bar_hovered.take().is_some();
+                        let c2 = self.bar_pressed.take().is_some();
+                        if c1 || c2 {
                             self.dirty = true;
                             true
                         } else {
                             false
                         }
                     } else if let Some(ov) = self.overlays.get_mut(&sid) {
-                        if ov.hovered.take().is_some() {
+                        let c1 = ov.hovered.take().is_some();
+                        let c2 = ov.pressed.take().is_some();
+                        if c1 || c2 {
                             ov.layout_dirty = true;
                             ov.paint_dirty = true;
                             true
@@ -1644,14 +1843,57 @@ impl PointerHandler for HostState {
                     }
                 }
                 PointerEventKind::Press { button: 0x110, .. } => {
-                    if let Some(widget) = hit_for(self, &sid, x, y)
-                        && self
-                            .app
-                            .on_interaction(ShellInteraction::Click { surface: sid, widget })
-                    {
+                    if let Some((widget, rect)) = hit_for(self, &sid, x, y) {
+                        let now = Instant::now();
+                        let is_slider =
+                            matches!(widget, WidgetId::ControlSlider(_) | WidgetId::MediaSeek);
+                        if is_slider {
+                            let frac = ((x - rect.x) / rect.w.max(1.0)).clamp(0.0, 1.0);
+                            self.active_drag = Some((sid.clone(), widget.clone(), rect));
+                            if self.app.on_interaction(ShellInteraction::Drag {
+                                surface: sid,
+                                widget,
+                                fraction_x: frac,
+                            }) {
+                                self.dirty = true;
+                                self.overlays_dirty = true;
+                                needs_sync = true;
+                            }
+                        } else {
+                            // Immediate 0px tactile mechanical press detent + cursor-origin shutter pulse.
+                            if sid == SurfaceId::Bar {
+                                self.bar_pressed = Some(widget.clone());
+                                self.bar_press_pulse = Some((widget.clone(), now, x));
+                                self.dirty = true;
+                            } else if let Some(ov) = self.overlays.get_mut(&sid) {
+                                ov.pressed = Some(widget.clone());
+                                ov.press_pulse = Some((widget.clone(), now, x));
+                                ov.layout_dirty = true;
+                                ov.paint_dirty = true;
+                            }
+                            needs_sync = true;
+                            if self
+                                .app
+                                .on_interaction(ShellInteraction::Click { surface: sid, widget })
+                            {
+                                self.dirty = true;
+                                self.overlays_dirty = true;
+                            }
+                        }
+                    }
+                }
+                PointerEventKind::Release { button: 0x110, .. } => {
+                    self.active_drag = None;
+                    if self.bar_pressed.take().is_some() {
                         self.dirty = true;
-                        self.overlays_dirty = true;
                         needs_sync = true;
+                    }
+                    for ov in self.overlays.values_mut() {
+                        if ov.pressed.take().is_some() {
+                            ov.layout_dirty = true;
+                            ov.paint_dirty = true;
+                            needs_sync = true;
+                        }
                     }
                 }
                 PointerEventKind::Axis { vertical, .. } => {
@@ -1661,13 +1903,15 @@ impl PointerHandler for HostState {
                         vertical.absolute
                     };
                     if delta.abs() > 0.01 {
-                        let target = hit_for(self, &sid, self.pointer_pos.0, self.pointer_pos.1);
+                        let target = hit_for(self, &sid, self.pointer_pos.0, self.pointer_pos.1)
+                            .map(|(w, _)| w);
                         if self.app.on_interaction(ShellInteraction::Scroll {
                             surface: sid,
                             target,
                             delta_y: delta,
                         }) {
                             self.dirty = true;
+                            self.overlays_dirty = true;
                             needs_sync = true;
                         }
                     }

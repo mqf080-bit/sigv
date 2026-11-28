@@ -8,6 +8,7 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+async-channel = "2.5"
 futures-lite.workspace = true
 serde.workspace = true
 thiserror.workspace = true

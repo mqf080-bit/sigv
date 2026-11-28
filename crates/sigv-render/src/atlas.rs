@@ -1,6 +1,7 @@
 //! Shelf-packed GPU texture atlases and `cosmic-text` + `resvg` rasterization caches.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use cosmic_text::{
     Attrs, Buffer, CacheKey, Family, FontSystem, Metrics, Shaping, SwashCache, SwashContent,
@@ -134,14 +135,27 @@ impl FontRole {
     }
 }
 
+const MAX_SHAPED_TEXT_CACHE: usize = 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct ShapeCacheKey {
+    content: String,
+    role: FontRole,
+    px_size_bits: u32,
+    px_line_bits: u32,
+    max_w_px_ceil: Option<u32>,
+}
+
 /// CPU-side text shaping, swash glyph caching, and SVG icon rasterization manager.
 pub struct TextAndAtlasEngine {
     pub font_system: FontSystem,
     swash_cache: SwashCache,
     mask_packer: ShelfPacker,
     color_packer: ShelfPacker,
+    shape_cache: HashMap<ShapeCacheKey, (f32, f32, Arc<Buffer>)>,
     glyph_cache: HashMap<CacheKey, Option<CachedGlyph>>,
     icon_cache: HashMap<(String, u32), Option<AtlasRegion>>,
+    image_cache: HashMap<(String, u32, u32), Option<AtlasRegion>>,
     pending_mask_uploads: Vec<PendingUpload>,
     pending_color_uploads: Vec<PendingUpload>,
     mask_cleared: bool,
@@ -161,8 +175,10 @@ impl TextAndAtlasEngine {
             swash_cache: SwashCache::new(),
             mask_packer: ShelfPacker::new(ATLAS_DIM, ATLAS_DIM),
             color_packer: ShelfPacker::new(ATLAS_DIM, ATLAS_DIM),
+            shape_cache: HashMap::new(),
             glyph_cache: HashMap::new(),
             icon_cache: HashMap::new(),
+            image_cache: HashMap::new(),
             pending_mask_uploads: Vec::new(),
             pending_color_uploads: Vec::new(),
             mask_cleared: false,
@@ -170,7 +186,7 @@ impl TextAndAtlasEngine {
         }
     }
 
-    /// Shape a text run into a `cosmic_text::Buffer` sized at physical pixels (`scale`)
+    /// Shape a text run into a cached `Arc<cosmic_text::Buffer>` sized at physical pixels (`scale`)
     /// and return `(logical_width, logical_height, shaped_buffer)`.
     pub fn shape_text(
         &mut self,
@@ -180,12 +196,23 @@ impl TextAndAtlasEngine {
         line_height_logical: f32,
         max_width_logical: Option<f32>,
         scale: f32,
-    ) -> (f32, f32, Buffer) {
+    ) -> (f32, f32, Arc<Buffer>) {
         let px_size = (font_size_logical * scale).max(6.0);
         let px_line = (line_height_logical * scale).max(px_size * 1.15);
+        let max_w_px = max_width_logical.map(|w| (w * scale).max(1.0));
+        let key = ShapeCacheKey {
+            content: content.to_string(),
+            role,
+            px_size_bits: (px_size * 10.0).round() as u32,
+            px_line_bits: (px_line * 10.0).round() as u32,
+            max_w_px_ceil: max_w_px.map(|w| w.ceil() as u32),
+        };
+        if let Some((w, h, buf)) = self.shape_cache.get(&key) {
+            return (*w, *h, Arc::clone(buf));
+        }
+
         let mut buffer = Buffer::new(&mut self.font_system, Metrics::new(px_size, px_line));
         buffer.set_wrap(&mut self.font_system, Wrap::WordOrGlyph);
-        let max_w_px = max_width_logical.map(|w| (w * scale).max(1.0));
         buffer.set_size(&mut self.font_system, max_w_px, None);
         buffer.set_text(&mut self.font_system, content, &role.attrs(), Shaping::Advanced);
         buffer.shape_until_scroll(&mut self.font_system, false);
@@ -198,7 +225,13 @@ impl TextAndAtlasEngine {
         }
         let logical_w = (max_line_w / scale).ceil();
         let logical_h = ((line_count.max(1) as f32) * px_line / scale).ceil();
-        (logical_w, logical_h, buffer)
+        let arc_buf = Arc::new(buffer);
+        if self.shape_cache.len() >= MAX_SHAPED_TEXT_CACHE {
+            self.shape_cache.clear();
+        }
+        self.shape_cache
+            .insert(key, (logical_w, logical_h, Arc::clone(&arc_buf)));
+        (logical_w, logical_h, arc_buf)
     }
 
     /// Look up or rasterize a glyph into the R8 mask atlas (or RGBA atlas for color glyphs).
@@ -224,6 +257,7 @@ impl TextAndAtlasEngine {
             let slot = self.color_packer.alloc(w, h).or_else(|| {
                 self.color_packer.reset();
                 self.icon_cache.clear();
+                self.image_cache.clear();
                 self.glyph_cache.retain(|_, v| !matches!(v, Some(g) if g.is_color));
                 self.color_cleared = true;
                 self.color_packer.alloc(w, h)
@@ -320,6 +354,7 @@ impl TextAndAtlasEngine {
         let slot = self.color_packer.alloc(size_px, size_px).or_else(|| {
             self.color_packer.reset();
             self.icon_cache.clear();
+            self.image_cache.clear();
             self.color_cleared = true;
             self.color_packer.alloc(size_px, size_px)
         })?;
@@ -332,6 +367,41 @@ impl TextAndAtlasEngine {
             data: rgba,
         });
         self.icon_cache.insert(cache_key, Some(slot.2));
+        Some(slot.2)
+    }
+
+    /// Upload an arbitrary RGBA8 bitmap (e.g. album artwork thumbnail) into the RGBA atlas once.
+    pub fn ensure_rgba_image(
+        &mut self,
+        key: &str,
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+    ) -> Option<AtlasRegion> {
+        if width == 0 || height == 0 || rgba.len() != (width * height * 4) as usize {
+            return None;
+        }
+        let cache_key = (key.to_string(), width, height);
+        if let Some(cached) = self.image_cache.get(&cache_key) {
+            return *cached;
+        }
+
+        let slot = self.color_packer.alloc(width, height).or_else(|| {
+            self.color_packer.reset();
+            self.icon_cache.clear();
+            self.image_cache.clear();
+            self.color_cleared = true;
+            self.color_packer.alloc(width, height)
+        })?;
+
+        self.pending_color_uploads.push(PendingUpload {
+            x: slot.0,
+            y: slot.1,
+            width,
+            height,
+            data: rgba.to_vec(),
+        });
+        self.image_cache.insert(cache_key, Some(slot.2));
         Some(slot.2)
     }
 

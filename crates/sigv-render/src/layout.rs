@@ -30,6 +30,22 @@ pub enum WidgetId {
     NotifyCard(u32),
     NotifyDismiss(u32),
     NotifyAction(u32, String),
+    ControlToggle(u8),
+    ControlSlider(u8),
+    ControlMuteToggle,
+    ControlScheme(u8),
+    ControlPower(u8),
+    MediaTransport(u8),
+    MediaSeek,
+    MediaOption(u8),
+    MediaQueueItem(usize),
+    TrayItem(String),
+    InboxCalToggle,
+    InboxCalMonthNav(i8),
+    InboxCalDay(u8),
+    InboxClearAll,
+    InboxItem(u32),
+    InboxDismissItem(u32),
     Custom(String),
 }
 
@@ -63,6 +79,12 @@ pub enum ElementKind {
         size: f32,
         color: Rgba8,
     },
+    RgbaImage {
+        key: String,
+        width: u32,
+        height: u32,
+        rgba: Arc<Vec<u8>>,
+    },
     Canvas(CanvasPaintFn),
 }
 
@@ -71,6 +93,10 @@ pub struct Element {
     pub style: Style,
     pub bg: Option<Rgba8>,
     pub hover_bg: Option<Rgba8>,
+    /// Optional full-bleed background canvas painted behind children (e.g. 42px faders, graticules).
+    pub bg_canvas: Option<CanvasPaintFn>,
+    /// Optional full-bleed RGBA8 background image painted behind children (e.g. album sleeve).
+    pub bg_image: Option<(String, u32, u32, Arc<Vec<u8>>)>,
     pub borders: Borders,
     pub clip: bool,
     pub id: Option<WidgetId>,
@@ -88,6 +114,8 @@ impl Element {
             },
             bg: None,
             hover_bg: None,
+            bg_canvas: None,
+            bg_image: None,
             borders: Borders::default(),
             clip: false,
             id: None,
@@ -136,6 +164,16 @@ impl Element {
         self
     }
 
+    pub fn basis(mut self, px: f32) -> Self {
+        self.style.flex_basis = length(px);
+        self
+    }
+
+    pub fn margin_top(mut self, px: f32) -> Self {
+        self.style.margin.top = length(px);
+        self
+    }
+
     pub fn p(mut self, px: f32) -> Self {
         self.style.padding = Rect::length(px);
         self
@@ -178,6 +216,11 @@ impl Element {
         self
     }
 
+    pub fn justify_end(mut self) -> Self {
+        self.style.justify_content = Some(JustifyContent::FlexEnd);
+        self
+    }
+
     pub fn bg(mut self, color: Rgba8) -> Self {
         self.bg = Some(color);
         self
@@ -185,6 +228,22 @@ impl Element {
 
     pub fn hover_bg(mut self, color: Rgba8) -> Self {
         self.hover_bg = Some(color);
+        self
+    }
+
+    pub fn bg_canvas(mut self, draw_fn: CanvasPaintFn) -> Self {
+        self.bg_canvas = Some(draw_fn);
+        self
+    }
+
+    pub fn bg_image(
+        mut self,
+        key: impl Into<String>,
+        width: u32,
+        height: u32,
+        rgba: Arc<Vec<u8>>,
+    ) -> Self {
+        self.bg_image = Some((key.into(), width, height, rgba));
         self
     }
 
@@ -302,6 +361,8 @@ pub fn text(content: impl Into<String>, role: FontRole, font_size: f32, color: R
         style,
         bg: None,
         hover_bg: None,
+        bg_canvas: None,
+        bg_image: None,
         borders: Borders::default(),
         clip: false,
         id: None,
@@ -327,6 +388,8 @@ pub fn svg_icon(key: impl Into<String>, svg: &'static str, size: f32, color: Rgb
         style,
         bg: None,
         hover_bg: None,
+        bg_canvas: None,
+        bg_image: None,
         borders: Borders::default(),
         clip: false,
         id: None,
@@ -346,10 +409,38 @@ pub fn canvas(draw_fn: CanvasPaintFn) -> Element {
         style: Style::default(),
         bg: None,
         hover_bg: None,
+        bg_canvas: None,
+        bg_image: None,
         borders: Borders::default(),
         clip: false,
         id: None,
         kind: ElementKind::Canvas(draw_fn),
+        children: Vec::new(),
+    }
+}
+
+/// Crisp pre-decoded RGBA8 image leaf (e.g. album artwork cover) uploaded to the RGBA atlas.
+pub fn rgba_image(
+    key: impl Into<String>,
+    width: u32,
+    height: u32,
+    rgba: Arc<Vec<u8>>,
+) -> Element {
+    Element {
+        style: Style::default(),
+        bg: None,
+        hover_bg: None,
+        bg_canvas: None,
+        bg_image: None,
+        borders: Borders::default(),
+        clip: false,
+        id: None,
+        kind: ElementKind::RgbaImage {
+            key: key.into(),
+            width,
+            height,
+            rgba,
+        },
         children: Vec::new(),
     }
 }
@@ -365,7 +456,7 @@ pub enum PaintCmd {
     TextRun {
         origin_x_px: f32,
         origin_y_px: f32,
-        buffer: Buffer,
+        buffer: Arc<Buffer>,
         color: Rgba8,
     },
     SvgIcon {
@@ -373,6 +464,13 @@ pub enum PaintCmd {
         key: String,
         svg: &'static str,
         color: Rgba8,
+    },
+    RgbaImage {
+        rect: PhysicalRect,
+        key: String,
+        width: u32,
+        height: u32,
+        rgba: Arc<Vec<u8>>,
     },
     PushClip(PhysicalRect),
     PopClip,
@@ -397,6 +495,11 @@ pub struct ComputedScene {
 impl ComputedScene {
     /// Perform reverse-paint-order hit-testing in logical coordinates.
     pub fn hit_test(&self, x: f32, y: f32) -> Option<&WidgetId> {
+        self.hit_test_with_rect(x, y).map(|(id, _)| id)
+    }
+
+    /// Perform reverse-paint-order hit-testing returning both widget ID and its logical rect.
+    pub fn hit_test_with_rect(&self, x: f32, y: f32) -> Option<(&WidgetId, LogicalRect)> {
         for region in self.hits.iter().rev() {
             if let Some(clip) = region.clip
                 && !rect_contains(clip, x, y)
@@ -404,7 +507,7 @@ impl ComputedScene {
                 continue;
             }
             if rect_contains(region.rect, x, y) {
-                return Some(&region.id);
+                return Some((&region.id, region.rect));
             }
         }
         None
@@ -425,18 +528,53 @@ fn intersect_logical(a: LogicalRect, b: LogicalRect) -> LogicalRect {
 
 struct NodeCtx {
     el_idx: usize,
-    shaped: Option<Buffer>,
+    shaped: Option<Arc<Buffer>>,
 }
 
 struct FlatNode {
     bg: Option<Rgba8>,
     hover_bg: Option<Rgba8>,
+    bg_canvas: Option<CanvasPaintFn>,
+    bg_image: Option<(String, u32, u32, Arc<Vec<u8>>)>,
     borders: Borders,
     clip: bool,
     id: Option<WidgetId>,
     kind: ElementKind,
     taffy_id: NodeId,
     children: Vec<usize>,
+}
+
+/// Active architectural shutter click animation state originating from cursor coordinates.
+#[derive(Debug, Clone, Copy)]
+pub struct ClickPulse<'a> {
+    pub widget: &'a WidgetId,
+    /// Linear normalized progress `0.0..=1.0` over the click animation duration.
+    pub progress: f32,
+    /// `SIGV Expo`-eased expansion factor `0.0..=1.0` for the 0px horizontal caliper sweep.
+    pub eased: f32,
+    /// Pointer logical X coordinate where the click originated.
+    pub origin_x: f32,
+}
+
+/// Live pointer hover, active press detent, and cursor-origin shutter click animation state.
+#[derive(Debug, Clone, Copy)]
+pub struct SceneInteraction<'a> {
+    pub hovered: Option<&'a WidgetId>,
+    pub pressed: Option<&'a WidgetId>,
+    pub pulse: Option<ClickPulse<'a>>,
+    /// Active surface accent color (`sig-vivid` or per-track Album Chroma) for shutter blades.
+    pub accent: Rgba8,
+}
+
+impl Default for SceneInteraction<'_> {
+    fn default() -> Self {
+        Self {
+            hovered: None,
+            pressed: None,
+            pulse: None,
+            accent: Rgba8::rgba(255, 255, 255, 255),
+        }
+    }
 }
 
 /// Flatten declarative `Element` tree into `TaffyTree`, run Flexbox layout with cached
@@ -447,6 +585,28 @@ pub fn compute_scene(
     available_h: Option<f32>,
     scale: f32,
     hovered: Option<&WidgetId>,
+    text_engine: &mut TextAndAtlasEngine,
+) -> ComputedScene {
+    compute_scene_interactive(
+        root,
+        available_w,
+        available_h,
+        scale,
+        SceneInteraction {
+            hovered,
+            ..Default::default()
+        },
+        text_engine,
+    )
+}
+
+/// Flatten declarative `Element` tree with full hover + mechanical press detent + click pulse feedback.
+pub fn compute_scene_interactive(
+    root: Element,
+    available_w: Option<f32>,
+    available_h: Option<f32>,
+    scale: f32,
+    interaction: SceneInteraction<'_>,
     text_engine: &mut TextAndAtlasEngine,
 ) -> ComputedScene {
     let mut tree: TaffyTree<NodeCtx> = TaffyTree::new();
@@ -517,7 +677,7 @@ pub fn compute_scene(
         0.0,
         None,
         scale,
-        hovered,
+        interaction,
         &mut tree,
         &mut nodes,
         &mut commands,
@@ -573,6 +733,8 @@ fn build_taffy_recursive(
     nodes.push(FlatNode {
         bg: el.bg,
         hover_bg: el.hover_bg,
+        bg_canvas: el.bg_canvas,
+        bg_image: el.bg_image,
         borders: el.borders,
         clip: el.clip,
         id: el.id,
@@ -583,6 +745,16 @@ fn build_taffy_recursive(
     el_idx
 }
 
+fn supports_press_detent(wid: &WidgetId) -> bool {
+    !matches!(
+        wid,
+        WidgetId::ControlSlider(_)
+            | WidgetId::MediaSeek
+            | WidgetId::WorkspaceRail
+            | WidgetId::NotifyCard(_)
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn emit_recursive(
     idx: usize,
@@ -590,7 +762,7 @@ fn emit_recursive(
     parent_y: f32,
     parent_clip: Option<LogicalRect>,
     scale: f32,
-    hovered: Option<&WidgetId>,
+    interaction: SceneInteraction<'_>,
     tree: &mut TaffyTree<NodeCtx>,
     nodes: &mut [FlatNode],
     commands: &mut Vec<PaintCmd>,
@@ -609,7 +781,16 @@ fn emit_recursive(
     let is_hovered = nodes[idx]
         .id
         .as_ref()
-        .is_some_and(|wid| hovered.is_some_and(|h| h == wid));
+        .is_some_and(|wid| interaction.hovered.is_some_and(|h| h == wid));
+    let is_pressed = nodes[idx].id.as_ref().is_some_and(|wid| {
+        supports_press_detent(wid) && interaction.pressed.is_some_and(|p| p == wid)
+    });
+    let active_pulse = nodes[idx].id.as_ref().and_then(|wid| {
+        if !supports_press_detent(wid) {
+            return None;
+        }
+        interaction.pulse.filter(|p| p.widget == wid)
+    });
 
     if let Some(wid) = nodes[idx].id.clone() {
         hits.push(HitRegion {
@@ -641,6 +822,132 @@ fn emit_recursive(
             rect: phys,
             color: bg,
         });
+    }
+
+    // Precision 0px Architectural Click Animation (Zero rubbery scale, zero circular ripple):
+    // 1) Cursor-origin rectilinear caliper veil sweeping horizontally to button edges
+    // 2) Crisp 2px accent shutter blade racing along the bottom perimeter
+    // 3) Machined 1px perimeter hairline lock flashing around all four corners
+    if (is_pressed || active_pulse.is_some()) && phys.w > 0 && phys.h > 0 {
+        let base_bg = nodes[idx].bg;
+        let already_vivid = base_bg.is_some_and(|c| {
+            let max_c = c.r.max(c.g).max(c.b);
+            let min_c = c.r.min(c.g).min(c.b);
+            c.a > 200 && max_c.saturating_sub(min_c) > 55
+        });
+        let light_mode_hint = nodes[idx]
+            .hover_bg
+            .or(base_bg)
+            .is_some_and(|c| c.r < 128 && c.g < 128 && c.b < 128 && c.a > 0 && c.a < 80);
+
+        let blade_base = if already_vivid {
+            Rgba8::rgba(255, 255, 255, 255)
+        } else {
+            interaction.accent
+        };
+
+        let (progress, eased, origin_x_px) = if let Some(p) = active_pulse {
+            (
+                p.progress.clamp(0.0, 1.0),
+                p.eased.clamp(0.0, 1.0),
+                (p.origin_x * scale).clamp(phys.x as f32, (phys.x + phys.w) as f32),
+            )
+        } else {
+            (0.0, 1.0, phys.x as f32 + (phys.w as f32) * 0.5)
+        };
+
+        let fade = if is_pressed {
+            (1.0 - progress).powf(1.5).max(0.55)
+        } else {
+            (1.0 - progress).powf(1.65)
+        };
+        let max_reach = (origin_x_px - phys.x as f32)
+            .max((phys.x + phys.w) as f32 - origin_x_px)
+            .max(1.0);
+        let sweep_half = max_reach * (0.14 + 0.86 * eased);
+        let sx0 = (origin_x_px - sweep_half).round().max(phys.x as f32) as i32;
+        let sx1 = (origin_x_px + sweep_half)
+            .round()
+            .min((phys.x + phys.w) as f32) as i32;
+        let sw = (sx1 - sx0).max(0);
+
+        // Layer 1: Rectilinear caliper veil expanding from click x.
+        if sw > 0 {
+            let veil_col = if already_vivid {
+                Rgba8::rgba(255, 255, 255, (fade * 52.0).round() as u8)
+            } else if light_mode_hint {
+                blade_base.with_alpha_f32((fade * 0.16).clamp(0.0, 1.0))
+            } else {
+                blade_base.with_alpha_f32((fade * 0.18).clamp(0.0, 1.0))
+            };
+            commands.push(PaintCmd::SolidQuad {
+                rect: PhysicalRect {
+                    x: sx0,
+                    y: phys.y,
+                    w: sw,
+                    h: phys.h,
+                },
+                color: veil_col,
+            });
+
+            // Layer 2: Razor 2px Signal Blade shutter racing outward along bottom edge.
+            let blade_h = snap_hairline_px(2.0, scale).min(phys.h);
+            commands.push(PaintCmd::SolidQuad {
+                rect: PhysicalRect {
+                    x: sx0,
+                    y: phys.y + phys.h - blade_h,
+                    w: sw,
+                    h: blade_h,
+                },
+                color: blade_base.with_alpha_f32((fade * 0.92).clamp(0.0, 1.0)),
+            });
+        }
+
+        // Layer 3: Crisp 1px machined perimeter hairline flash locking the 0px frame.
+        let frame_fade = if is_pressed {
+            0.65
+        } else if progress < 0.78 {
+            (1.0 - progress / 0.78).powf(1.5)
+        } else {
+            0.0
+        };
+        if frame_fade > 0.02 && phys.w >= 4 && phys.h >= 4 {
+            let t = snap_hairline_px(1.0, scale);
+            let fcol = blade_base.with_alpha_f32((frame_fade * 0.44).clamp(0.0, 1.0));
+            commands.push(PaintCmd::SolidQuad {
+                rect: PhysicalRect { x: phys.x, y: phys.y, w: phys.w, h: t },
+                color: fcol,
+            });
+            commands.push(PaintCmd::SolidQuad {
+                rect: PhysicalRect { x: phys.x, y: phys.y + phys.h - t, w: phys.w, h: t },
+                color: fcol,
+            });
+            commands.push(PaintCmd::SolidQuad {
+                rect: PhysicalRect { x: phys.x, y: phys.y, w: t, h: phys.h },
+                color: fcol,
+            });
+            commands.push(PaintCmd::SolidQuad {
+                rect: PhysicalRect { x: phys.x + phys.w - t, y: phys.y, w: t, h: phys.h },
+                color: fcol,
+            });
+        }
+    }
+
+    if let Some((key, width, height, rgba)) = &nodes[idx].bg_image
+        && phys.w > 0
+        && phys.h > 0
+    {
+        commands.push(PaintCmd::RgbaImage {
+            rect: phys,
+            key: key.clone(),
+            width: *width,
+            height: *height,
+            rgba: Arc::clone(rgba),
+        });
+    }
+
+    if let Some(draw_fn) = &nodes[idx].bg_canvas {
+        draw_fn(rect, scale, commands);
     }
 
     // Crisp physical hairline borders
@@ -718,20 +1025,40 @@ fn emit_recursive(
                 color: *color,
             });
         }
+        ElementKind::RgbaImage {
+            key,
+            width,
+            height,
+            rgba,
+        } => {
+            commands.push(PaintCmd::RgbaImage {
+                rect: phys,
+                key: key.clone(),
+                width: *width,
+                height: *height,
+                rgba: Arc::clone(rgba),
+            });
+        }
         ElementKind::Canvas(draw_fn) => {
             draw_fn(rect, scale, commands);
         }
     }
 
+    // Layer 4: Subtle 1px mechanical key detent while held or during initial impact peak (~54ms).
+    let detent_dy = if is_pressed || active_pulse.is_some_and(|p| p.progress < 0.30) {
+        1.0
+    } else {
+        0.0
+    };
     let child_list = nodes[idx].children.clone();
     for c_idx in child_list {
         emit_recursive(
             c_idx,
             rect.x,
-            rect.y,
+            rect.y + detent_dy,
             active_clip,
             scale,
-            hovered,
+            interaction,
             tree,
             nodes,
             commands,

@@ -1,16 +1,21 @@
 //! SIGV resident desktop shell daemon (`sigv-daemon`).
 //!
-//! M3 integrates:
-//! - Resident `sigv-bar` (1:1 Stage 2 mockup + W4 wheel debounce & 160ms glide)
+//! Integrates:
+//! - Resident `sigv-bar` (1:1 Stage 2 mockup + W4 wheel debounce & 160ms glide + Album Chroma pill)
 //! - Static zero-GPU `wl_shm` `Layer::Background` wallpaper + single-decode async worker
-//! - Lazy transient GPU overlays (`sigv-osd`, `sigv-notify`, `sigv-launcher` with Fcitx5 IME)
-//! - Native `org.freedesktop.Notifications` D-Bus daemon (`zbus 5` + `async-io`)
+//! - Lazy transient GPU overlays (`sigv-osd`, `sigv-notify`, `sigv-launcher` with Fcitx5 IME,
+//!   `sigv-control`, `sigv-media`, `sigv-tray`, `sigv-inbox`)
+//! - Native `org.freedesktop.Notifications` + event-driven system D-Bus (`zbus 5` + `async-io`)
 //! - Live `NiriBackend` EventStream + `inotify` config hot-reload + JSON-Lines sockets
 
 mod bar;
+mod control;
+mod inbox;
 mod launcher;
+mod media;
 mod notify;
 mod osd;
+mod tray;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -47,14 +52,19 @@ use sigv_render::wayland::{
     BarGeometry, OverlaySpec, ReadyWallpaper, RenderTelemetry, ShellApp, ShellInteraction,
     ShellKeyEvent, WakeSignal, run_wayland_shell,
 };
+use sigv_sys::bus::{SysCommand, SystemBusClient, spawn_system_bus};
 use sigv_sys::notifications::{
     IncomingNotification, NotificationBusEvent, NotifyUrgency, spawn_notification_daemon,
 };
 
 use crate::bar::W4MotionState;
+use crate::control::ControlController;
+use crate::inbox::InboxController;
 use crate::launcher::{LauncherAction, LauncherController, spawn_detached_exec};
+use crate::media::MediaController;
 use crate::notify::NotifyController;
 use crate::osd::{OsdController, OsdKind};
+use crate::tray::TrayController;
 
 #[derive(Debug, Parser)]
 #[command(name = "sigv-daemon", about = "SIGV Wayland shell daemon for Niri 26.04+")]
@@ -105,12 +115,17 @@ struct DaemonState {
     wallpaper_tx: Option<mpsc::Sender<WallpaperJob>>,
     headless: bool,
     compositor: Box<dyn CompositorBackend>,
+    sys_bus: SystemBusClient,
     telemetry: Arc<RenderTelemetry>,
     mapped_surfaces: BTreeSet<String>,
     w4_motion: W4MotionState,
     osd: OsdController,
     notify: NotifyController,
     launcher: LauncherController,
+    control: ControlController,
+    media: MediaController,
+    tray: TrayController,
+    inbox: InboxController,
     next_cli_notify_id: AtomicU32,
     helpers: BTreeMap<String, ConnectedHelper>,
     shutdown: Arc<AtomicBool>,
@@ -241,10 +256,49 @@ impl DaemonState {
             SurfaceId::Launcher,
             self.launcher.is_mapped(),
         );
+        sync_one(
+            &mut self.mapped_surfaces,
+            SurfaceId::Control,
+            self.control.is_mapped(),
+        );
+        sync_one(
+            &mut self.mapped_surfaces,
+            SurfaceId::Media,
+            self.media.is_mapped(),
+        );
+        sync_one(
+            &mut self.mapped_surfaces,
+            SurfaceId::Tray,
+            self.tray.is_mapped(),
+        );
+        sync_one(
+            &mut self.mapped_surfaces,
+            SurfaceId::Inbox,
+            self.inbox.is_mapped(),
+        );
+    }
+
+    fn close_other_panels(&mut self, keep: Option<&SurfaceId>, motion: MotionSpec, now: Instant) {
+        if keep != Some(&SurfaceId::Launcher) && self.launcher.is_open_or_entering() {
+            self.launcher.close(motion, now);
+        }
+        if keep != Some(&SurfaceId::Control) && self.control.is_open_or_entering() {
+            self.control.close(motion, now);
+        }
+        if keep != Some(&SurfaceId::Media) && self.media.is_open_or_entering() {
+            self.media.close(motion, now);
+        }
+        if keep != Some(&SurfaceId::Tray) && self.tray.is_open_or_entering() {
+            self.tray.close(motion, now);
+        }
+        if keep != Some(&SurfaceId::Inbox) && self.inbox.is_open_or_entering() {
+            self.inbox.close(motion, now);
+        }
     }
 
     fn active_animation_count(&self, now: Instant) -> u32 {
         let motion = self.motion_spec();
+        let sys = self.sys_bus.snapshot();
         let mut count = 0_u32;
         if self.w4_motion.is_gliding(motion, now) {
             count += 1;
@@ -256,6 +310,18 @@ impl DaemonState {
             count += 1;
         }
         if self.launcher.is_animating(motion, now) {
+            count += 1;
+        }
+        if self.control.is_animating(motion, now) {
+            count += 1;
+        }
+        if self.media.is_animating(&sys.media, motion, now) {
+            count += 1;
+        }
+        if self.tray.is_animating(motion, now) {
+            count += 1;
+        }
+        if self.inbox.is_animating(motion, now) {
             count += 1;
         }
         count
@@ -392,14 +458,70 @@ impl DaemonState {
         let now = Instant::now();
         let motion = self.motion_spec();
 
-        if surface == SurfaceId::Launcher {
-            self.launcher.toggle(motion, now);
-            self.sync_mapped_flags();
-            return Ok(if self.launcher.is_open_or_entering() {
-                "mapped sigv-launcher".into()
-            } else {
-                "unmapped sigv-launcher".into()
-            });
+        match surface {
+            SurfaceId::Launcher => {
+                if !self.launcher.is_open_or_entering() {
+                    self.close_other_panels(Some(&SurfaceId::Launcher), motion, now);
+                }
+                self.launcher.toggle(motion, now);
+                self.sync_mapped_flags();
+                return Ok(if self.launcher.is_open_or_entering() {
+                    "mapped sigv-launcher".into()
+                } else {
+                    "unmapped sigv-launcher".into()
+                });
+            }
+            SurfaceId::Control => {
+                if !self.control.is_open_or_entering() {
+                    self.close_other_panels(Some(&SurfaceId::Control), motion, now);
+                }
+                self.control.toggle(motion, now);
+                self.sync_mapped_flags();
+                return Ok(if self.control.is_open_or_entering() {
+                    "mapped sigv-control".into()
+                } else {
+                    "unmapped sigv-control".into()
+                });
+            }
+            SurfaceId::Media => {
+                if !self.media.is_open_or_entering() {
+                    self.close_other_panels(Some(&SurfaceId::Media), motion, now);
+                    let sys = self.sys_bus.snapshot();
+                    self.media.sync_album_art(&sys.media);
+                }
+                self.media.toggle(motion, now);
+                self.sync_mapped_flags();
+                return Ok(if self.media.is_open_or_entering() {
+                    "mapped sigv-media".into()
+                } else {
+                    "unmapped sigv-media".into()
+                });
+            }
+            SurfaceId::Tray => {
+                if !self.tray.is_open_or_entering() {
+                    self.close_other_panels(Some(&SurfaceId::Tray), motion, now);
+                }
+                self.tray.toggle(motion, now);
+                self.sync_mapped_flags();
+                return Ok(if self.tray.is_open_or_entering() {
+                    "mapped sigv-tray".into()
+                } else {
+                    "unmapped sigv-tray".into()
+                });
+            }
+            SurfaceId::Inbox => {
+                if !self.inbox.is_open_or_entering() {
+                    self.close_other_panels(Some(&SurfaceId::Inbox), motion, now);
+                }
+                self.inbox.toggle(motion, now);
+                self.sync_mapped_flags();
+                return Ok(if self.inbox.is_open_or_entering() {
+                    "mapped sigv-inbox".into()
+                } else {
+                    "unmapped sigv-inbox".into()
+                });
+            }
+            _ => {}
         }
 
         let ns = surface.layer_namespace();
@@ -534,6 +656,12 @@ impl ShellApp for DaemonShellApp {
         }
     }
 
+    fn on_output_logical_size(&mut self, _logical_w: u32, logical_h: u32) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.inbox.set_output_logical_height(logical_h);
+        }
+    }
+
     fn ready_wallpaper(&self) -> Option<ReadyWallpaper> {
         self.state
             .lock()
@@ -545,15 +673,24 @@ impl ShellApp for DaemonShellApp {
         let now = Instant::now();
         let guard = self.state.lock().expect("state lock");
         let comp = guard.compositor.snapshot();
+        let sys = guard.sys_bus.snapshot();
         let motion = guard.motion_spec();
+        let album_tokens = guard
+            .media
+            .album_tokens(guard.config.theme.polarity, &guard.tokens);
+        let unread = guard.notify.active_count() + guard.inbox.history_count();
         bar::build_sigv_bar(
             &guard.config,
             &guard.tokens,
+            album_tokens,
             &comp,
+            &sys,
+            guard.control.volume_pct,
+            guard.control.muted,
             &guard.mapped_surfaces,
             &guard.w4_motion,
             motion,
-            guard.notify.active_count(),
+            unread,
             logical_w,
             logical_h,
             now,
@@ -566,16 +703,22 @@ impl ShellApp for DaemonShellApp {
         };
         let motion = guard.motion_spec();
         let comp = guard.compositor.snapshot();
+        let sys = guard.sys_bus.snapshot();
         let slots = guard.config.bar.vernier_slots;
         guard
             .w4_motion
             .observe_workspaces(&comp.workspaces, slots, motion, now);
+        guard.media.sync_album_art(&sys.media);
 
         let mut changed = false;
         changed |= guard.w4_motion.tick(motion, now);
         changed |= guard.osd.tick(motion, now);
         changed |= guard.notify.tick(motion, now);
         changed |= guard.launcher.tick(motion, now);
+        changed |= guard.control.tick(motion, now);
+        changed |= guard.media.tick(&sys.media, motion, now);
+        changed |= guard.tray.tick(motion, now);
+        changed |= guard.inbox.tick(motion, now);
         guard.sync_mapped_flags();
         changed
     }
@@ -585,6 +728,7 @@ impl ShellApp for DaemonShellApp {
             return Vec::new();
         };
         let motion = guard.motion_spec();
+        let sys = guard.sys_bus.snapshot();
         let mut out = Vec::new();
         if let Some(spec) = guard.osd.overlay_spec(&guard.config, motion, now) {
             out.push(spec);
@@ -593,6 +737,24 @@ impl ShellApp for DaemonShellApp {
             out.push(spec);
         }
         if let Some(spec) = guard.launcher.overlay_spec(&guard.config, motion, now) {
+            out.push(spec);
+        }
+        if let Some(spec) = guard.control.overlay_spec(&guard.config, motion, now) {
+            out.push(spec);
+        }
+        if let Some(spec) = guard
+            .media
+            .overlay_spec(&guard.config, &sys.media, motion, now)
+        {
+            out.push(spec);
+        }
+        if let Some(spec) = guard
+            .tray
+            .overlay_spec(&guard.config, &sys.tray_items, motion, now)
+        {
+            out.push(spec);
+        }
+        if let Some(spec) = guard.inbox.overlay_spec(&guard.config, motion, now) {
             out.push(spec);
         }
         out
@@ -607,6 +769,7 @@ impl ShellApp for DaemonShellApp {
     ) -> Option<Element> {
         let guard = self.state.lock().ok()?;
         let motion = guard.motion_spec();
+        let sys = guard.sys_bus.snapshot();
         match id {
             SurfaceId::Osd => Some(guard.osd.build_element(
                 &guard.config,
@@ -630,20 +793,48 @@ impl ShellApp for DaemonShellApp {
                 logical_w,
                 logical_h,
             )),
+            SurfaceId::Control => Some(guard.control.build_element(
+                &guard.config,
+                &guard.tokens,
+                &sys,
+                logical_w,
+                logical_h,
+            )),
+            SurfaceId::Media => Some(guard.media.build_element(
+                &guard.config,
+                &guard.tokens,
+                &sys.media,
+                logical_w,
+                logical_h,
+                now,
+            )),
+            SurfaceId::Tray => Some(guard.tray.build_element(
+                &guard.config,
+                &guard.tokens,
+                &sys.tray_items,
+                logical_w,
+                logical_h,
+            )),
+            SurfaceId::Inbox => Some(guard.inbox.build_element(
+                &guard.config,
+                &guard.tokens,
+                motion,
+                logical_w,
+                logical_h,
+                now,
+            )),
             _ => None,
         }
     }
 
     fn next_deadline_ms(&self, now: Instant) -> Option<u64> {
         let guard = self.state.lock().ok()?;
-        let a = guard.osd.next_deadline_ms(now);
-        let b = guard.notify.next_deadline_ms(now);
-        match (a, b) {
-            (Some(x), Some(y)) => Some(x.min(y)),
-            (Some(x), None) => Some(x),
-            (None, Some(y)) => Some(y),
-            (None, None) => None,
-        }
+        let candidates = [
+            guard.osd.next_deadline_ms(now),
+            guard.notify.next_deadline_ms(now),
+            guard.control.next_deadline_ms(now),
+        ];
+        candidates.into_iter().flatten().min()
     }
 
     fn on_interaction(&mut self, event: ShellInteraction) -> bool {
@@ -688,8 +879,11 @@ impl ShellApp for DaemonShellApp {
                     guard.step_workspace(delta, now)
                 }
                 WidgetId::DistroMenu => {
-                    guard.launcher.toggle(motion, now);
-                    guard.sync_mapped_flags();
+                    let _ = guard.toggle_surface("launcher");
+                    true
+                }
+                WidgetId::MediaPill => {
+                    let _ = guard.toggle_surface("media");
                     true
                 }
                 WidgetId::StatusCluster => {
@@ -704,6 +898,106 @@ impl ShellApp for DaemonShellApp {
                     let _ = guard.toggle_surface("tray");
                     true
                 }
+                WidgetId::ControlToggle(id) => match id {
+                    0 => {
+                        let cur = guard.sys_bus.snapshot().network.wifi_enabled;
+                        guard.sys_bus.send(SysCommand::SetWifiEnabled(!cur));
+                        true
+                    }
+                    1 => {
+                        let cur = guard.sys_bus.snapshot().bluetooth.powered;
+                        guard.sys_bus.send(SysCommand::SetBluetoothPowered(!cur));
+                        true
+                    }
+                    2 => {
+                        guard.control.dnd_enabled = !guard.control.dnd_enabled;
+                        true
+                    }
+                    3 => {
+                        guard.execute_launcher_action(LauncherAction::TogglePolarity);
+                        true
+                    }
+                    4 => {
+                        guard.execute_launcher_action(LauncherAction::ToggleMaterial);
+                        true
+                    }
+                    5 => {
+                        guard.control.performance_mode = !guard.control.performance_mode;
+                        true
+                    }
+                    _ => false,
+                },
+                WidgetId::ControlMuteToggle => {
+                    guard.control.muted = !guard.control.muted;
+                    sigv_sys::audio::set_audio_muted(guard.control.muted);
+                    true
+                }
+                WidgetId::ControlScheme(idx) => {
+                    let name = match idx {
+                        1 => "adjacent",
+                        2 => "industrial",
+                        3 => "obsidian",
+                        4 => "chalk",
+                        _ => "vivid",
+                    };
+                    guard.config.theme.scheme = name.into();
+                    guard.sync_theme_and_wallpaper();
+                    let _ = guard.config.save_to_dir(&guard.config_dir);
+                    true
+                }
+                WidgetId::ControlPower(slot) => match slot {
+                    1 => {
+                        guard.execute_launcher_action(LauncherAction::ReloadConfig);
+                        true
+                    }
+                    0 | 2 => {
+                        // Lock / Power triggers are no-ops in isolated dev sessions for host safety.
+                        if std::env::var_os("SIGV_ISOLATED").is_none() {
+                            eprintln!("[sigv-control] power slot {slot} requested");
+                        }
+                        false
+                    }
+                    _ => false,
+                },
+                WidgetId::MediaTransport(id) => {
+                    match id {
+                        0 => guard.sys_bus.send(SysCommand::MediaPrevious),
+                        1 => guard.sys_bus.send(SysCommand::MediaPlayPause),
+                        2 => guard.sys_bus.send(SysCommand::MediaNext),
+                        _ => return false,
+                    }
+                    true
+                }
+                WidgetId::MediaOption(id) => match id {
+                    0 => {
+                        guard.media.shuffle = !guard.media.shuffle;
+                        true
+                    }
+                    1 => {
+                        guard.media.repeat = !guard.media.repeat;
+                        true
+                    }
+                    _ => false,
+                },
+                WidgetId::TrayItem(item_id) => {
+                    guard.tray.activate_item(item_id);
+                    true
+                }
+                WidgetId::InboxCalToggle => {
+                    guard.inbox.toggle_calendar_mode(motion, now);
+                    true
+                }
+                WidgetId::InboxCalMonthNav(delta) => {
+                    guard.inbox.shift_month(delta);
+                    true
+                }
+                WidgetId::InboxCalDay(day) => {
+                    guard.inbox.select_day(day);
+                    true
+                }
+                WidgetId::InboxClearAll => guard.inbox.clear_history(motion, now),
+                WidgetId::InboxItem(id) => guard.inbox.click_history(id, motion, now),
+                WidgetId::InboxDismissItem(id) => guard.inbox.dismiss_history(id, motion, now),
                 WidgetId::NotifyDismiss(id) => {
                     let changed = guard.notify.dismiss(id, now);
                     guard.sync_mapped_flags();
@@ -723,6 +1017,31 @@ impl ShellApp for DaemonShellApp {
                 }
                 _ => false,
             },
+            ShellInteraction::Drag {
+                surface: _,
+                widget,
+                fraction_x,
+            } => match widget {
+                WidgetId::ControlSlider(0) => {
+                    let pct = (fraction_x * 100.0).round().clamp(0.0, 100.0) as u32;
+                    guard.control.volume_pct = pct;
+                    guard.control.muted = false;
+                    sigv_sys::audio::set_audio_muted(false);
+                    sigv_sys::audio::set_audio_volume_pct(pct);
+                    true
+                }
+                WidgetId::ControlSlider(1) => {
+                    let pct = (fraction_x * 100.0).round().clamp(5.0, 100.0) as u32;
+                    guard.control.brightness_pct = pct;
+                    sigv_sys::audio::set_backlight_pct(pct);
+                    true
+                }
+                WidgetId::MediaSeek => {
+                    guard.media.set_seek_fraction(fraction_x);
+                    true
+                }
+                _ => false,
+            },
             ShellInteraction::Scroll {
                 surface: SurfaceId::Bar,
                 target:
@@ -736,6 +1055,30 @@ impl ShellApp for DaemonShellApp {
                     false
                 }
             }
+            ShellInteraction::Scroll {
+                surface: SurfaceId::Control,
+                target: Some(WidgetId::ControlSlider(slot)),
+                delta_y,
+            } => {
+                let step: i32 = if delta_y < 0.0 { 4 } else { -4 };
+                if slot == 0 {
+                    let next = (guard.control.volume_pct as i32 + step).clamp(0, 100) as u32;
+                    guard.control.volume_pct = next;
+                    guard.control.muted = false;
+                    sigv_sys::audio::set_audio_volume_pct(next);
+                    true
+                } else {
+                    let next = (guard.control.brightness_pct as i32 + step).clamp(5, 100) as u32;
+                    guard.control.brightness_pct = next;
+                    sigv_sys::audio::set_backlight_pct(next);
+                    true
+                }
+            }
+            ShellInteraction::Scroll {
+                surface: SurfaceId::Inbox,
+                target: _,
+                delta_y,
+            } => guard.inbox.scroll_feed(delta_y, motion, now),
             _ => false,
         }
     }
@@ -773,6 +1116,32 @@ impl ShellApp for DaemonShellApp {
     fn secs_until_next_clock_tick(&self) -> u64 {
         let sec = Local::now().second();
         u64::from(60_u32.saturating_sub(sec)).max(1)
+    }
+
+    fn press_accent_color(&self, surface: &SurfaceId) -> sigv_chroma::Rgba8 {
+        let Ok(guard) = self.state.lock() else {
+            return sigv_chroma::Rgba8::rgba(255, 255, 255, 255);
+        };
+        if *surface == SurfaceId::Media {
+            guard
+                .media
+                .album_tokens(guard.config.theme.polarity, &guard.tokens)
+                .sig_vivid
+        } else {
+            guard.tokens.sig_vivid
+        }
+    }
+
+    fn press_pulse_duration_ms(&self) -> f32 {
+        let Ok(guard) = self.state.lock() else {
+            return 180.0;
+        };
+        let motion = guard.motion_spec();
+        if motion.enter_ms == 0 {
+            0.0
+        } else {
+            motion.scaled_ms(180)
+        }
     }
 
     fn should_exit(&self) -> bool {
@@ -991,6 +1360,15 @@ fn handle_cli_connection(mut stream: UnixStream, state: Arc<Mutex<DaemonState>>)
                     };
                     let motion = guard.motion_spec();
                     let dismiss_ms = guard.config.controls.osd_auto_dismiss_ms;
+                    match osd_kind {
+                        OsdKind::Volume => {
+                            guard.control.volume_pct = value.min(100);
+                            guard.control.muted = muted;
+                        }
+                        OsdKind::Brightness => {
+                            guard.control.brightness_pct = value.clamp(5, 100);
+                        }
+                    }
                     guard
                         .osd
                         .show(osd_kind, value, muted, dismiss_ms, motion, Instant::now());
@@ -1016,24 +1394,23 @@ fn handle_cli_connection(mut stream: UnixStream, state: Arc<Mutex<DaemonState>>)
                     let id = guard.next_cli_notify_id.fetch_add(1, Ordering::Relaxed);
                     let dismiss_ms = guard.config.controls.notify_auto_dismiss_ms;
                     let max_vis = guard.config.controls.notify_max_visible;
-                    guard.notify.push(
-                        IncomingNotification {
-                            id,
-                            app_name: if app.trim().is_empty() {
-                                "SIGV".into()
-                            } else {
-                                app
-                            },
-                            summary: title,
-                            body,
-                            urgency: urg,
-                            actions: Vec::new(),
-                            expire_timeout_ms: -1,
+                    let item = IncomingNotification {
+                        id,
+                        app_name: if app.trim().is_empty() {
+                            "SIGV".into()
+                        } else {
+                            app
                         },
-                        dismiss_ms,
-                        max_vis,
-                        Instant::now(),
-                    );
+                        summary: title,
+                        body,
+                        urgency: urg,
+                        actions: Vec::new(),
+                        expire_timeout_ms: -1,
+                    };
+                    guard.inbox.archive_notification(item.clone());
+                    if !guard.control.dnd_enabled || urg == NotifyUrgency::Critical {
+                        guard.notify.push(item, dismiss_ms, max_vis, Instant::now());
+                    }
                     guard.sync_mapped_flags();
                     guard.notify_ui(WakeSignal::Redraw);
                     CliResponse::Ok {
@@ -1187,6 +1564,13 @@ fn main() {
     });
     let compositor = select_compositor_backend(args.mock_niri, niri_wake_cb);
 
+    let sys_wake_tx = wake_tx.clone();
+    let sys_bus = spawn_system_bus(Arc::new(move || {
+        if let Some(tx) = &sys_wake_tx {
+            let _ = tx.send(WakeSignal::Redraw);
+        }
+    }));
+
     cleanup_sockets(&rt_dir);
 
     let cli_sock_path = rt_dir.join(CLI_SOCKET_NAME);
@@ -1220,12 +1604,17 @@ fn main() {
         wallpaper_tx: None,
         headless: !use_wayland,
         compositor,
+        sys_bus,
         telemetry: Arc::clone(&telemetry),
         mapped_surfaces,
         w4_motion: W4MotionState::default(),
         osd: OsdController::default(),
         notify: NotifyController::default(),
         launcher: LauncherController::default(),
+        control: ControlController::default(),
+        media: MediaController::default(),
+        tray: TrayController::default(),
+        inbox: InboxController::default(),
         next_cli_notify_id: AtomicU32::new(1),
         helpers: BTreeMap::new(),
         shutdown: Arc::clone(&shutdown),
@@ -1247,7 +1636,11 @@ fn main() {
                 NotificationBusEvent::Received(item) => {
                     let dismiss = guard.config.controls.notify_auto_dismiss_ms;
                     let max_vis = guard.config.controls.notify_max_visible;
-                    guard.notify.push(item, dismiss, max_vis, now);
+                    let is_crit = item.urgency == NotifyUrgency::Critical;
+                    guard.inbox.archive_notification(item.clone());
+                    if !guard.control.dnd_enabled || is_crit {
+                        guard.notify.push(item, dismiss, max_vis, now);
+                    }
                 }
                 NotificationBusEvent::Closed(id) => {
                     guard.notify.dismiss(id, now);

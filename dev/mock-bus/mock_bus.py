@@ -17,10 +17,87 @@ from __future__ import annotations
 import json
 import os
 import signal
+import struct
 import sys
+import zlib
 from typing import Any
 
 from gi.repository import Gio, GLib
+
+
+def _write_mock_cover_png(
+    path: str,
+    palette: tuple[tuple[int, int, int], tuple[int, int, int], tuple[int, int, int]],
+) -> None:
+    """Write a crisp 388x220 anti-aliased architectural album cover PNG for Per-Track Album Chroma."""
+    w, h = 388, 220
+    c0, c1, c2 = palette
+    cx, cy = w * 0.62, h * 0.52
+    rows = bytearray()
+    for y in range(h):
+        rows.append(0)
+        fy = y / (h - 1)
+        for x in range(w):
+            fx = x / (w - 1)
+            # Smooth diagonal architectural gradient + luminous focal disk + subtle Swiss hairlines
+            diag = fx * 0.58 + fy * 0.42
+            r = c0[0] * (1.0 - diag * 0.55) + c2[0] * (diag * 0.55)
+            g = c0[1] * (1.0 - diag * 0.55) + c2[1] * (diag * 0.55)
+            b = c0[2] * (1.0 - diag * 0.55) + c2[2] * (diag * 0.55)
+
+            dx = x - cx
+            dy = y - cy
+            dist = (dx * dx + dy * dy) ** 0.5
+            # Soft radial accent glow
+            glow = max(0.0, 1.0 - dist / 150.0) ** 2.1
+            r = r * (1.0 - glow * 0.68) + c1[0] * (glow * 0.68)
+            g = g * (1.0 - glow * 0.68) + c1[1] * (glow * 0.68)
+            b = b * (1.0 - glow * 0.68) + c1[2] * (glow * 0.68)
+
+            # Anti-aliased geometric vinyl ring & solid architectural pillar
+            if 58.0 <= dist <= 61.0 or 86.0 <= dist <= 87.5:
+                r = r * 0.35 + c1[0] * 0.65
+                g = g * 0.35 + c1[1] * 0.65
+                b = b * 0.35 + c1[2] * 0.65
+            elif 34 <= x <= 148 and 46 <= y <= 176:
+                # Editorial duotone focal plate with fine gradient
+                pt = (y - 46) / 130.0
+                r = c1[0] * (0.96 - pt * 0.22) + c2[0] * (pt * 0.16)
+                g = c1[1] * (0.96 - pt * 0.22) + c2[1] * (pt * 0.16)
+                b = c1[2] * (0.96 - pt * 0.22) + c2[2] * (pt * 0.16)
+            elif x % 32 == 0 or y % 32 == 0:
+                r = min(255.0, r + 10.0)
+                g = min(255.0, g + 10.0)
+                b = min(255.0, b + 10.0)
+
+            rows.extend((int(r) & 0xFF, int(g) & 0xFF, int(b) & 0xFF))
+
+    def chunk(tag: bytes, payload: bytes) -> bytes:
+        crc = zlib.crc32(tag + payload) & 0xFFFFFFFF
+        return struct.pack(">I", len(payload)) + tag + payload + struct.pack(">I", crc)
+
+    ihdr = struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)
+    png = (
+        b"\x89PNG\r\n\x1a\n"
+        + chunk(b"IHDR", ihdr)
+        + chunk(b"IDAT", zlib.compress(bytes(rows), 4))
+        + chunk(b"IEND", b"")
+    )
+    with open(path, "wb") as f:
+        f.write(png)
+
+
+def ensure_mock_album_covers() -> None:
+    covers = [
+        ("/tmp/sigv-mock-album-0.png", ((22, 16, 14), (242, 142, 54), (58, 134, 152))),
+        ("/tmp/sigv-mock-album-1.png", ((18, 13, 34), (236, 62, 146), (86, 118, 248))),
+        ("/tmp/sigv-mock-album-2.png", ((11, 24, 22), (44, 222, 154), (36, 174, 228))),
+    ]
+    for path, pal in covers:
+        try:
+            _write_mock_cover_png(path, pal)
+        except OSError:
+            pass
 
 TRACKS = [
     {
@@ -464,6 +541,7 @@ def main() -> int:
         return 2
 
     own_notifications = "--own-notifications" in sys.argv[1:]
+    ensure_mock_album_covers()
     bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
     cluster = MockBusCluster(bus, own_notifications=own_notifications)
     cluster.register_all()

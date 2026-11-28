@@ -581,6 +581,7 @@ impl LauncherController {
             keyboard_exclusive: self.is_open_or_entering(),
             blur_enabled: config.theme.material == Material::Blur,
             blur_rects: Vec::new(),
+            input_rects: Vec::new(),
             animating: self.is_animating(motion, now),
             relayout_while_animating: false,
             transform: LogicalMotionTransform {

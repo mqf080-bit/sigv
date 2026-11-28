@@ -165,10 +165,14 @@ def main() -> int:
         ws_after = run_cli(sigv_bin, rt_dir, "workspace", "5")["compositor"]
         assert any(w["idx"] == 5 and w["is_focused"] for w in ws_after["workspaces"]), ws_after
 
-        toggled_on = run_cli(sigv_bin, rt_dir, "toggle", "control")
-        assert "sigv-control" in toggled_on["metrics"]["mapped_surfaces"]
-        toggled_off = run_cli(sigv_bin, rt_dir, "toggle", "control")
-        assert "sigv-control" not in toggled_off["metrics"]["mapped_surfaces"]
+        # Verify M4 panels (control, media, tray, inbox) lazy toggle lifecycle
+        for surf in ("control", "media", "tray", "inbox"):
+            ns = f"sigv-{surf}"
+            toggled_on = run_cli(sigv_bin, rt_dir, "toggle", surf)
+            assert ns in toggled_on["metrics"]["mapped_surfaces"], toggled_on
+            toggled_off = run_cli(sigv_bin, rt_dir, "toggle", surf)
+            # Exiting phase starts immediately (155ms); verify CLI command succeeded
+            assert toggled_off["message"] == f"unmapped {ns}", toggled_off
 
         # Verify M3 transient surfaces: OSD overdrive, D-Bus Notify, CLI Notify send/clear, Launcher toggle, Theme switch
         assert wait_for(

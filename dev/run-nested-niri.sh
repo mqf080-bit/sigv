@@ -3,20 +3,22 @@
 # with private D-Bus session, mock services, and SIGV dev config.
 #
 # Usage:
-#   ./dev/run-nested-niri.sh [--no-build] [--no-mock-bus]
+#   ./dev/run-nested-niri.sh [--release] [--no-build] [--no-mock-bus]
 
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 DO_BUILD=1
+BUILD_PROFILE="debug"
 export SIGV_WITH_MOCK_BUS=1
 
 for arg in "$@"; do
     case "$arg" in
+        --release) BUILD_PROFILE="release" ;;
         --no-build) DO_BUILD=0 ;;
         --no-mock-bus) export SIGV_WITH_MOCK_BUS=0 ;;
         -h|--help)
-            echo "Usage: $0 [--no-build] [--no-mock-bus]"
+            echo "Usage: $0 [--release] [--no-build] [--no-mock-bus]"
             exit 0
             ;;
         *)
@@ -27,8 +29,12 @@ for arg in "$@"; do
 done
 
 if [[ "$DO_BUILD" == "1" ]]; then
-    echo "[sigv-dev] building sigv-daemon & sigv-cli..."
-    (cd "$REPO_ROOT" && cargo build -p sigv-daemon -p sigv-cli)
+    echo "[sigv-dev] building sigv-daemon & sigv-cli ($BUILD_PROFILE)..."
+    if [[ "$BUILD_PROFILE" == "release" ]]; then
+        (cd "$REPO_ROOT" && cargo build --release -p sigv-daemon -p sigv-cli)
+    else
+        (cd "$REPO_ROOT" && cargo build -p sigv-daemon -p sigv-cli)
+    fi
 fi
 
 SANDBOX_ROOT="$(mktemp -d /tmp/sigv-dev-XXXXXX)"
@@ -58,8 +64,8 @@ export SIGV_DEV_ROOT="$SANDBOX_ROOT"
 export XDG_CONFIG_HOME="$SANDBOX_ROOT/config"
 export SIGV_RUNTIME_DIR="$SANDBOX_ROOT/runtime"
 export SIGV_ISOLATED=1
-export SIGV_DAEMON_BIN="$REPO_ROOT/target/debug/sigv-daemon"
-export SIGV_BIN="$REPO_ROOT/target/debug/sigv"
+export SIGV_DAEMON_BIN="$REPO_ROOT/target/$BUILD_PROFILE/sigv-daemon"
+export SIGV_BIN="$REPO_ROOT/target/$BUILD_PROFILE/sigv"
 
 echo "[sigv-dev] launching nested niri 26.04 (Mod = Alt, Alt+Shift+E to exit)..."
 echo "[sigv-dev] sandbox: $SANDBOX_ROOT (host KDE & xdg-desktop-portal-kde untouched)"

@@ -253,6 +253,7 @@ impl OsdController {
             keyboard_exclusive: false,
             blur_enabled: config.theme.material == Material::Blur,
             blur_rects: Vec::new(),
+            input_rects: Vec::new(),
             animating: self.is_animating(motion, now),
             relayout_while_animating: true,
             transform: LogicalMotionTransform {

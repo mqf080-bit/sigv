@@ -24,6 +24,9 @@ use sigv_sys::notifications::{IncomingNotification, NotifyUrgency};
 const NOTIFY_W: u32 = 344;
 const CARD_EST_H: u32 = 96;
 const CARD_GAP: u32 = 10;
+const MAX_NOTIFY_CARDS: usize = 4;
+const MAX_NOTIFY_H: u32 =
+    (MAX_NOTIFY_CARDS as u32) * CARD_EST_H + (MAX_NOTIFY_CARDS as u32 - 1) * CARD_GAP;
 
 #[derive(Debug, Clone)]
 struct LiveCard {
@@ -165,6 +168,15 @@ impl NotifyController {
                 }
             }
         }
+        // Keep the live + exiting stack strictly bounded under heavy notification bursts so
+        // layout cost and surface geometry never bloat.
+        while self.cards.len() > MAX_NOTIFY_CARDS {
+            if let Some(pos) = self.cards.iter().rposition(|c| c.is_exiting()) {
+                self.cards.remove(pos);
+            } else {
+                self.cards.pop();
+            }
+        }
     }
 
     pub fn dismiss(&mut self, id: u32, now: Instant) -> bool {
@@ -271,9 +283,6 @@ impl NotifyController {
             return None;
         }
 
-        let count = self.cards.len() as u32;
-        let total_h = count * CARD_EST_H + count.saturating_sub(1) * CARD_GAP;
-
         let mut blur_rects: Vec<(i32, i32, i32, i32)> = Vec::with_capacity(self.cards.len());
         let mut cursor_y = 0.0_f32;
         for card in &self.cards {
@@ -294,16 +303,19 @@ impl NotifyController {
             20
         };
 
+        // Keep Wayland surface height fixed at MAX_NOTIFY_H with exact per-card blur/input rects
+        // so bursts of notifications NEVER trigger Wayland resize or Vulkan swapchain reallocation.
         Some(OverlaySpec {
             id: SurfaceId::Notify,
             layer: OverlayLayer::Overlay,
             anchor: OverlayAnchor::TopRight,
             margin: (top_margin, 20, 0, 0),
             width: NOTIFY_W,
-            height: total_h,
+            height: MAX_NOTIFY_H,
             keyboard_exclusive: false,
             blur_enabled: config.theme.material == Material::Blur,
-            blur_rects,
+            blur_rects: blur_rects.clone(),
+            input_rects: blur_rects,
             animating: self.is_animating(motion, now),
             relayout_while_animating: true,
             transform: LogicalMotionTransform {
@@ -580,5 +592,21 @@ mod tests {
         let spec_after = ctrl.overlay_spec(&cfg, motion, t_done).expect("spec after");
         assert_eq!(spec_after.blur_rects.len(), 1);
         assert_eq!(spec_after.blur_rects[0].1, 0);
+    }
+
+    #[test]
+    fn burst_notifications_stay_bounded_with_constant_surface_height() {
+        let mut ctrl = NotifyController::default();
+        let cfg = SigvConfig::default();
+        let motion = MotionSpec::default();
+        let t0 = Instant::now();
+
+        for id in 1..=15 {
+            ctrl.push(mk_note(id, &format!("Burst #{id}")), 5000, 3, t0);
+        }
+        assert!(ctrl.cards.len() <= MAX_NOTIFY_CARDS);
+        assert_eq!(ctrl.active_count(), 3);
+        let spec = ctrl.overlay_spec(&cfg, motion, t0).expect("spec");
+        assert_eq!(spec.height, MAX_NOTIFY_H);
     }
 }
