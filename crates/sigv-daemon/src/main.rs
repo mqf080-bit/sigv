@@ -15,7 +15,9 @@ mod launcher;
 mod media;
 mod notify;
 mod osd;
+mod supervisor;
 mod tray;
+mod widgets;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -64,7 +66,9 @@ use crate::launcher::{LauncherAction, LauncherController, spawn_detached_exec};
 use crate::media::MediaController;
 use crate::notify::NotifyController;
 use crate::osd::{OsdController, OsdKind};
+use crate::supervisor::HelperSupervisor;
 use crate::tray::TrayController;
+use crate::widgets::WidgetHostController;
 
 #[derive(Debug, Parser)]
 #[command(name = "sigv-daemon", about = "SIGV Wayland shell daemon for Niri 26.04+")]
@@ -88,6 +92,10 @@ struct Args {
     /// Override SIGV config directory (defaults to $XDG_CONFIG_HOME/sigv).
     #[arg(long)]
     config_dir: Option<PathBuf>,
+
+    /// Disable automatic launching of configured Python helpers from widgets.toml.
+    #[arg(long)]
+    no_helpers: bool,
 }
 
 struct ConnectedHelper {
@@ -126,6 +134,10 @@ struct DaemonState {
     media: MediaController,
     tray: TrayController,
     inbox: InboxController,
+    widgets: WidgetHostController,
+    supervisor: Option<HelperSupervisor>,
+    last_inbox_visible: bool,
+    last_ws_occluded: Option<bool>,
     next_cli_notify_id: AtomicU32,
     helpers: BTreeMap<String, ConnectedHelper>,
     shutdown: Arc<AtomicBool>,
@@ -276,6 +288,60 @@ impl DaemonState {
             SurfaceId::Inbox,
             self.inbox.is_mapped(),
         );
+        self.mapped_surfaces
+            .retain(|ns| !ns.starts_with("sigv-widget-"));
+        for w_ns in self.widgets.mapped_namespaces() {
+            self.mapped_surfaces.insert(w_ns);
+        }
+    }
+
+    fn focused_workspace_has_windows(&self) -> bool {
+        let comp = self.compositor.snapshot();
+        comp.workspaces
+            .iter()
+            .find(|w| w.is_focused || w.is_active)
+            .is_some_and(|w| w.window_count > 0)
+    }
+
+    /// Broadcast automatic visibility/occlusion sleep transitions to connected Python helpers.
+    fn sync_helper_visibility(&mut self) {
+        let inbox_vis = self.inbox.is_open_or_entering();
+        if inbox_vis != self.last_inbox_visible {
+            self.last_inbox_visible = inbox_vis;
+            let inbox_helpers: Vec<String> = self
+                .helpers
+                .iter()
+                .filter(|(_, h)| h.slot.starts_with("inbox."))
+                .map(|(id, _)| id.clone())
+                .collect();
+            for hid in inbox_helpers {
+                let _ = self.send_helper_message(
+                    &hid,
+                    &DaemonToHelper::Visibility {
+                        id: hid.clone(),
+                        visible: inbox_vis,
+                        occluded: !inbox_vis,
+                    },
+                );
+            }
+        }
+
+        let ws_has_windows = self.focused_workspace_has_windows();
+        let ws_changed = self.last_ws_occluded != Some(ws_has_windows);
+        if ws_changed {
+            self.last_ws_occluded = Some(ws_has_windows);
+        }
+        let widget_updates = self.widgets.sync_occlusion(ws_has_windows);
+        for (hid, visible, occluded) in widget_updates {
+            let _ = self.send_helper_message(
+                &hid,
+                &DaemonToHelper::Visibility {
+                    id: hid.clone(),
+                    visible,
+                    occluded,
+                },
+            );
+        }
     }
 
     fn close_other_panels(&mut self, keep: Option<&SurfaceId>, motion: MotionSpec, now: Instant) {
@@ -322,6 +388,9 @@ impl DaemonState {
             count += 1;
         }
         if self.inbox.is_animating(motion, now) {
+            count += 1;
+        }
+        if self.widgets.is_animating(motion, now) {
             count += 1;
         }
         count
@@ -441,6 +510,11 @@ impl DaemonState {
     fn metrics(&self) -> DaemonMetrics {
         let now = Instant::now();
         let (frames_submitted, wakeups) = self.telemetry.snapshot();
+        let sup_tel = self
+            .supervisor
+            .as_ref()
+            .map(HelperSupervisor::snapshot_telemetry)
+            .unwrap_or_default();
         DaemonMetrics {
             backend: self.compositor.backend_name().to_string(),
             headless: self.headless,
@@ -449,6 +523,9 @@ impl DaemonState {
             active_animations: self.active_animation_count(now),
             mapped_surfaces: self.mapped_surfaces.iter().cloned().collect(),
             registered_helpers: self.helpers.keys().cloned().collect(),
+            active_widgets: self.widgets.active_widget_ids(),
+            helper_restarts: sup_tel.restarts,
+            circuit_broken_helpers: sup_tel.circuit_broken.into_iter().collect(),
         }
     }
 
@@ -515,10 +592,22 @@ impl DaemonState {
                 }
                 self.inbox.toggle(motion, now);
                 self.sync_mapped_flags();
+                self.sync_helper_visibility();
                 return Ok(if self.inbox.is_open_or_entering() {
                     "mapped sigv-inbox".into()
                 } else {
                     "unmapped sigv-inbox".into()
+                });
+            }
+            SurfaceId::Widget(widget_id) => {
+                let ns = SurfaceId::Widget(widget_id.clone()).layer_namespace();
+                let opened = self.widgets.toggle(&widget_id, &self.config, motion, now);
+                self.sync_mapped_flags();
+                self.sync_helper_visibility();
+                return Ok(if opened {
+                    format!("mapped {ns}")
+                } else {
+                    format!("unmapped {ns}")
                 });
             }
             _ => {}
@@ -719,7 +808,9 @@ impl ShellApp for DaemonShellApp {
         changed |= guard.media.tick(&sys.media, motion, now);
         changed |= guard.tray.tick(motion, now);
         changed |= guard.inbox.tick(motion, now);
+        changed |= guard.widgets.tick(motion, now);
         guard.sync_mapped_flags();
+        guard.sync_helper_visibility();
         changed
     }
 
@@ -757,6 +848,7 @@ impl ShellApp for DaemonShellApp {
         if let Some(spec) = guard.inbox.overlay_spec(&guard.config, motion, now) {
             out.push(spec);
         }
+        out.extend(guard.widgets.overlay_specs(&guard.config, motion, now));
         out
     }
 
@@ -823,6 +915,13 @@ impl ShellApp for DaemonShellApp {
                 logical_h,
                 now,
             )),
+            SurfaceId::Widget(widget_id) => guard.widgets.build_element(
+                widget_id,
+                &guard.config,
+                &guard.tokens,
+                logical_w,
+                logical_h,
+            ),
             _ => None,
         }
     }
@@ -995,9 +1094,50 @@ impl ShellApp for DaemonShellApp {
                     guard.inbox.select_day(day);
                     true
                 }
+                WidgetId::InboxCalAddQuick => {
+                    let iso = guard.inbox.selected_iso_date();
+                    let agenda_helpers: Vec<String> = guard
+                        .helpers
+                        .iter()
+                        .filter(|(_, h)| h.slot == "inbox.agenda")
+                        .map(|(id, _)| id.clone())
+                        .collect();
+                    for hid in agenda_helpers {
+                        let _ = guard.send_helper_message(
+                            &hid,
+                            &DaemonToHelper::Action {
+                                id: hid.clone(),
+                                action: "add_quick".into(),
+                                arg: iso.clone(),
+                            },
+                        );
+                    }
+                    true
+                }
                 WidgetId::InboxClearAll => guard.inbox.clear_history(motion, now),
                 WidgetId::InboxItem(id) => guard.inbox.click_history(id, motion, now),
                 WidgetId::InboxDismissItem(id) => guard.inbox.dismiss_history(id, motion, now),
+                WidgetId::WidgetAction(widget_id, action_id) => {
+                    if let Some(hid) = guard.widgets.helper_id_for_widget(&widget_id) {
+                        let _ = guard.send_helper_message(
+                            &hid,
+                            &DaemonToHelper::Action {
+                                id: hid.clone(),
+                                action: action_id,
+                                arg: widget_id,
+                            },
+                        );
+                        true
+                    } else {
+                        false
+                    }
+                }
+                WidgetId::WidgetClose(widget_id) => {
+                    let changed = guard.widgets.close(&widget_id, motion, now);
+                    guard.sync_mapped_flags();
+                    guard.sync_helper_visibility();
+                    changed
+                }
                 WidgetId::NotifyDismiss(id) => {
                     let changed = guard.notify.dismiss(id, now);
                     guard.sync_mapped_flags();
@@ -1157,15 +1297,32 @@ fn cleanup_sockets(dir: &Path) {
     let _ = fs::remove_file(dir.join(WIDGETS_SOCKET_NAME));
 }
 
+const MAX_HELPER_LINE_BYTES: usize = 65_536;
+
 fn handle_helper_connection(stream: UnixStream, state: Arc<Mutex<DaemonState>>) {
     let Ok(write_half) = stream.try_clone() else {
         return;
     };
-    let reader = BufReader::new(stream);
+    let mut reader = BufReader::new(stream);
     let mut registered_id: Option<String> = None;
+    let mut line = String::new();
 
-    for line in reader.lines() {
-        let Ok(line) = line else { break };
+    loop {
+        line.clear();
+        let Ok(read_bytes) = reader.read_line(&mut line) else {
+            break;
+        };
+        if read_bytes == 0 {
+            break;
+        }
+        if line.len() > MAX_HELPER_LINE_BYTES {
+            eprintln!(
+                "[sigv-daemon] ignoring oversized helper payload ({} bytes > {})",
+                line.len(),
+                MAX_HELPER_LINE_BYTES
+            );
+            continue;
+        }
         if line.trim().is_empty() {
             continue;
         }
@@ -1183,25 +1340,75 @@ fn handle_helper_connection(stream: UnixStream, state: Arc<Mutex<DaemonState>>) 
                 if let Ok(mut guard) = state.lock()
                     && let Ok(stream_clone) = write_half.try_clone()
                 {
+                    if let Some(widget_id) = slot.strip_prefix("widget:") {
+                        let cfg = guard.config.clone();
+                        guard.widgets.bind_helper(widget_id, &id, &cfg);
+                    }
                     guard.helpers.insert(
                         id.clone(),
                         ConnectedHelper {
-                            slot,
+                            slot: slot.clone(),
                             stream: stream_clone,
                             last_payload: None,
                         },
                     );
                     let _ = guard.send_helper_message(&id, &DaemonToHelper::Ack { id: id.clone() });
+
+                    // Immediately synchronize current visibility/occlusion state for newly connected helpers.
+                    if slot.starts_with("inbox.") {
+                        let vis = guard.inbox.is_open_or_entering();
+                        let _ = guard.send_helper_message(
+                            &id,
+                            &DaemonToHelper::Visibility {
+                                id: id.clone(),
+                                visible: vis,
+                                occluded: !vis,
+                            },
+                        );
+                    } else if let Some(widget_id) = slot.strip_prefix("widget:") {
+                        let mapped = guard
+                            .widgets
+                            .active_widget_ids()
+                            .iter()
+                            .any(|w| w == widget_id);
+                        let ws_occ = guard.config.widgets.occluded_auto_sleep
+                            && guard.focused_workspace_has_windows();
+                        let occluded = !mapped || ws_occ;
+                        let _ = guard.send_helper_message(
+                            &id,
+                            &DaemonToHelper::Visibility {
+                                id: id.clone(),
+                                visible: mapped && !occluded,
+                                occluded,
+                            },
+                        );
+                    }
                     registered_id = Some(id);
                 }
             }
             HelperToDaemon::Data { id, payload } => {
-                if let Ok(mut guard) = state.lock()
-                    && let Some(helper) = guard.helpers.get_mut(&id)
-                {
-                    let _ = &helper.slot;
-                    helper.last_payload = Some(payload);
-                    guard.notify_ui(WakeSignal::Redraw);
+                if let Ok(mut guard) = state.lock() {
+                    let slot = match guard.helpers.get_mut(&id) {
+                        Some(helper) => {
+                            helper.last_payload = Some(payload.clone());
+                            helper.slot.clone()
+                        }
+                        None => continue,
+                    };
+                    let cfg = guard.config.clone();
+                    let mut updated = false;
+                    if slot == "inbox.weather" {
+                        updated = guard.inbox.update_weather(&payload);
+                    } else if slot == "inbox.agenda" {
+                        updated = guard.inbox.update_agenda(&payload);
+                    } else if let Some(widget_id) = slot.strip_prefix("widget:") {
+                        updated = guard
+                            .widgets
+                            .update_from_helper(widget_id, &id, &payload, &cfg);
+                    }
+                    if updated || slot == "test.ping" {
+                        guard.notify_ui(WakeSignal::Redraw);
+                    }
                 }
             }
             HelperToDaemon::Heartbeat { id: _ } => {}
@@ -1448,6 +1655,26 @@ fn handle_cli_connection(mut stream: UnixStream, state: Arc<Mutex<DaemonState>>)
                     },
                     Err(message) => CliResponse::Error { message },
                 },
+                CliRequest::HelperAction { id, action, arg } => match guard.send_helper_message(
+                    &id,
+                    &DaemonToHelper::Action {
+                        id: id.clone(),
+                        action: action.clone(),
+                        arg,
+                    },
+                ) {
+                    Ok(()) => CliResponse::Ok {
+                        message: format!("sent action '{action}' to helper '{id}'"),
+                        metrics: None,
+                        compositor: None,
+                    },
+                    Err(message) => CliResponse::Error { message },
+                },
+                CliRequest::HelperList => CliResponse::Ok {
+                    message: format!("{} helpers registered", guard.helpers.len()),
+                    metrics: Some(guard.metrics()),
+                    compositor: None,
+                },
                 CliRequest::Reload => match SigvConfig::load_from_dir(&guard.config_dir) {
                     Ok(cfg) => {
                         guard.config = cfg;
@@ -1615,6 +1842,10 @@ fn main() {
         media: MediaController::default(),
         tray: TrayController::default(),
         inbox: InboxController::default(),
+        widgets: WidgetHostController::default(),
+        supervisor: None,
+        last_inbox_visible: false,
+        last_ws_occluded: None,
         next_cli_notify_id: AtomicU32::new(1),
         helpers: BTreeMap::new(),
         shutdown: Arc::clone(&shutdown),
@@ -1696,6 +1927,47 @@ fn main() {
         }
     });
 
+    // Launch supervised official & standalone Python helpers after widgets.sock is listening.
+    if !args.no_helpers {
+        let sup_state = Arc::clone(&state);
+        let widgets_cfg = state
+            .lock()
+            .map(|g| g.config.widgets.clone())
+            .unwrap_or_default();
+        if let Ok(mut guard) = state.lock() {
+            let motion = guard.motion_spec();
+            let cfg_clone = guard.config.clone();
+            guard
+                .widgets
+                .sync_from_config(&cfg_clone, motion, Instant::now());
+            guard.sync_mapped_flags();
+        }
+        let on_circuit_open: supervisor::CircuitOpenCallback = Arc::new(move |hid, attempts| {
+            if let Ok(mut guard) = sup_state.lock() {
+                let id = guard.next_cli_notify_id.fetch_add(1, Ordering::Relaxed);
+                let dismiss_ms = guard.config.controls.notify_auto_dismiss_ms;
+                let max_vis = guard.config.controls.notify_max_visible;
+                let item = IncomingNotification {
+                    id,
+                    app_name: "SIGV-SUPERVISOR".into(),
+                    summary: format!("Helper Circuit Open: {hid}"),
+                    body: format!("Crashed {attempts}x — auto-restart paused"),
+                    urgency: NotifyUrgency::Critical,
+                    actions: Vec::new(),
+                    expire_timeout_ms: 8000,
+                };
+                guard.inbox.archive_notification(item.clone());
+                guard.notify.push(item, dismiss_ms, max_vis, Instant::now());
+                guard.sync_mapped_flags();
+                guard.notify_ui(WakeSignal::Redraw);
+            }
+        });
+        let sup = HelperSupervisor::start(&widgets_cfg, &rt_dir, &cfg_dir, on_circuit_open);
+        if let Ok(mut guard) = state.lock() {
+            guard.supervisor = Some(sup);
+        }
+    }
+
     if let Some(rx) = wake_rx {
         let cli_state = Arc::clone(&state);
         thread::spawn(move || {
@@ -1721,6 +1993,15 @@ fn main() {
         }
     }
 
+    // Ensure supervised Python helpers exit cleanly before removing runtime sockets.
+    let mut sup_to_drop = None;
+    if let Ok(mut guard) = state.lock() {
+        guard.broadcast_shutdown();
+        sup_to_drop = guard.supervisor.take();
+    }
+    if let Some(mut sup) = sup_to_drop {
+        sup.shutdown();
+    }
     if let Ok(guard) = state.lock() {
         cleanup_sockets(&guard.runtime_dir);
     }

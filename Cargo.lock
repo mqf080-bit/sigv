@@ -1740,6 +1740,7 @@ dependencies = [
  "chrono",
  "clap",
  "image",
+ "serde",
  "serde_json",
  "sigv-chroma",
  "sigv-config",

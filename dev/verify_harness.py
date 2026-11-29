@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""SIGV M0 Automated Virtual Harness & Zero-Idle Contract Verifier.
+"""SIGV M0-M5 Automated Virtual Harness & Zero-Idle Contract Verifier.
 
 Run inside `./dev/sandbox.sh`:
   ./dev/sandbox.sh ./dev/verify_harness.py
@@ -136,7 +136,7 @@ def main() -> int:
             "RegisteredStatusNotifierItems",
         )
         assert "clash-verge" in tray, f"expected clash-verge in tray: {tray}"
-        print("[PASS] 1/4 Private D-Bus mock cluster + sigv-dev.py scenario injection")
+        print("[PASS] 1/6 Private D-Bus mock cluster + sigv-dev.py scenario injection")
 
         # 3. Boot sigv-daemon in headless + --mock-niri mode
         daemon_proc = subprocess.Popen(
@@ -256,9 +256,52 @@ def main() -> int:
             assert chroma_json["schema"] == "sigv.chroma-tokens/v1.0"
             assert chroma_json["wcag_contrast"]["text"] >= 12.0
 
-        print("[PASS] 2/4 sigv-daemon headless + sigv CLI IPC + M1 chroma/motion/config-diff")
+        print("[PASS] 2/6 sigv-daemon headless + sigv CLI IPC + M1/M3/M4 checks")
 
-        # 4. Spawn Python ping_widget.py via helpers/.venv & test visibility-sleep contract
+        # 4. Verify auto-supervised official helpers (weather_openmeteo.py + agenda_local.py)
+        assert wait_for(
+            lambda: set(["weather-openmeteo", "agenda-local"]).issubset(
+                set(run_cli(sigv_bin, rt_dir, "helper", "list")["metrics"]["registered_helpers"])
+            ),
+            timeout=6.0,
+        ), f"official helpers did not auto-register: {run_cli(sigv_bin, rt_dir, 'helper', 'list')}"
+
+        agenda_file = Path(cfg_dir) / "agenda.json"
+        assert wait_for(lambda: agenda_file.exists(), timeout=4.0), "agenda-local did not seed agenda.json"
+        initial_events = json.loads(agenda_file.read_text(encoding="utf-8"))
+        run_cli(sigv_bin, rt_dir, "helper", "action", "agenda-local", "add_quick", "2026-11-29")
+        assert wait_for(
+            lambda: len(json.loads(agenda_file.read_text(encoding="utf-8"))) == len(initial_events) + 1,
+            timeout=4.0,
+        ), "agenda-local did not persist add_quick action"
+        print("[PASS] 3/6 Auto-supervised official helpers (weather + agenda) & interactive action")
+
+        # 5. Verify standalone sigv-widget-* runtime + occlusion sleep guard
+        lyrics_trace = dev_root / "logs" / "lyrics_widget.trace.jsonl"
+        lyrics_proc = subprocess.Popen(
+            [helper_py, str(repo / "helpers/lyrics_widget.py")],
+            env={**os.environ, "SIGV_HELPER_TRACE": str(lyrics_trace)},
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        procs.append(lyrics_proc)
+
+        assert wait_for(
+            lambda: "lyrics" in run_cli(sigv_bin, rt_dir, "status")["metrics"]["registered_helpers"]
+        ), "lyrics widget failed to register"
+
+        w_on = run_cli(sigv_bin, rt_dir, "toggle", "widget:lyrics")
+        assert "sigv-widget-lyrics" in w_on["metrics"]["mapped_surfaces"], w_on
+        assert "lyrics" in w_on["metrics"]["active_widgets"], w_on
+
+        run_cli(sigv_bin, rt_dir, "helper", "action", "lyrics", "next_line")
+        assert wait_for(
+            lambda: lyrics_trace.exists()
+            and '"action":"next_line"' in lyrics_trace.read_text(encoding="utf-8")
+        ), "lyrics widget did not receive next_line action"
+
+        # Spawn ping_widget.py and verify explicit occlusion sleep guard
         trace_path = dev_root / "logs" / "ping_widget.trace.jsonl"
         helper_env = {**os.environ, "SIGV_HELPER_TRACE": str(trace_path)}
         helper_proc = subprocess.Popen(
@@ -274,15 +317,15 @@ def main() -> int:
             lambda: "ping-widget" in run_cli(sigv_bin, rt_dir, "status")["metrics"]["registered_helpers"]
         ), "ping-widget failed to register"
 
-        # Send visibility=false, occluded=true -> helper must enter sleep mode
         run_cli(sigv_bin, rt_dir, "helper-visibility", "ping-widget", "--occluded")
         assert wait_for(
             lambda: trace_path.exists()
             and '"sleeping":true' in trace_path.read_text(encoding="utf-8")
         ), "helper did not observe visibility-sleep event"
-        print("[PASS] 3/4 Python helpers/.venv JSON-Lines contract & occlusion sleep guard")
+        run_cli(sigv_bin, rt_dir, "toggle", "widget:lyrics")
+        print("[PASS] 4/6 Standalone sigv-widget-* surface, actions & occlusion sleep guard")
 
-        # 5. Zero-Idle rest assertion + clean shutdown
+        # 6. Zero-Idle rest assertion + clean shutdown of main daemon & supervised helpers
         time.sleep(0.25)
         m_before = run_cli(sigv_bin, rt_dir, "metrics")["metrics"]
         time.sleep(0.5)
@@ -292,10 +335,63 @@ def main() -> int:
         assert m_after["active_animations"] == 0, m_after
 
         run_cli(sigv_bin, rt_dir, "shutdown")
-        assert daemon_proc.wait(timeout=3.0) == 0, "sigv-daemon non-zero exit"
+        assert daemon_proc.wait(timeout=4.0) == 0, "sigv-daemon non-zero exit"
         assert helper_proc.wait(timeout=3.0) == 0, "ping-widget did not exit on daemon shutdown"
+        assert lyrics_proc.wait(timeout=3.0) == 0, "lyrics-widget did not exit on daemon shutdown"
         assert not cli_sock.exists() and not widgets_sock.exists(), "stale sockets left behind"
-        print("[PASS] 4/4 Zero-Idle assertion (frames=0, wakeups=0) & clean socket teardown")
+        print("[PASS] 5/6 Zero-Idle assertion (frames=0, wakeups=0) & clean socket teardown")
+
+        # 7. Verify HelperSupervisor crash exponential backoff & circuit breaker alert
+        crash_cfg_dir = dev_root / "crash_cfg"
+        crash_rt_dir = dev_root / "crash_rt"
+        crash_cfg_dir.mkdir(parents=True, exist_ok=True)
+        crash_rt_dir.mkdir(parents=True, exist_ok=True)
+        crash_script = dev_root / "crash_helper.py"
+        crash_script.write_text("#!/usr/bin/env python3\nimport sys\nsys.exit(42)\n", encoding="utf-8")
+        (crash_cfg_dir / "widgets.toml").write_text(
+            f'''auto_start_helpers = true
+occluded_auto_sleep = true
+max_restart_attempts = 3
+panel_slots = []
+
+[[standalone]]
+id = "crash-test"
+enabled = true
+layer = "bottom"
+provider = "custom"
+script = "{crash_script}"
+occluded_auto_sleep = true
+''',
+            encoding="utf-8",
+        )
+        crash_daemon = subprocess.Popen(
+            [
+                daemon_bin,
+                "--headless",
+                "--mock-niri",
+                "--runtime-dir",
+                str(crash_rt_dir),
+                "--config-dir",
+                str(crash_cfg_dir),
+            ],
+            env={**os.environ, "SIGV_HELPER_BACKOFF_MS": "35"},
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        procs.append(crash_daemon)
+        assert wait_for(lambda: (crash_rt_dir / "cli.sock").exists()), "crash test daemon socket missing"
+        assert wait_for(
+            lambda: "crash-test"
+            in run_cli(sigv_bin, str(crash_rt_dir), "metrics")["metrics"]["circuit_broken_helpers"],
+            timeout=5.0,
+        ), "supervisor did not trip circuit breaker for crash-test"
+        crash_metrics = run_cli(sigv_bin, str(crash_rt_dir), "metrics")["metrics"]
+        assert crash_metrics["helper_restarts"].get("crash-test") == 2, crash_metrics
+        assert "sigv-notify" in crash_metrics["mapped_surfaces"], crash_metrics
+        run_cli(sigv_bin, str(crash_rt_dir), "shutdown")
+        assert crash_daemon.wait(timeout=4.0) == 0, "crash test daemon non-zero exit"
+        print("[PASS] 6/6 Supervisor crash exponential backoff & circuit breaker notification")
         return 0
     finally:
         for p in procs:

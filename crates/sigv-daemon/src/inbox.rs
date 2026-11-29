@@ -13,6 +13,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use chrono::{Datelike, Local, NaiveDate, Timelike};
+use serde::Deserialize;
 use sigv_chroma::{ChromaMaterial, ChromaScheme, PolarityTokens, Rgba8};
 use sigv_config::{BarEdge, Material, Polarity, SigvConfig};
 use sigv_motion::MotionSpec;
@@ -29,7 +30,7 @@ use sigv_sys::notifications::{IncomingNotification, NotifyUrgency};
 const INBOX_W: u32 = 392;
 const ATMO_H: f32 = 192.0;
 const CAL_WEEK_H: f32 = 96.0;
-const CAL_MONTH_H: f32 = 240.0;
+const CAL_MONTH_H: f32 = 268.0;
 const FEED_HEADER_H: f32 = 60.0;
 const FEED_EMPTY_H: f32 = 42.0;
 const FEED_ITEM_H: f32 = 66.0;
@@ -46,6 +47,69 @@ const ICON_SUN_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="
 const ICON_MOON_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="#ffffff" stroke-width="1.5" stroke-linecap="square" stroke-linejoin="miter">
   <path d="M11.8 10.6 A4.6 4.6 0 1 1 6.4 3.2 A3.6 3.6 0 0 0 11.8 10.6 Z"/>
 </svg>"##;
+
+/// Live weather payload pushed by `helpers/weather_openmeteo.py` (`slot = "inbox.weather"`).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct WeatherData {
+    pub temp_c: f32,
+    pub cond: String,
+    pub low_c: f32,
+    pub high_c: f32,
+    pub sunrise: String,
+    pub sunset: String,
+    pub sunrise_min: u32,
+    pub sunset_min: u32,
+    pub hourly_norm: Vec<f32>,
+}
+
+impl Default for WeatherData {
+    fn default() -> Self {
+        Self {
+            temp_c: 14.0,
+            cond: "Clear".into(),
+            low_c: 11.0,
+            high_c: 18.0,
+            sunrise: "07:12".into(),
+            sunset: "17:48".into(),
+            sunrise_min: 7 * 60 + 12,
+            sunset_min: 17 * 60 + 48,
+            hourly_norm: vec![
+                0.22, 0.18, 0.16, 0.26, 0.44, 0.68, 0.86, 0.98, 0.82, 0.62, 0.42, 0.28,
+            ],
+        }
+    }
+}
+
+/// Scheduled calendar event pushed by `helpers/agenda_local.py` (`slot = "inbox.agenda"`).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct AgendaEvent {
+    pub id: String,
+    /// ISO date string `"YYYY-MM-DD"`.
+    pub date: String,
+    pub time: String,
+    pub title: String,
+    pub accent: String,
+}
+
+impl Default for AgendaEvent {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            date: String::new(),
+            time: "09:00".into(),
+            title: "Focus block".into(),
+            accent: "vivid".into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(default)]
+struct AgendaPayload {
+    events: Vec<AgendaEvent>,
+}
 
 #[derive(Debug, Clone)]
 pub struct ArchivedNotification {
@@ -114,6 +178,8 @@ pub struct InboxController {
     history: Vec<ArchivedNotification>,
     scroll_px: f32,
     output_logical_h: u32,
+    weather: Option<WeatherData>,
+    agenda: Vec<AgendaEvent>,
 }
 
 impl Default for InboxController {
@@ -131,6 +197,8 @@ impl Default for InboxController {
             history: Vec::new(),
             scroll_px: 0.0,
             output_logical_h: 900,
+            weather: None,
+            agenda: Vec::new(),
         }
     }
 }
@@ -327,6 +395,54 @@ impl InboxController {
 
     pub fn select_day(&mut self, day: u8) {
         self.selected_day = Some(u32::from(day));
+    }
+
+    /// Ingest live weather payload from `helpers/weather_openmeteo.py` (`slot = "inbox.weather"`).
+    pub fn update_weather(&mut self, raw: &serde_json::Value) -> bool {
+        let Ok(parsed) = serde_json::from_value::<WeatherData>(raw.clone()) else {
+            return false;
+        };
+        self.weather = Some(parsed);
+        true
+    }
+
+    /// Ingest live calendar events from `helpers/agenda_local.py` (`slot = "inbox.agenda"`).
+    pub fn update_agenda(&mut self, raw: &serde_json::Value) -> bool {
+        let Ok(parsed) = serde_json::from_value::<AgendaPayload>(raw.clone()) else {
+            return false;
+        };
+        self.agenda = parsed.events;
+        true
+    }
+
+    /// ISO `"YYYY-MM-DD"` date string for the currently selected calendar day (or today).
+    pub fn selected_iso_date(&self) -> String {
+        let today = Local::now().date_naive();
+        let (y, m) = add_months(today.year(), today.month(), self.month_offset);
+        let max_d = days_in_month(y, m);
+        let d = self
+            .selected_day
+            .unwrap_or_else(|| {
+                if self.month_offset == 0 {
+                    today.day()
+                } else {
+                    1
+                }
+            })
+            .clamp(1, max_d);
+        format!("{y:04}-{m:02}-{d:02}")
+    }
+
+    fn has_event_on(&self, year: i32, month: u32, day: u32) -> bool {
+        let key = format!("{year:04}-{month:02}-{day:02}");
+        self.agenda.iter().any(|ev| ev.date == key)
+    }
+
+    fn events_for_date(&self, iso_date: &str) -> Vec<&AgendaEvent> {
+        self.agenda
+            .iter()
+            .filter(|ev| ev.date == iso_date)
+            .collect()
     }
 
     fn cal_progress(&self, motion: MotionSpec, now: Instant) -> f32 {
@@ -582,17 +698,20 @@ impl InboxController {
         let today = now_local.date_naive();
         let hour = now_local.hour();
         let mins_of_day = hour * 60 + now_local.minute();
-        let sunrise_m = 7 * 60 + 12; // 07:12
-        let sunset_m = 17 * 60 + 48; // 17:48
+        let wx_live = self.weather.clone().unwrap_or_default();
+        let sunrise_m = wx_live.sunrise_min.clamp(180, 720);
+        let sunset_m = wx_live.sunset_min.clamp(sunrise_m + 60, 1380);
         let is_day = mins_of_day >= sunrise_m && mins_of_day <= sunset_m;
 
         let (card_h, cal_h) = self.compute_card_height(motion, now);
         let cal_t = self.cal_progress(motion, now);
 
-        // 1. Atmosphere Zone (1:1 Stage 2: Clock + Weather -> 12-Bar Temp Histogram ABOVE Solar Rail)
+        // 1. Atmosphere Zone (1:1 Stage 2: Clock + Live Weather -> 12-Bar Histogram ABOVE Solar Rail)
         let time_str = now_local.format("%H:%M").to_string();
         let date_str = now_local.format("%A, %b %d").to_string();
         let day_frac = (mins_of_day as f32 / 1440.0).clamp(0.02, 0.98);
+        let sr_frac = (sunrise_m as f32 / 1440.0).clamp(0.05, 0.48);
+        let ss_frac = (sunset_m as f32 / 1440.0).clamp(sr_frac + 0.08, 0.95);
         let sun_col = if is_day {
             tokens.sig_vivid
         } else {
@@ -600,13 +719,14 @@ impl InboxController {
         };
         let day_span_col = tokens.text_muted.with_alpha_f32(0.65);
         let tick_col = tokens.text_muted;
+        let daylight_mins = sunset_m.saturating_sub(sunrise_m);
         let solar_status = if is_day {
-            "Daylight 10h 36m".to_string()
+            format!("Daylight {}h {}m", daylight_mins / 60, daylight_mins % 60)
         } else if mins_of_day < sunrise_m {
             let rem = sunrise_m - mins_of_day;
             format!("Sunrise in {}h {}m", rem / 60, rem % 60)
         } else {
-            "Night · Clear Sky".to_string()
+            format!("Night · {}", wx_live.cond)
         };
 
         let solar_rail = canvas(Arc::new(
@@ -623,9 +743,9 @@ impl InboxController {
                     },
                     color: hair,
                 });
-                // Daylight span (07:12..17:48 -> 30%..74%) with 1x6px sunrise/sunset end ticks.
-                let sx0 = phys.x + ((phys.w as f32) * 0.30).round() as i32;
-                let sx1 = phys.x + ((phys.w as f32) * 0.74).round() as i32;
+                // Daylight span with 1x6px sunrise/sunset end ticks.
+                let sx0 = phys.x + ((phys.w as f32) * sr_frac).round() as i32;
+                let sx1 = phys.x + ((phys.w as f32) * ss_frac).round() as i32;
                 cmds.push(PaintCmd::SolidQuad {
                     rect: PhysicalRect {
                         x: sx0,
@@ -677,8 +797,29 @@ impl InboxController {
         let sig_v = tokens.sig_vivid;
         let sig_s = tokens.sig_secondary;
         let cur_bucket = ((hour / 2) as usize).min(11);
-        let temps: [f32; 12] = [0.22, 0.18, 0.16, 0.26, 0.44, 0.68, 0.86, 0.98, 0.82, 0.62, 0.42, 0.28];
-        let temp_val = (11.0 + temps[cur_bucket] * 7.0).round() as i32;
+        let mut temps: [f32; 12] = [0.22, 0.18, 0.16, 0.26, 0.44, 0.68, 0.86, 0.98, 0.82, 0.62, 0.42, 0.28];
+        if wx_live.hourly_norm.len() >= 12 {
+            for (dst, &src) in temps.iter_mut().zip(wx_live.hourly_norm.iter().take(12)) {
+                *dst = src.clamp(0.12, 1.0);
+            }
+        }
+        let temp_val = if self.weather.is_some() {
+            wx_live.temp_c.round() as i32
+        } else {
+            (11.0 + temps[cur_bucket] * 7.0).round() as i32
+        };
+        let wx_sub_label = format!(
+            "{} · {}° / {}°",
+            if is_day || self.weather.is_some() {
+                wx_live.cond.as_str()
+            } else {
+                "Clear Night"
+            },
+            wx_live.low_c.round() as i32,
+            wx_live.high_c.round() as i32,
+        );
+        let sr_label = format!("{} ↑", wx_live.sunrise);
+        let ss_label = format!("↓ {}", wx_live.sunset);
         let wx_bars = canvas(Arc::new(
             move |rect: LogicalRect, scale: f32, cmds: &mut Vec<PaintCmd>| {
                 let phys = rect.snap_physical(scale);
@@ -757,16 +898,7 @@ impl InboxController {
                                 tokens.text_primary,
                             ),
                         ]),
-                        text(
-                            if is_day {
-                                "Clear · 11° / 18°"
-                            } else {
-                                "Clear Night · 11° / 18°"
-                            },
-                            FontRole::Mono,
-                            10.0,
-                            sun_col,
-                        ),
+                        text(wx_sub_label, FontRole::Mono, 10.0, sun_col),
                     ]),
                 ]),
                 col().full_w().gap(10.0).children([
@@ -774,9 +906,9 @@ impl InboxController {
                     col().full_w().gap(4.0).children([
                         solar_rail,
                         row().full_w().justify_between().children([
-                            text("07:12 ↑", FontRole::Mono, 9.5, tokens.text_muted),
+                            text(sr_label, FontRole::Mono, 9.5, tokens.text_muted),
                             text(solar_status, FontRole::Mono, 9.5, tokens.text_muted),
-                            text("↓ 17:48", FontRole::Mono, 9.5, tokens.text_muted),
+                            text(ss_label, FontRole::Mono, 9.5, tokens.text_muted),
                         ]),
                     ]),
                 ]),
@@ -836,6 +968,7 @@ impl InboxController {
                 let d = monday + chrono::Duration::days(i);
                 let is_today = d == today;
                 let is_sel = !is_today && self.selected_day == Some(d.day());
+                let has_ev = self.has_event_on(d.year(), d.month(), d.day());
                 let bg = if is_today {
                     tokens.sig_vivid
                 } else if is_sel {
@@ -843,40 +976,45 @@ impl InboxController {
                 } else {
                     Rgba8::rgba(0, 0, 0, 0)
                 };
-                week_row = week_row.child(
-                    col()
-                        .grow(1.0)
-                        .py(6.0)
-                        .align_center()
-                        .gap(3.0)
-                        .bg(bg)
-                        .hover_bg(if is_today { bg } else { elev_sub })
-                        .id(WidgetId::InboxCalDay(d.day() as u8))
-                        .children([
-                            text(
-                                dow_labels[i as usize],
-                                FontRole::Mono,
-                                9.0,
-                                if is_today { tokens.on_vivid } else { tokens.text_muted },
-                            ),
-                            text(
-                                format!("{:02}", d.day()),
-                                if is_today || is_sel {
-                                    FontRole::SansMedium
-                                } else {
-                                    FontRole::SansRegular
-                                },
-                                12.5,
-                                if is_today {
-                                    tokens.on_vivid
-                                } else if is_sel {
-                                    tokens.text_primary
-                                } else {
-                                    tokens.text_secondary
-                                },
-                            ),
-                        ]),
-                );
+                let mut cell_col = col()
+                    .grow(1.0)
+                    .py(5.0)
+                    .align_center()
+                    .gap(2.0)
+                    .bg(bg)
+                    .hover_bg(if is_today { bg } else { elev_sub })
+                    .id(WidgetId::InboxCalDay(d.day() as u8))
+                    .children([
+                        text(
+                            dow_labels[i as usize],
+                            FontRole::Mono,
+                            9.0,
+                            if is_today { tokens.on_vivid } else { tokens.text_muted },
+                        ),
+                        text(
+                            format!("{:02}", d.day()),
+                            if is_today || is_sel {
+                                FontRole::SansMedium
+                            } else {
+                                FontRole::SansRegular
+                            },
+                            12.5,
+                            if is_today {
+                                tokens.on_vivid
+                            } else if is_sel {
+                                tokens.text_primary
+                            } else {
+                                tokens.text_secondary
+                            },
+                        ),
+                    ]);
+                if has_ev {
+                    cell_col = cell_col.child(square(
+                        3.0,
+                        if is_today { tokens.on_vivid } else { tokens.sig_secondary },
+                    ));
+                }
+                week_row = week_row.child(cell_col);
             }
             week_row
         } else {
@@ -899,6 +1037,7 @@ impl InboxController {
                         && view_month == today.month()
                         && day_num == today.day();
                     let is_sel = in_month && !is_today && self.selected_day == Some(day_num);
+                    let has_ev = in_month && self.has_event_on(view_year, view_month, day_num);
                     let bg = if is_today {
                         tokens.sig_vivid
                     } else if is_sel {
@@ -906,11 +1045,12 @@ impl InboxController {
                     } else {
                         Rgba8::rgba(0, 0, 0, 0)
                     };
-                    let mut cell = row()
+                    let mut cell = col()
                         .grow(1.0)
                         .h(26.0)
                         .align_center()
                         .justify_center()
+                        .gap(1.0)
                         .bg(bg)
                         .child(text(
                             format!("{day_num}"),
@@ -930,6 +1070,12 @@ impl InboxController {
                                 tokens.text_secondary
                             },
                         ));
+                    if has_ev {
+                        cell = cell.child(square(
+                            3.0,
+                            if is_today { tokens.on_vivid } else { tokens.sig_secondary },
+                        ));
+                    }
                     if in_month {
                         cell = cell
                             .hover_bg(if is_today { bg } else { elev_sub })
@@ -939,7 +1085,60 @@ impl InboxController {
                 }
                 grid = grid.child(wrow);
             }
-            grid
+
+            // Stage 2 `.cal-slot` live agenda summary for selected date + quick-add button.
+            let sel_iso = self.selected_iso_date();
+            let day_events = self.events_for_date(&sel_iso);
+            let mut ev_strip = row().grow(1.0).min_w(0.0).align_center().gap(10.0).clip();
+            if day_events.is_empty() {
+                ev_strip = ev_strip.child(text(
+                    format!("Free · no events on {sel_iso}"),
+                    FontRole::Mono,
+                    10.0,
+                    tokens.text_muted,
+                ));
+            } else {
+                for ev in day_events.iter().take(2) {
+                    let ev_col = match ev.accent.as_str() {
+                        "secondary" => tokens.sig_secondary,
+                        "tertiary" => tokens.sig_tertiary,
+                        _ => tokens.sig_vivid,
+                    };
+                    ev_strip = ev_strip.child(
+                        row().align_center().gap(5.0).children([
+                            square(4.0, ev_col),
+                            text(&ev.time, FontRole::Mono, 10.0, tokens.text_primary),
+                            text(
+                                truncate(&ev.title, 18),
+                                FontRole::SansRegular,
+                                10.5,
+                                tokens.text_secondary,
+                            ),
+                        ]),
+                    );
+                }
+            }
+            let cal_slot = row()
+                .full_w()
+                .h(26.0)
+                .border_top(1.0, hair)
+                .align_center()
+                .justify_between()
+                .gap(8.0)
+                .children([
+                    ev_strip,
+                    row()
+                        .w(20.0)
+                        .h(20.0)
+                        .align_center()
+                        .justify_center()
+                        .bg(elev_sub)
+                        .hover_bg(tint)
+                        .id(WidgetId::InboxCalAddQuick)
+                        .shrink(0.0)
+                        .child(text("+", FontRole::Mono, 12.0, tokens.text_primary)),
+                ]);
+            grid.gap(4.0).child(cal_slot)
         };
 
         let cal_zone = col()
@@ -1297,5 +1496,30 @@ mod tests {
         assert!(ctrl.tick(motion, t3 + Duration::from_millis(300)));
         assert_eq!(ctrl.history_count(), 0);
         assert!(!ctrl.is_animating(motion, t3 + Duration::from_millis(300)));
+    }
+
+    #[test]
+    fn ingests_live_weather_and_agenda_helper_payloads() {
+        let mut ctrl = InboxController::default();
+        assert!(ctrl.update_weather(&serde_json::json!({
+            "temp_c": 19.4,
+            "cond": "Partly Cloudy",
+            "low_c": 12.0,
+            "high_c": 22.0,
+            "sunrise": "06:45",
+            "sunset": "19:15",
+            "sunrise_min": 405,
+            "sunset_min": 1155,
+            "hourly_norm": [0.2, 0.2, 0.3, 0.4, 0.6, 0.8, 0.95, 1.0, 0.85, 0.7, 0.5, 0.3]
+        })));
+        assert_eq!(ctrl.weather.as_ref().expect("wx").cond, "Partly Cloudy");
+
+        let today_iso = ctrl.selected_iso_date();
+        assert!(ctrl.update_agenda(&serde_json::json!({
+            "events": [
+                {"id": "ev-1", "date": today_iso, "time": "14:00", "title": "SIGV Review", "accent": "vivid"}
+            ]
+        })));
+        assert_eq!(ctrl.events_for_date(&today_iso).len(), 1);
     }
 }

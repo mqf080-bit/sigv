@@ -445,6 +445,12 @@ pub struct DaemonMetrics {
     pub active_animations: u32,
     pub mapped_surfaces: Vec<String>,
     pub registered_helpers: Vec<String>,
+    #[serde(default)]
+    pub active_widgets: Vec<String>,
+    #[serde(default)]
+    pub helper_restarts: BTreeMap<String, u32>,
+    #[serde(default)]
+    pub circuit_broken_helpers: Vec<String>,
 }
 
 /// CLI -> Daemon JSON-Lines request.
@@ -485,6 +491,13 @@ pub enum CliRequest {
     },
     NotifyClear,
     SetHelperVisibility { id: String, visible: bool, occluded: bool },
+    HelperAction {
+        id: String,
+        action: String,
+        #[serde(default)]
+        arg: String,
+    },
+    HelperList,
     Reload,
     Shutdown,
 }
@@ -492,6 +505,7 @@ pub enum CliRequest {
 /// Daemon -> CLI JSON-Lines response.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
+#[allow(clippy::large_enum_variant)]
 pub enum CliResponse {
     Ok {
         message: String,

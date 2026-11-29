@@ -43,9 +43,12 @@ pub enum WidgetId {
     InboxCalToggle,
     InboxCalMonthNav(i8),
     InboxCalDay(u8),
+    InboxCalAddQuick,
     InboxClearAll,
     InboxItem(u32),
     InboxDismissItem(u32),
+    WidgetAction(String, String),
+    WidgetClose(String),
     Custom(String),
 }
 

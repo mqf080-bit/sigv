@@ -186,7 +186,28 @@ impl Default for MotionConfig {
     }
 }
 
+fn default_widget_anchor() -> String {
+    "bottom-left".into()
+}
+
+fn default_widget_margin() -> [i32; 4] {
+    [20, 20, 56, 20]
+}
+
+fn default_widget_width() -> u32 {
+    312
+}
+
+fn default_widget_height() -> u32 {
+    126
+}
+
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct StandaloneWidgetConfig {
     pub id: String,
     pub enabled: bool,
@@ -194,6 +215,31 @@ pub struct StandaloneWidgetConfig {
     pub provider: String,
     pub script: Option<String>,
     pub occluded_auto_sleep: bool,
+    #[serde(default = "default_widget_anchor")]
+    pub anchor: String,
+    #[serde(default = "default_widget_margin")]
+    pub margin: [i32; 4],
+    #[serde(default = "default_widget_width")]
+    pub width: u32,
+    #[serde(default = "default_widget_height")]
+    pub height: u32,
+}
+
+impl Default for StandaloneWidgetConfig {
+    fn default() -> Self {
+        Self {
+            id: "custom".into(),
+            enabled: false,
+            layer: "bottom".into(),
+            provider: "custom".into(),
+            script: None,
+            occluded_auto_sleep: true,
+            anchor: default_widget_anchor(),
+            margin: default_widget_margin(),
+            width: default_widget_width(),
+            height: default_widget_height(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -201,8 +247,13 @@ pub struct StandaloneWidgetConfig {
 pub struct WidgetsConfig {
     pub python_bin: PathBuf,
     pub helpers_dir: PathBuf,
+    #[serde(default = "default_true")]
+    pub auto_start_helpers: bool,
     pub occluded_auto_sleep: bool,
     pub max_restart_attempts: u32,
+    pub weather_city: String,
+    pub weather_lat: f64,
+    pub weather_lon: f64,
     pub panel_slots: Vec<String>,
     pub standalone: Vec<StandaloneWidgetConfig>,
 }
@@ -212,8 +263,12 @@ impl Default for WidgetsConfig {
         Self {
             python_bin: PathBuf::from("helpers/.venv/bin/python"),
             helpers_dir: PathBuf::from("helpers"),
+            auto_start_helpers: true,
             occluded_auto_sleep: true,
             max_restart_attempts: 5,
+            weather_city: "Local".into(),
+            weather_lat: 52.52,
+            weather_lon: 13.405,
             panel_slots: vec!["inbox.weather".into(), "inbox.agenda".into()],
             standalone: Vec::new(),
         }

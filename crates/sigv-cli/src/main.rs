@@ -70,6 +70,11 @@ enum Command {
         #[arg(long)]
         occluded: bool,
     },
+    /// Send an interactive action or inspect connected Python helpers.
+    Helper {
+        #[command(subcommand)]
+        action: HelperAction,
+    },
     /// Reload SIGV configuration files.
     Reload,
     /// Gracefully stop sigv-daemon.
@@ -149,6 +154,19 @@ enum NotifyAction {
     },
     /// Clear all active notification cards.
     Clear,
+}
+
+#[derive(Debug, Subcommand)]
+enum HelperAction {
+    /// List connected Python helpers, active widgets, and restart telemetry.
+    List,
+    /// Send an interactive action event to a connected Python helper.
+    Action {
+        id: String,
+        action: String,
+        #[arg(default_value = "")]
+        arg: String,
+    },
 }
 
 fn send_request(sock: &Path, req: &CliRequest) -> Result<CliResponse, String> {
@@ -375,6 +393,10 @@ fn main() {
             id,
             visible,
             occluded,
+        },
+        Command::Helper { action } => match action {
+            HelperAction::List => CliRequest::HelperList,
+            HelperAction::Action { id, action, arg } => CliRequest::HelperAction { id, action, arg },
         },
         Command::Reload => CliRequest::Reload,
         Command::Shutdown => CliRequest::Shutdown,
