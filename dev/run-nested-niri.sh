@@ -29,11 +29,11 @@ for arg in "$@"; do
 done
 
 if [[ "$DO_BUILD" == "1" ]]; then
-    echo "[sigv-dev] building sigv-daemon & sigv-cli ($BUILD_PROFILE)..."
+    echo "[sigv-dev] building sigv-daemon, sigv-cli & sigv-settings ($BUILD_PROFILE)..."
     if [[ "$BUILD_PROFILE" == "release" ]]; then
-        (cd "$REPO_ROOT" && cargo build --release -p sigv-daemon -p sigv-cli)
+        (cd "$REPO_ROOT" && cargo build --release -p sigv-daemon -p sigv-cli -p sigv-settings)
     else
-        (cd "$REPO_ROOT" && cargo build -p sigv-daemon -p sigv-cli)
+        (cd "$REPO_ROOT" && cargo build -p sigv-daemon -p sigv-cli -p sigv-settings)
     fi
 fi
 
@@ -66,6 +66,7 @@ export SIGV_RUNTIME_DIR="$SANDBOX_ROOT/runtime"
 export SIGV_ISOLATED=1
 export SIGV_DAEMON_BIN="$REPO_ROOT/target/$BUILD_PROFILE/sigv-daemon"
 export SIGV_BIN="$REPO_ROOT/target/$BUILD_PROFILE/sigv"
+export SIGV_SETTINGS_BIN="$REPO_ROOT/target/$BUILD_PROFILE/sigv-settings"
 
 echo "[sigv-dev] launching nested niri 26.04 (Mod = Alt, Alt+Shift+E to exit)..."
 echo "[sigv-dev] sandbox: $SANDBOX_ROOT (host KDE & xdg-desktop-portal-kde untouched)"

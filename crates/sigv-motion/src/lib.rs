@@ -138,6 +138,15 @@ impl MotionPersonality {
             Self::ZeroMotion => "zero",
         }
     }
+
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            Self::SigvExpo => "SIGV Expo",
+            Self::TacticalSnap => "Tactical Snap",
+            Self::SculpturalGlide => "Sculptural Glide",
+            Self::ZeroMotion => "Zero Motion",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]

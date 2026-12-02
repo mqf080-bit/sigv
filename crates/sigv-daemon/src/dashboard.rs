@@ -1270,14 +1270,30 @@ impl DashboardController {
             list = list.child(r);
         }
 
-        let daylight_min = wx.sunset_min.saturating_sub(wx.sunrise_min);
-        let solar_txt = format!(
-            "{} ↑ · {}H {:02}M · ↓ {}",
-            wx.sunrise,
-            daylight_min / 60,
-            daylight_min % 60,
-            wx.sunset
-        );
+        let now_dt = chrono::Local::now();
+        let now_min = now_dt.hour() * 60 + now_dt.minute();
+        let sr = wx.sunrise_min.min(1380);
+        let ss = wx.sunset_min.max(sr + 60).min(1439);
+        let is_day = now_min >= sr && now_min < ss;
+        let solar_txt = if is_day {
+            let daylight_min = ss.saturating_sub(sr);
+            format!(
+                "{} ↑ · SOLAR {}H {:02}M · ↓ {}",
+                wx.sunrise,
+                daylight_min / 60,
+                daylight_min % 60,
+                wx.sunset
+            )
+        } else {
+            let night_min = (1440 - ss) + sr;
+            format!(
+                "↓ {} · NIGHT {}H {:02}M · {} ↑",
+                wx.sunset,
+                night_min / 60,
+                night_min % 60,
+                wx.sunrise
+            )
+        };
 
         let open_cal_btn = row()
             .h(24.0)

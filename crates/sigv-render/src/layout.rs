@@ -873,19 +873,27 @@ fn build_taffy_recursive(
 /// Returns `true` when `wid` should animate with locked `Concept 03 · Offset Wireframe Snap`.
 /// Non-button containers (sliders, module hover zones, full-width rows, tabs) opt out cleanly.
 pub fn supports_concept3_snap(wid: &WidgetId) -> bool {
-    !matches!(
-        wid,
+    match wid {
         WidgetId::ControlSlider(_)
-            | WidgetId::MediaSeek
-            | WidgetId::WidgetMediaSeek
-            | WidgetId::WorkspaceRail
-            | WidgetId::NotifyCard(_)
-            | WidgetId::DashboardModule(_)
-            | WidgetId::DashboardDismiss
-            | WidgetId::LauncherTab(_)
-            | WidgetId::LauncherItem(_)
-            | WidgetId::LockCanvas
-    )
+        | WidgetId::MediaSeek
+        | WidgetId::WidgetMediaSeek
+        | WidgetId::WorkspaceRail
+        | WidgetId::NotifyCard(_)
+        | WidgetId::DashboardModule(_)
+        | WidgetId::DashboardDismiss
+        | WidgetId::LauncherTab(_)
+        | WidgetId::LauncherItem(_)
+        | WidgetId::LockCanvas => false,
+        WidgetId::Custom(name)
+            if name.starts_with("fader:")
+                || name.starts_with("nav:")
+                || name.starts_with("search:")
+                || name.starts_with("scroll:") =>
+        {
+            false
+        }
+        _ => true,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

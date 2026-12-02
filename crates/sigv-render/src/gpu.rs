@@ -161,11 +161,14 @@ impl GpuContext {
             caps.alpha_modes[0]
         };
 
+        let present_mode = select_present_mode(&caps.present_modes);
+
         let ctx = Self::from_parts(instance, adapter, device, queue, surface_format);
         let gpu_surface = GpuSurface {
             surface: wgpu_surface,
             format: surface_format,
             alpha_mode,
+            present_mode,
             width: 0,
             height: 0,
         };
@@ -495,10 +498,12 @@ impl GpuContext {
         } else {
             caps.alpha_modes[0]
         };
+        let present_mode = select_present_mode(&caps.present_modes);
         Ok(GpuSurface {
             surface,
             format: self.surface_format,
             alpha_mode,
+            present_mode,
             width: 0,
             height: 0,
         })
@@ -1288,11 +1293,29 @@ impl GpuContext {
     }
 }
 
+/// Prefer non-blocking Wayland presentation (`Mailbox` > `Immediate` > `FifoRelaxed` > `Fifo`)
+/// because SIGV already paces all animations strictly with `wl_surface.frame()` callbacks, and
+/// `PresentMode::Fifo` on occluded or multi-surface layer-shell swapchains stalls `get_current_texture`.
+fn select_present_mode(modes: &[wgpu::PresentMode]) -> wgpu::PresentMode {
+    for preferred in [
+        wgpu::PresentMode::Mailbox,
+        wgpu::PresentMode::Immediate,
+        wgpu::PresentMode::FifoRelaxed,
+        wgpu::PresentMode::Fifo,
+    ] {
+        if modes.contains(&preferred) {
+            return preferred;
+        }
+    }
+    wgpu::PresentMode::Fifo
+}
+
 /// Per-layer-surface `wgpu` swapchain wrapper (lazily created and destroyed on unmap).
 pub struct GpuSurface {
     surface: wgpu::Surface<'static>,
     format: wgpu::TextureFormat,
     alpha_mode: wgpu::CompositeAlphaMode,
+    present_mode: wgpu::PresentMode,
     width: u32,
     height: u32,
 }
@@ -1314,8 +1337,8 @@ impl GpuSurface {
             color_space: wgpu::SurfaceColorSpace::Auto,
             width,
             height,
-            present_mode: wgpu::PresentMode::Fifo,
-            desired_maximum_frame_latency: 1,
+            present_mode: self.present_mode,
+            desired_maximum_frame_latency: 2,
             alpha_mode: self.alpha_mode,
             view_formats: vec![],
         };

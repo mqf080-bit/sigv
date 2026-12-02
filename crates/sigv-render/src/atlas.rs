@@ -166,6 +166,17 @@ impl DisplayFontPreset {
         }
     }
 
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            Self::EditorialSerif => "Editorial Serif",
+            Self::ArchitecturalSerif => "Architectural Serif",
+            Self::SwissExtraLight => "Swiss ExtraLight",
+            Self::IndustrialCondensed => "Industrial Condensed",
+            Self::PrecisionMono => "Precision Mono",
+            Self::GeometricNeoTech => "Geometric Neo-Tech",
+        }
+    }
+
     pub const fn font_role(self) -> FontRole {
         match self {
             Self::EditorialSerif => FontRole::DisplayEditorialSerif,

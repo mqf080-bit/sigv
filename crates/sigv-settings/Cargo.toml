@@ -8,8 +8,11 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+clap.workspace = true
+serde_json.workspace = true
 sigv-chroma.workspace = true
 sigv-config.workspace = true
 sigv-ipc.workspace = true
 sigv-motion.workspace = true
+sigv-render.workspace = true
 sigv-sys.workspace = true

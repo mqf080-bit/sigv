@@ -901,7 +901,29 @@ fn occluded_sleep_badge(tertiary: Rgba8) -> Element {
         ])
 }
 
-/* ---------------------------------------------------------------- W1: Poster Clock & Solar */
+/// Compute diurnal phase `(is_day, phase_progress)` from minutes-of-day (`0..1440`).
+///
+/// - Daytime (`sunrise <= now < sunset`): returns `(true, progress along sunrise -> sunset)`.
+/// - Nighttime (`now >= sunset || now < sunrise`): returns `(false, progress along sunset -> next sunrise)`.
+fn diurnal_phase(now_min: u32, sunrise_min: u32, sunset_min: u32) -> (bool, f32) {
+    let sr = sunrise_min.min(1380);
+    let ss = sunset_min.max(sr + 60).min(1439);
+    if now_min >= sr && now_min < ss {
+        let frac = ((now_min - sr) as f32 / (ss - sr).max(1) as f32).clamp(0.0, 1.0);
+        (true, frac)
+    } else {
+        let night_total = (1440 - ss) + sr;
+        let night_elapsed = if now_min >= ss {
+            now_min - ss
+        } else {
+            (1440 - ss) + now_min
+        };
+        let frac = (night_elapsed as f32 / night_total.max(1) as f32).clamp(0.0, 1.0);
+        (false, frac)
+    }
+}
+
+/* ---------------------------------------------------------------- W1: Poster Clock & Solar/Night */
 
 fn build_poster_clock_widget(
     ctx: &WidgetRenderContext<'_>,
@@ -938,15 +960,25 @@ fn build_poster_clock_widget(
     };
     let date_str = format!("{weekday}, {month} {:02}", now_dt.day());
     let preset = DisplayFontPreset::parse_id(&ctx.config.theme.display_font);
+    let now_min = now_dt.hour() * 60 + now_dt.minute();
+    let (is_day, phase_frac) =
+        diurnal_phase(now_min, ctx.weather.sunrise_min, ctx.weather.sunset_min);
+
+    let kicker = if is_day {
+        "LOCAL TIME // SOLAR"
+    } else {
+        "LOCAL TIME // NIGHT"
+    };
+    let phase_accent = if is_day { pal.accent } else { pal.secondary };
 
     let mut head = row().full_w().align_center().gap(8.0).children([
-        text("LOCAL TIME // SOLAR", FontRole::Mono, 9.5, pal.ink_muted),
+        text(kicker, FontRole::Mono, 9.5, pal.ink_muted),
         spacer(),
     ]);
     if occluded {
         head = head.child(occluded_sleep_badge(pal.tertiary));
     }
-    head = head.child(crosshair_7px(pal.accent.with_alpha_f32(0.78)));
+    head = head.child(crosshair_7px(phase_accent.with_alpha_f32(0.78)));
 
     let clock_sz = if compact { 58.0 } else { 68.0 };
     let clock_el = text_lh(
@@ -969,19 +1001,9 @@ fn build_poster_clock_widget(
             text_lh(temp_str, FontRole::SansLight, 23.0, 24.0, pal.ink),
         ]);
 
-    // Solar daylight progress along sunrise -> sunset rail
-    let now_min = now_dt.hour() * 60 + now_dt.minute();
-    let sr = ctx.weather.sunrise_min;
-    let ss = ctx.weather.sunset_min.max(sr + 60);
-    let solar_frac = if now_min <= sr {
-        0.0
-    } else if now_min >= ss {
-        1.0
-    } else {
-        (now_min - sr) as f32 / (ss - sr) as f32
-    };
+    // Diurnal progress rail: sunrise -> sunset during SOLAR day, sunset -> sunrise during NIGHT.
     let track_col = pal.ink.with_alpha_f32(0.28);
-    let accent_col = pal.accent;
+    let bg_notch = pal.bg.with_alpha_f32(0.92);
     let solar_rail = canvas(Arc::new(move |rect, scale, cmds| {
         let phys = rect.snap_physical(scale);
         let t1 = snap_hairline_px(1.0, scale);
@@ -996,7 +1018,7 @@ fn build_poster_clock_widget(
             },
             color: track_col,
         });
-        let fw = ((phys.w as f32) * solar_frac).round() as i32;
+        let fw = ((phys.w as f32) * phase_frac).round() as i32;
         if fw > 0 {
             cmds.push(PaintCmd::SolidQuad {
                 rect: PhysicalRect {
@@ -1005,39 +1027,54 @@ fn build_poster_clock_widget(
                     w: fw,
                     h: t2,
                 },
-                color: accent_col,
+                color: phase_accent,
             });
         }
         let sq = ((6.0 * scale).round() as i32).max(4);
         let sx = (phys.x + fw - sq / 2).clamp(phys.x, (phys.x + phys.w - sq).max(phys.x));
+        let sy = cy - sq / 2;
         cmds.push(PaintCmd::SolidQuad {
             rect: PhysicalRect {
                 x: sx,
-                y: cy - sq / 2,
+                y: sy,
                 w: sq,
                 h: sq,
             },
-            color: accent_col,
+            color: phase_accent,
         });
+        // During NIGHT phase, carve a crisp 0px inner lunar notch inside the marker square.
+        if !is_day && sq >= 5 {
+            let inner = (sq - 2 * t1).max(2);
+            cmds.push(PaintCmd::SolidQuad {
+                rect: PhysicalRect {
+                    x: sx + sq - inner - t1,
+                    y: sy + t1,
+                    w: inner,
+                    h: inner,
+                },
+                color: bg_notch,
+            });
+        }
     }))
     .full_w()
     .h(10.0)
     .shrink(0.0);
 
-    let solar_labels = row().full_w().align_center().children([
-        text(
+    let (left_lbl, right_lbl) = if is_day {
+        (
             format!("{} ↑", ctx.weather.sunrise),
-            FontRole::Mono,
-            9.5,
-            pal.ink_muted,
-        ),
-        spacer(),
-        text(
             format!("↓ {}", ctx.weather.sunset),
-            FontRole::Mono,
-            9.5,
-            pal.ink_muted,
-        ),
+        )
+    } else {
+        (
+            format!("↓ {}", ctx.weather.sunset),
+            format!("{} ↑", ctx.weather.sunrise),
+        )
+    };
+    let solar_labels = row().full_w().align_center().children([
+        text(left_lbl, FontRole::Mono, 9.5, pal.ink_muted),
+        spacer(),
+        text(right_lbl, FontRole::Mono, 9.5, pal.ink_muted),
     ]);
 
     let solar_block = col()
@@ -1670,5 +1707,13 @@ mod tests {
             assert!(host.build_element("agenda", &ctx, 304.0, 218.0).is_some());
             assert!(host.build_element("media", &ctx, 304.0, 276.0).is_some());
         }
+
+        // Verify diurnal SOLAR vs NIGHT phase computation across midday, evening, and pre-dawn.
+        let (day_mid, day_frac) = diurnal_phase(12 * 60 + 30, 7 * 60 + 12, 17 * 60 + 48);
+        assert!(day_mid && (day_frac - 0.5).abs() < 0.05);
+        let (eve_day, eve_frac) = diurnal_phase(19 * 60 + 22, 7 * 60 + 12, 17 * 60 + 48);
+        assert!(!eve_day && eve_frac > 0.05 && eve_frac < 0.25);
+        let (dawn_day, dawn_frac) = diurnal_phase(5 * 60, 7 * 60 + 12, 17 * 60 + 48);
+        assert!(!dawn_day && dawn_frac > 0.75 && dawn_frac < 0.95);
     }
 }

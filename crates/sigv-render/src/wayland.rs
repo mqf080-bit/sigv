@@ -369,6 +369,11 @@ pub trait ShellApp {
     fn on_ime_done(&mut self, pending: PendingImeUpdate) -> bool;
     fn on_tick_or_wake(&mut self) -> bool;
     fn secs_until_next_clock_tick(&self) -> u64;
+    /// Monotonic epoch bumped whenever global theme/config/widget-style changes, allowing
+    /// resting occluded `Layer::Bottom` widgets to stay completely asleep across unrelated wakeups.
+    fn theme_epoch(&self) -> u64 {
+        0
+    }
 
     /// Return `true` while `sigv-lock` should hold an active `ext-session-lock-v1` session.
     fn lock_requested(&self) -> bool {
@@ -480,6 +485,7 @@ struct OverlaySurface {
     last_ime_rect: Option<(i32, i32, i32, i32)>,
     last_applied_blur: Option<Vec<(i32, i32, i32, i32)>>,
     last_applied_input: Option<Vec<(i32, i32, i32, i32)>>,
+    last_theme_epoch: u64,
 }
 
 impl Drop for OverlaySurface {
@@ -1436,6 +1442,7 @@ impl HostState {
         }
 
         // Sync lazy transient overlays (create on demand, destroy immediately when absent).
+        let cur_theme_epoch = self.app.theme_epoch();
         let desired_list = self.app.desired_overlays(now);
         let desired_ids: Vec<SurfaceId> = desired_list.iter().map(|s| s.id.clone()).collect();
         self.overlays.retain(|id, _| desired_ids.contains(id));
@@ -1452,9 +1459,14 @@ impl HostState {
                     || ov.spec.input_rects != spec.input_rects;
                 let transform_changed = ov.spec.transform != spec.transform;
                 let ime_changed = ov.spec.ime_cursor_rect != spec.ime_cursor_rect;
+                let theme_changed = ov.last_theme_epoch != cur_theme_epoch;
                 // Ensure the exact final resting frame of any relayout animation (e.g. inbox
                 // calendar collapse or item dismiss) is ALWAYS laid out before going Zero-Idle.
                 let anim_settled = ov.spec.relayout_while_animating && !spec.animating;
+                let occluded_bottom_sleep = spec.layer == OverlayLayer::Bottom
+                    && spec.transform.opacity < 0.95
+                    && !spec.animating
+                    && ov.last_scene.is_some();
                 ov.spec = spec;
                 if geom_changed {
                     ov.layer.set_anchor(ov.spec.anchor.to_wlr());
@@ -1481,10 +1493,12 @@ impl HostState {
                     || blur_changed
                     || ime_changed
                     || anim_settled
-                    || self.overlays_dirty
+                    || theme_changed
+                    || (self.overlays_dirty && !occluded_bottom_sleep)
                 {
                     ov.layout_dirty = true;
                     ov.paint_dirty = true;
+                    ov.last_theme_epoch = cur_theme_epoch;
                 } else if transform_changed {
                     ov.paint_dirty = true;
                 }
@@ -1553,6 +1567,7 @@ impl HostState {
                     last_ime_rect: None,
                     last_applied_blur: None,
                     last_applied_input: None,
+                    last_theme_epoch: cur_theme_epoch,
                     spec: spec.clone(),
                 };
                 self.overlays.insert(spec.id, ov);
@@ -1583,11 +1598,20 @@ impl HostState {
                 st.deadline_token = None;
                 let now = Instant::now();
                 if st.app.tick(now) {
-                    st.dirty = true;
-                    st.overlays_dirty = true;
-                    st.lock_dirty = true;
-                } else if st.active_lock.is_some() {
-                    st.lock_dirty = true;
+                    if st.active_lock.is_some() {
+                        st.lock_dirty = true;
+                    } else {
+                        st.dirty = true;
+                        // Deadline ticks (e.g. Control 1Hz telemetry, OSD auto-hide, Notify fade)
+                        // only need to repaint non-Bottom active overlays or animating widgets;
+                        // never wake up resting/occluded Layer::Bottom desktop widgets.
+                        for ov in st.overlays.values_mut() {
+                            if ov.spec.layer != OverlayLayer::Bottom || ov.spec.animating {
+                                ov.layout_dirty = true;
+                                ov.paint_dirty = true;
+                            }
+                        }
+                    }
                 }
                 st.sync_all_surfaces(&qh_dl, now);
                 TimeoutAction::Drop
@@ -1821,6 +1845,12 @@ impl HostState {
         if self.app.on_key(&sid, key_ev) {
             if sid == SurfaceId::Lock && self.active_lock.is_some() {
                 self.lock_dirty = true;
+            } else if let Some(ov) = self.overlays.get_mut(&sid) {
+                ov.layout_dirty = true;
+                ov.paint_dirty = true;
+                // Only refresh the bar if the key action could alter workspace/bar state,
+                // never wake resting Layer::Bottom widgets on every Launcher keystroke.
+                self.dirty = true;
             } else {
                 self.dirty = true;
                 self.overlays_dirty = true;
@@ -2097,9 +2127,19 @@ impl CompositorHandler for HostState {
             ov.paint_dirty = true;
         }
         if self.app.tick(now) {
-            self.dirty = true;
-            self.overlays_dirty = true;
-            self.lock_dirty = true;
+            if self.active_lock.is_some() {
+                self.lock_dirty = true;
+            } else {
+                if self.app.bar_is_animating() {
+                    self.dirty = true;
+                }
+                for ov in self.overlays.values_mut() {
+                    if ov.spec.layer != OverlayLayer::Bottom || ov.spec.animating {
+                        ov.layout_dirty = true;
+                        ov.paint_dirty = true;
+                    }
+                }
+            }
         }
         self.sync_all_surfaces(qh, now);
     }
@@ -2512,12 +2552,15 @@ impl PointerHandler for HostState {
                     {
                         let frac = ((x - drag_rect.x) / drag_rect.w.max(1.0)).clamp(0.0, 1.0);
                         if self.app.on_interaction(ShellInteraction::Drag {
-                            surface: sid,
+                            surface: sid.clone(),
                             widget: drag_wid,
                             fraction_x: frac,
                         }) {
                             self.dirty = true;
-                            self.overlays_dirty = true;
+                            if let Some(ov) = self.overlays.get_mut(&sid) {
+                                ov.layout_dirty = true;
+                                ov.paint_dirty = true;
+                            }
                             needs_sync = true;
                         }
                         continue;
@@ -2609,12 +2652,15 @@ impl PointerHandler for HostState {
                             let frac = ((x - rect.x) / rect.w.max(1.0)).clamp(0.0, 1.0);
                             self.active_drag = Some((sid.clone(), widget.clone(), rect));
                             if self.app.on_interaction(ShellInteraction::Drag {
-                                surface: sid,
+                                surface: sid.clone(),
                                 widget,
                                 fraction_x: frac,
                             }) {
                                 self.dirty = true;
-                                self.overlays_dirty = true;
+                                if let Some(ov) = self.overlays.get_mut(&sid) {
+                                    ov.layout_dirty = true;
+                                    ov.paint_dirty = true;
+                                }
                                 needs_sync = true;
                             }
                         } else {
@@ -2678,12 +2724,15 @@ impl PointerHandler for HostState {
                         )
                         .map(|(w, _)| w);
                         if self.app.on_interaction(ShellInteraction::Scroll {
-                            surface: sid,
+                            surface: sid.clone(),
                             target,
                             delta_y: delta,
                         }) {
                             self.dirty = true;
-                            self.overlays_dirty = true;
+                            if let Some(ov) = self.overlays.get_mut(&sid) {
+                                ov.layout_dirty = true;
+                                ov.paint_dirty = true;
+                            }
                             needs_sync = true;
                         }
                     }

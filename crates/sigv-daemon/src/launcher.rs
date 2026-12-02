@@ -1829,6 +1829,29 @@ pub fn spawn_detached_exec(raw_exec: &str) {
     if cleaned.is_empty() {
         return;
     }
+
+    // Resolve sibling `sigv-settings` binary (or `$SIGV_SETTINGS_BIN`) so both dev builds
+    // under `target/` and installed `/usr/bin/sigv-settings` launch identically.
+    if cleaned[0] == "sigv-settings" {
+        let bin = std::env::var_os("SIGV_SETTINGS_BIN")
+            .map(PathBuf::from)
+            .filter(|p| p.exists())
+            .or_else(|| {
+                std::env::current_exe()
+                    .ok()
+                    .and_then(|exe| exe.parent().map(|d| d.join("sigv-settings")))
+                    .filter(|p| p.exists())
+            })
+            .unwrap_or_else(|| PathBuf::from("sigv-settings"));
+        let _ = Command::new(bin)
+            .args(&cleaned[1..])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
+        return;
+    }
+
     let cmd_str = cleaned.join(" ");
     let _ = Command::new("sh")
         .arg("-c")
@@ -2205,6 +2228,18 @@ fn build_pinned_launch(
 
 fn builtin_commands() -> Vec<LauncherEntry> {
     vec![
+        LauncherEntry {
+            badge: ">".into(),
+            icon: None,
+            icon_candidates: Vec::new(),
+            icon_resolved: true,
+            title: "Open SIGV Settings v2".into(),
+            subtitle: "sigv-settings · 11-Domain Architectural Control Center".into(),
+            ws_tag: None,
+            keycap: Some("Mod+I".into()),
+            action: LauncherAction::SpawnDesktop("sigv-settings".into()),
+            ctrl_action: None,
+        },
         LauncherEntry {
             badge: ">".into(),
             icon: None,
@@ -2624,8 +2659,8 @@ mod tests {
         lc.open(&comp, motion, now);
         lc.set_tab(LauncherMode::Commands as u8, &comp, motion, now);
 
-        // Built-in commands list has 11 entries, viewport displays 5 rows.
-        assert_eq!(lc.cached_entries.len(), 11);
+        // Built-in commands list has 12 entries, viewport displays 5 rows.
+        assert_eq!(lc.cached_entries.len(), 12);
         assert_eq!(lc.visible_rows(), 5);
         assert_eq!(lc.selected, 0);
         assert_eq!(lc.scroll_offset, 0);

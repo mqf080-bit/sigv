@@ -126,6 +126,7 @@ struct DaemonState {
     config: SigvConfig,
     cached_extraction: Option<(PathBuf, ChromaTuning, ExtractionResult)>,
     tokens: PolarityTokens,
+    theme_epoch: u64,
     ready_wallpaper: Option<ReadyWallpaper>,
     lock_wallpaper_rgba: Option<(String, u32, u32, Arc<Vec<u8>>)>,
     wallpaper_viewport_phys: Option<(u32, u32)>,
@@ -461,6 +462,7 @@ impl DaemonState {
 
     fn sync_theme_and_wallpaper(&mut self) {
         self.tokens = resolve_tokens_cached(&self.config, self.cached_extraction.as_ref());
+        self.theme_epoch = self.theme_epoch.wrapping_add(1);
 
         let Some(wall_path) = self.config.theme.wallpaper.clone() else {
             self.ready_wallpaper = None;
@@ -826,6 +828,7 @@ fn spawn_wallpaper_worker(
                         guard.cached_extraction = Some((job.path.clone(), job.tuning, ext));
                         guard.tokens =
                             resolve_tokens_cached(&guard.config, guard.cached_extraction.as_ref());
+                        guard.theme_epoch = guard.theme_epoch.wrapping_add(1);
                     }
                     if let Some(rw) = ready_wall {
                         guard.ready_wallpaper = Some(rw);
@@ -1627,6 +1630,10 @@ impl ShellApp for DaemonShellApp {
         u64::from(60_u32.saturating_sub(sec)).max(1)
     }
 
+    fn theme_epoch(&self) -> u64 {
+        self.state.lock().map_or(0, |g| g.theme_epoch)
+    }
+
     fn lock_requested(&self) -> bool {
         self.state
             .lock()
@@ -2390,6 +2397,7 @@ fn main() {
         config,
         cached_extraction: None,
         tokens: initial_tokens,
+        theme_epoch: 1,
         ready_wallpaper: None,
         lock_wallpaper_rgba: None,
         wallpaper_viewport_phys: None,

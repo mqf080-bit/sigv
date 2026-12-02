@@ -427,6 +427,9 @@ impl SigvConfig {
         })?;
         let encoded = toml::to_string_pretty(value)?;
         let target = dir.join(file);
+        if fs::read_to_string(&target).ok().as_deref() == Some(encoded.as_str()) {
+            return Ok(());
+        }
         let tmp = dir.join(format!(".{file}.tmp"));
         fs::write(&tmp, encoded).map_err(|source| ConfigError::Io {
             path: tmp.clone(),

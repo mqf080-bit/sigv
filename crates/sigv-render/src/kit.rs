@@ -371,7 +371,7 @@ pub fn hairline_row(
     control: Element,
     v2: &V2Tokens,
 ) -> Element {
-    let mut labels = col().grow(1.0).gap(2.0).child(text(
+    let mut labels = col().grow(1.0).min_w(0.0).gap(2.0).child(text(
         title,
         FontRole::SansRegular,
         13.0,
@@ -446,13 +446,13 @@ pub fn seg_rail(items: &[(&str, bool, WidgetId)], v2: &V2Tokens) -> Element {
         let fg = if active { v2.on_vivid } else { v2.text_secondary };
         let mut btn = row()
             .h(26.0)
-            .px(10.0)
+            .px(9.0)
             .align_center()
             .justify_center()
             .bg(bg)
             .hover_bg(if active { v2.sig_vivid } else { v2.tint })
             .id(wid.clone())
-            .child(text(label, FontRole::Mono, 10.5, fg));
+            .child(text(label, FontRole::Mono, 10.5, fg).shrink(0.0));
         if idx > 0 {
             btn = btn.border_left(1.0, v2.hair_soft);
         }
