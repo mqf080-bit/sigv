@@ -472,8 +472,15 @@ pub enum CliRequest {
         scheme: Option<String>,
         #[serde(default)]
         wallpaper: Option<String>,
+        #[serde(default)]
+        grain: Option<String>,
+        #[serde(default)]
+        display_font: Option<String>,
     },
     SetBarEdge { edge: String },
+    SetBarForm { form: String },
+    SetBarBridge { value: String },
+    Lock,
     ShowOsd {
         kind: String,
         value: u32,

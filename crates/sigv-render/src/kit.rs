@@ -256,21 +256,37 @@ pub fn push_dot_grid_16(cmds: &mut Vec<PaintCmd>, rect: LogicalRect, scale: f32,
 
 /* ---------------------------------------------------------------- Surface Frame & Marks */
 
-/// Base SIGV v2.0 surface container pre-equipped with material background, `1px --outline`,
-/// cached `128x128` mineral film grain, and diagonal corner micro-ticks (`4px` standard / `5px` launcher).
-pub fn surface_frame(v2: &V2Tokens, corner_tick_px: f32) -> Element {
+/// Apply standard SIGV v2.0 surface chrome onto any container (`row()` or `col()`):
+/// material fill (`surface_base`), optional `1px --outline`, cached `128x128` mineral grain,
+/// and crisp foreground diagonal corner micro-ticks (`4px` standard / `5px` launcher).
+pub fn apply_surface_chrome(
+    el: Element,
+    v2: &V2Tokens,
+    corner_tick_px: f32,
+    outline_1px: bool,
+) -> Element {
     let tokens_copy = *v2;
     let tick_color = v2.corner_tick_color();
-    col()
-        .bg(v2.surface_base)
-        .border_all(1.0, v2.outline)
-        .bg_canvas(Arc::new(move |rect, scale, cmds| {
+    let mut framed = el.bg(v2.surface_base).bg_canvas(Arc::new(move |rect, scale, cmds| {
+        let phys = rect.snap_physical(scale);
+        push_mineral_grain(cmds, phys, &tokens_copy);
+    }));
+    if outline_1px {
+        framed = framed.border_all(1.0, v2.outline);
+    }
+    if corner_tick_px > 0.0 {
+        framed = framed.fg_canvas(Arc::new(move |rect, scale, cmds| {
             let phys = rect.snap_physical(scale);
-            push_mineral_grain(cmds, phys, &tokens_copy);
-            if corner_tick_px > 0.0 {
-                push_corner_ticks(cmds, phys, scale, corner_tick_px, tick_color);
-            }
-        }))
+            push_corner_ticks(cmds, phys, scale, corner_tick_px, tick_color);
+        }));
+    }
+    framed
+}
+
+/// Base SIGV v2.0 vertical surface container pre-equipped with material background, `1px --outline`,
+/// cached `128x128` mineral film grain, and diagonal corner micro-ticks (`4px` standard / `5px` launcher).
+pub fn surface_frame(v2: &V2Tokens, corner_tick_px: f32) -> Element {
+    apply_surface_chrome(col(), v2, corner_tick_px, true)
 }
 
 /// Crisp `7x7px` (`7x1` + `1x7`) intersection crosshair (`+`) in `--v` (`2 quads`, `LANGUAGE_V2.md §3.3`).

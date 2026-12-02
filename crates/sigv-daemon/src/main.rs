@@ -38,7 +38,7 @@ use sigv_chroma::{
     extract_from_dynamic_image, static_preset,
 };
 use sigv_config::{
-    BarEdge, ConfigWatcher, Material, Polarity, SigvConfig, WallpaperBackend, config_dir,
+    BarEdge, BarForm, ConfigWatcher, Material, Polarity, SigvConfig, WallpaperBackend, config_dir,
     runtime_dir,
 };
 use sigv_ipc::{
@@ -715,8 +715,10 @@ impl ShellApp for DaemonShellApp {
         let guard = self.state.lock().expect("state lock");
         BarGeometry {
             edge: guard.config.bar.edge,
+            form: guard.config.bar.form,
             height_px: guard.config.bar.height_px,
             left_width_px: guard.config.bar.left_width_px,
+            margin: BarGeometry::floating_margin(guard.config.bar.edge),
             blur_enabled: guard.config.theme.material == Material::Blur,
         }
     }
@@ -1505,6 +1507,8 @@ fn handle_cli_connection(mut stream: UnixStream, state: Arc<Mutex<DaemonState>>)
                     material,
                     scheme,
                     wallpaper,
+                    grain,
+                    display_font,
                 } => {
                     if let Some(pol) = polarity {
                         guard.config.theme.polarity = match pol.trim().to_ascii_lowercase().as_str() {
@@ -1538,16 +1542,41 @@ fn handle_cli_connection(mut stream: UnixStream, state: Arc<Mutex<DaemonState>>)
                             Some(PathBuf::from(wall))
                         };
                     }
+                    if let Some(gr) = grain {
+                        let low = gr.trim().to_ascii_lowercase();
+                        let parsed = match low.as_str() {
+                            "eco" | "off" | "none" | "clean" => Some(0.0_f32),
+                            "standard" | "default" | "std" => Some(0.032_f32),
+                            "heavy" | "paper" => Some(0.060_f32),
+                            other => {
+                                if let Some(pct) = other.strip_suffix('%') {
+                                    pct.trim().parse::<f32>().ok().map(|v| v / 100.0)
+                                } else {
+                                    other.parse::<f32>().ok()
+                                }
+                            }
+                        };
+                        if let Some(val) = parsed {
+                            guard.config.theme.grain_opacity = val.clamp(0.0, 0.12);
+                        }
+                    }
+                    if let Some(font) = display_font {
+                        let preset = sigv_render::atlas::DisplayFontPreset::parse_id(&font);
+                        guard.config.theme.display_font = preset.id().to_string();
+                        guard.config.lock.font_preset = preset.id().to_string();
+                    }
                     guard.sync_theme_and_wallpaper();
                     apply_external_wallpaper_if_needed(&guard.config);
                     let _ = guard.config.save_to_dir(&guard.config_dir);
                     guard.notify_ui(WakeSignal::Redraw);
                     CliResponse::Ok {
                         message: format!(
-                            "theme updated (polarity={:?} material={:?} scheme={})",
+                            "theme updated (polarity={:?} material={:?} scheme={} grain={:.3} font={})",
                             guard.config.theme.polarity,
                             guard.config.theme.material,
-                            guard.config.theme.scheme
+                            guard.config.theme.scheme,
+                            guard.config.theme.grain_opacity,
+                            guard.config.theme.display_font
                         ),
                         metrics: None,
                         compositor: None,
@@ -1575,6 +1604,62 @@ fn handle_cli_connection(mut stream: UnixStream, state: Arc<Mutex<DaemonState>>)
                         }
                     }
                 }
+                CliRequest::SetBarForm { form } => {
+                    let parsed = match form.trim().to_ascii_lowercase().as_str() {
+                        "rail" | "a" | "form-a" => Some(BarForm::Rail),
+                        "tri-island" | "tri" | "b" | "form-b" => Some(BarForm::TriIsland),
+                        "toggle" => Some(match guard.config.bar.form {
+                            BarForm::Rail => BarForm::TriIsland,
+                            BarForm::TriIsland => BarForm::Rail,
+                        }),
+                        _ => None,
+                    };
+                    if let Some(f) = parsed {
+                        guard.config.bar.form = f;
+                        let _ = guard.config.save_to_dir(&guard.config_dir);
+                        guard.notify_ui(WakeSignal::Redraw);
+                        CliResponse::Ok {
+                            message: format!("bar form set to {f:?}"),
+                            metrics: None,
+                            compositor: None,
+                        }
+                    } else {
+                        CliResponse::Error {
+                            message: format!(
+                                "invalid bar form '{form}' (expected rail|tri-island|toggle)"
+                            ),
+                        }
+                    }
+                }
+                CliRequest::SetBarBridge { value } => {
+                    let parsed = match value.trim().to_ascii_lowercase().as_str() {
+                        "on" | "true" | "1" => Some(true),
+                        "off" | "false" | "0" => Some(false),
+                        "toggle" => Some(!guard.config.bar.tri_bridge),
+                        _ => None,
+                    };
+                    if let Some(en) = parsed {
+                        guard.config.bar.tri_bridge = en;
+                        let _ = guard.config.save_to_dir(&guard.config_dir);
+                        guard.notify_ui(WakeSignal::Redraw);
+                        CliResponse::Ok {
+                            message: format!("bar tri_bridge set to {en}"),
+                            metrics: None,
+                            compositor: None,
+                        }
+                    } else {
+                        CliResponse::Error {
+                            message: format!(
+                                "invalid bar bridge '{value}' (expected on|off|toggle)"
+                            ),
+                        }
+                    }
+                }
+                CliRequest::Lock => CliResponse::Ok {
+                    message: "sigv-lock ext-session-lock-v1 scheduled for Phase 3".into(),
+                    metrics: None,
+                    compositor: None,
+                },
                 CliRequest::ShowOsd { kind, value, muted } => {
                     let osd_kind = if kind.eq_ignore_ascii_case("brightness")
                         || kind.eq_ignore_ascii_case("bri")
@@ -2024,4 +2109,265 @@ fn main() {
         cleanup_sockets(&guard.runtime_dir);
     }
     eprintln!("[sigv-daemon] exited cleanly");
+}
+
+#[cfg(test)]
+mod v2_phase1_snapshots {
+    use std::collections::BTreeSet;
+    use std::path::PathBuf;
+    use std::time::{Duration, Instant};
+
+    use sigv_chroma::{ChromaPolarity, ChromaScheme, Rgba8, static_preset};
+    use sigv_config::{BarForm, Material, Polarity, SigvConfig};
+    use sigv_ipc::{CompositorSnapshot, WorkspaceInfo};
+    use sigv_motion::MotionSpec;
+    use sigv_render::atlas::FontRole;
+    use sigv_render::gpu::GpuError;
+    use sigv_render::layout::{Concept3Snap, SceneInteraction, WidgetId, col, row, text};
+    use sigv_render::snapshot::{OffscreenRenderer, SnapshotError};
+    use sigv_sys::notifications::{IncomingNotification, NotifyUrgency};
+    use sigv_sys::{PlaybackStatus, SystemSnapshot, TrayItem};
+
+    use crate::bar::{W4MotionState, build_sigv_bar};
+    use crate::control::ControlController;
+    use crate::inbox::InboxController;
+    use crate::media::MediaController;
+    use crate::notify::NotifyController;
+    use crate::osd::{OsdController, OsdKind};
+    use crate::tray::TrayController;
+
+    fn sample_workspaces() -> Vec<WorkspaceInfo> {
+        (1..=7)
+            .map(|idx| WorkspaceInfo {
+                id: u64::from(idx),
+                idx,
+                name: None,
+                output: "eDP-1".into(),
+                is_active: idx == 3,
+                is_focused: idx == 3,
+                window_count: if matches!(idx, 1 | 2 | 3 | 5 | 6) { 2 } else { 0 },
+            })
+            .collect()
+    }
+
+    #[test]
+    fn renders_v2_phase1_floating_bars_and_aligned_popovers_pngs() {
+        let mut renderer = match OffscreenRenderer::new() {
+            Ok(r) => r,
+            Err(SnapshotError::Gpu(GpuError::NoAdapter)) => {
+                eprintln!("[sigv-daemon] skipping Phase 1 PNG snapshot test (no GPU adapter)");
+                return;
+            }
+            Err(err) => panic!("unexpected OffscreenRenderer init error: {err}"),
+        };
+
+        let preset = static_preset(ChromaScheme::Obsidian);
+        let alb_preset = static_preset(ChromaScheme::Industrial);
+        let comp = CompositorSnapshot {
+            backend_name: "niri".into(),
+            workspaces: sample_workspaces(),
+            focused_window_app_id: Some("zed".into()),
+            focused_window_title: Some("crates/sigv-daemon/src/bar.rs".into()),
+        };
+
+        let mut sys_play = SystemSnapshot::default();
+        sys_play.network.wifi_enabled = true;
+        sys_play.network.label = "SIGV-5G".into();
+        sys_play.bluetooth.powered = true;
+        sys_play.bluetooth.alias = "WH-1000XM5".into();
+        sys_play.battery.percentage = 88.0;
+        sys_play.media.title = "AerAir — Boundless".into();
+        sys_play.media.artist = "Motion Study · 2026".into();
+        sys_play.media.album = "Kinetic Study".into();
+        sys_play.media.status = PlaybackStatus::Playing;
+        sys_play.media.length_us = 228_000_000;
+        sys_play.media.position_us = 134_000_000;
+        sys_play.tray_items = vec![
+            TrayItem { id: "fcitx5".into(), label: "Fcitx5 IME".into(), active: true },
+            TrayItem { id: "nm".into(), label: "NetworkManager".into(), active: true },
+            TrayItem { id: "clash".into(), label: "Clash Proxy".into(), active: true },
+            TrayItem { id: "bt".into(), label: "Bluetooth".into(), active: false },
+            TrayItem { id: "shield".into(), label: "WireGuard".into(), active: true },
+        ];
+
+        let mut sys_idle = sys_play.clone();
+        sys_idle.media.title.clear();
+        sys_idle.media.artist.clear();
+        sys_idle.media.status = PlaybackStatus::Stopped;
+
+        let motion = MotionSpec::default();
+        let w4 = W4MotionState::default();
+        let now = Instant::now();
+        let settled = now + Duration::from_millis(300);
+
+        // 1. Floating Bar Showcase (Form A Rail, Form B Tri-Island Pure, Form B Bridge, Form B Idle)
+        for (pol, cpol, bg, out_name) in [
+            (Polarity::Dark, ChromaPolarity::Dark, Rgba8::rgb(16, 20, 28), "sigv-v2-phase1-bars-dark.png"),
+            (Polarity::Light, ChromaPolarity::Light, Rgba8::rgb(218, 224, 232), "sigv-v2-phase1-bars-light.png"),
+        ] {
+            let tok = preset.for_polarity(cpol);
+            let alb = alb_preset.for_polarity(cpol);
+            let label_col = tok.text_muted;
+            let bar_w = 1360.0_f32;
+
+            let mk_cfg = |form: BarForm, bridge: bool| {
+                let mut c = SigvConfig::default();
+                c.theme.polarity = pol;
+                c.theme.material = Material::Matte;
+                c.bar.form = form;
+                c.bar.tri_bridge = bridge;
+                c
+            };
+
+            let mut mapped_ctrl = BTreeSet::new();
+            mapped_ctrl.insert("sigv-control".to_string());
+            let mut mapped_launcher = BTreeSet::new();
+            mapped_launcher.insert("sigv-launcher".to_string());
+
+            let sheet = col()
+                .w(1400.0)
+                .h(300.0)
+                .p(20.0)
+                .gap(16.0)
+                .children([
+                    col().gap(5.0).children([
+                        text("01 // FORM A · UNIFIED FLOATING RAIL (DEFAULT · ACTIVE CONTROL BLADE)", FontRole::Mono, 10.0, label_col),
+                        build_sigv_bar(&mk_cfg(BarForm::Rail, false), tok, alb, &comp, &sys_play, 68, false, &mapped_ctrl, &w4, motion, 2, bar_w, 38.0, settled),
+                    ]),
+                    col().gap(5.0).children([
+                        text("02 // FORM B · TRI-ISLAND PURE FLOATING (PER-TRACK ALBUM CHROMA CENTER ISLAND)", FontRole::Mono, 10.0, label_col),
+                        build_sigv_bar(&mk_cfg(BarForm::TriIsland, false), tok, alb, &comp, &sys_play, 68, false, &mapped_launcher, &w4, motion, 2, bar_w, 38.0, settled),
+                    ]),
+                    col().gap(5.0).children([
+                        text("03 // FORM B · TRI-ISLAND WITH OPTIONAL 1PX --V-28 HAIRLINE BRIDGE", FontRole::Mono, 10.0, label_col),
+                        build_sigv_bar(&mk_cfg(BarForm::TriIsland, true), tok, alb, &comp, &sys_play, 94, false, &BTreeSet::new(), &w4, motion, 0, bar_w, 38.0, settled),
+                    ]),
+                    col().gap(5.0).children([
+                        text("04 // FORM B · MEDIA IDLE (CENTER ISLAND COMPLETELY UNMAPPED)", FontRole::Mono, 10.0, label_col),
+                        build_sigv_bar(&mk_cfg(BarForm::TriIsland, false), tok, alb, &comp, &sys_idle, 68, true, &BTreeSet::new(), &w4, motion, 0, bar_w, 38.0, settled),
+                    ]),
+                ]);
+
+            let hover_wid = WidgetId::StatusCluster;
+            let inter = SceneInteraction {
+                hovered: Some(&hover_wid),
+                hover_t: 1.0,
+                pressed: None,
+                snap: None,
+                accent: tok.sig_vivid,
+                text_primary: tok.text_primary,
+                on_vivid: tok.on_vivid,
+                dark: pol == Polarity::Dark,
+                zero_motion: false,
+            };
+            let out_path = PathBuf::from("/tmp").join(out_name);
+            let (pw, ph) = renderer
+                .render_element_to_png(sheet, 1400, 300, 1.5, bg, inter, &out_path)
+                .expect("render bars png");
+            assert_eq!((pw, ph), (2100, 450));
+            assert!(out_path.exists());
+        }
+
+        // 2. Section 7 Aligned Popovers Showcase (Control + Media + Inbox + OSD + Tray + Notify)
+        let mut ctrl = ControlController::default();
+        ctrl.open(motion, now);
+        ctrl.tick(motion, settled);
+
+        let mut media = MediaController::default();
+        media.open(motion, now);
+        media.tick(&sys_play.media, motion, settled);
+
+        let mut inbox = InboxController::default();
+        inbox.open(motion, now);
+        inbox.archive_notification(IncomingNotification {
+            id: 1,
+            app_name: "Niri".into(),
+            summary: "SIGV v2 Phase 1 Aligned".into(),
+            body: "Floating clearance 58px + 4px corner ticks + 3.2% grain".into(),
+            urgency: NotifyUrgency::Normal,
+            actions: Vec::new(),
+            expire_timeout_ms: -1,
+        });
+        inbox.tick(motion, settled);
+
+        let mut osd = OsdController::default();
+        osd.show(OsdKind::Volume, 72, false, 1400, motion, now);
+        osd.tick(motion, settled);
+
+        let mut tray = TrayController::default();
+        tray.open(motion, now);
+        tray.tick(motion, settled);
+
+        let mut notify = NotifyController::default();
+        notify.push(
+            IncomingNotification {
+                id: 10,
+                app_name: "SIGV".into(),
+                summary: "Phase 1 Visual Parity".into(),
+                body: "Concept 03 + 3.2% mineral film grain active".into(),
+                urgency: NotifyUrgency::Normal,
+                actions: vec![("open".into(), "Inspect".into())],
+                expire_timeout_ms: 5000,
+            },
+            5000,
+            3,
+            now,
+        );
+        notify.tick(motion, settled);
+
+        for (pol, cpol, bg, out_name) in [
+            (Polarity::Dark, ChromaPolarity::Dark, Rgba8::rgb(16, 20, 28), "sigv-v2-phase1-popovers-dark.png"),
+            (Polarity::Light, ChromaPolarity::Light, Rgba8::rgb(218, 224, 232), "sigv-v2-phase1-popovers-light.png"),
+        ] {
+            let mut cfg = SigvConfig::default();
+            cfg.theme.polarity = pol;
+            cfg.theme.material = Material::Matte;
+            let tok = preset.for_polarity(cpol);
+            let alb = alb_preset.for_polarity(cpol);
+
+            let right_stack = col().w(392.0).gap(14.0).children([
+                osd.build_element(&cfg, tok, motion, 296.0, 48.0, settled),
+                tray.build_element(&cfg, tok, &sys_play.tray_items, 222.0, 46.0),
+                notify.build_element(&cfg, tok, motion, 344.0, 108.0, settled),
+                inbox.build_element(&cfg, tok, motion, 392.0, 420.0, settled),
+            ]);
+
+            let grid = row()
+                .w(1260.0)
+                .h(680.0)
+                .p(20.0)
+                .gap(18.0)
+                .children([
+                    ctrl.build_element(&cfg, tok, &sys_play, 396.0, 496.0),
+                    media.build_element(&cfg, alb, &sys_play.media, 388.0, 468.0, settled),
+                    right_stack,
+                ]);
+
+            let press_wid = WidgetId::MediaTransport(1);
+            let hover_wid = WidgetId::ControlToggle(0);
+            let inter = SceneInteraction {
+                hovered: Some(&hover_wid),
+                hover_t: 1.0,
+                pressed: Some(&press_wid),
+                snap: Some(Concept3Snap {
+                    widget: &press_wid,
+                    snap_t: 0.75,
+                    flash_t: 0.65,
+                    held: true,
+                }),
+                accent: tok.sig_vivid,
+                text_primary: tok.text_primary,
+                on_vivid: tok.on_vivid,
+                dark: pol == Polarity::Dark,
+                zero_motion: false,
+            };
+
+            let out_path = PathBuf::from("/tmp").join(out_name);
+            let (pw, ph) = renderer
+                .render_element_to_png(grid, 1260, 680, 1.5, bg, inter, &out_path)
+                .expect("render popovers png");
+            assert_eq!((pw, ph), (1890, 1020));
+            assert!(out_path.exists());
+        }
+    }
 }

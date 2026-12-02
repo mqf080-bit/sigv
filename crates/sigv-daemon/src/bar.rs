@@ -1,11 +1,15 @@
-//! SIGV live `sigv-bar` surface builder 1:1 aligned with Stage 2 `surfaces.css` & `sim.js`:
-//! - Bottom 38px (default) / Top 38px / Left 48px full mirror
-//! - Start monochrome distro trigger (`padding: 0 18px`, `16px` Symbols Nerd Font)
-//! - True `W4` Leica Vernier workspace scale with `140ms` wheel/touchpad debounce,
-//!   clickable overflow step counters (`‹ N` / `N ›`), and smooth `160ms` `SIGV Expo`
-//!   `ws-blade` & `ws-track` glide animation (zero-idle when settled)
-//! - Focus identity (`app_name · truncated_title`)
-//! - 3-zone End cluster (`IME + Tray fold` | `Wi-Fi · Volume · Battery` | `HH:MM + Day + 5x5 ■`)
+//! SIGV v2.0 Detached Floating `sigv-bar` surface builder (`SURFACES_V2.md §1`).
+//!
+//! Supports both locked architectural forms across Bottom / Top / Left 48px:
+//! - **Form A (Locked Default)**: Unified Floating Rail (`margin: 10px 14px`, `height: 38px`,
+//!   full-perimeter `1px --outline`, `3.2%/2.72%` mineral film grain, `4x4px` diagonal corner
+//!   micro-ticks, strict `1fr | auto | 1fr` screen-midpoint Media Capsule)
+//! - **Form B (First-Class Toggle)**: Tri-Island Floating Bar (`min-gap: 14px`, 3 independent
+//!   0px islands exposing live wallpaper with exact per-island blur & click-through input rects;
+//!   Center Island completely unmaps when media is idle; optional `1px --v-28` bridge hairline)
+//!
+//! Preserves 100% of v1.0 runtime behavior: `W4` Leica Vernier `140ms` wheel debounce + `160ms`
+//! `SIGV Expo` blade glide + dynamic workspace append re-anchoring + Per-Track Album Chroma.
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -14,14 +18,16 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use chrono::Local;
-use sigv_chroma::{ChromaMaterial, ChromaScheme, PolarityTokens, Rgba8};
-use sigv_config::{BarEdge, Material, Polarity, SigvConfig};
+use sigv_chroma::{PolarityTokens, Rgba8};
+use sigv_config::{BarEdge, BarForm, SigvConfig};
 use sigv_ipc::{CompositorSnapshot, WorkspaceInfo};
 use sigv_motion::MotionSpec;
 use sigv_render::atlas::FontRole;
+use sigv_render::kit::apply_surface_chrome;
 use sigv_render::layout::{
-    Element, PaintCmd, WidgetId, canvas, col, row, spacer, square, svg_icon, text,
+    Element, PaintCmd, WidgetId, canvas, col, row, square, svg_icon, text,
 };
+use sigv_render::tokens::{V2Metrics, V2Tokens};
 use sigv_render::{LogicalRect, PhysicalRect, snap_hairline_px};
 use sigv_sys::{PlaybackStatus, SystemSnapshot};
 
@@ -269,7 +275,55 @@ fn clean_app_label(app_id: Option<&str>) -> String {
     }
 }
 
-/// Build the full declarative `sigv-bar` tree 1:1 aligned with Stage 2 `surfaces.css` + `sim.js`.
+/// Apply active trigger highlight (`--tint` wash + centered `24x2px` / `2x20px` Signal Blade
+/// flush on the inner bar edge per `SURFACES_V2.md §1.3`).
+fn apply_active_trigger(el: Element, edge: BarEdge, tint: Rgba8, blade_col: Rgba8) -> Element {
+    el.bg(tint)
+        .hover_bg(tint)
+        .bg_canvas(Arc::new(move |rect, scale, cmds| {
+        let phys = rect.snap_physical(scale);
+        let blade = match edge {
+            BarEdge::Bottom => {
+                let bw = snap_hairline_px(24.0, scale).min(phys.w);
+                let bh = snap_hairline_px(2.0, scale);
+                PhysicalRect {
+                    x: phys.x + (phys.w - bw) / 2,
+                    y: phys.y + phys.h - bh,
+                    w: bw,
+                    h: bh,
+                }
+            }
+            BarEdge::Top => {
+                let bw = snap_hairline_px(24.0, scale).min(phys.w);
+                let bh = snap_hairline_px(2.0, scale);
+                PhysicalRect {
+                    x: phys.x + (phys.w - bw) / 2,
+                    y: phys.y,
+                    w: bw,
+                    h: bh,
+                }
+            }
+            BarEdge::Left => {
+                let bw = snap_hairline_px(2.0, scale);
+                let bh = snap_hairline_px(20.0, scale).min(phys.h);
+                PhysicalRect {
+                    x: phys.x,
+                    y: phys.y + (phys.h - bh) / 2,
+                    w: bw,
+                    h: bh,
+                }
+            }
+        };
+        if blade.w > 0 && blade.h > 0 {
+            cmds.push(PaintCmd::SolidQuad {
+                rect: blade,
+                color: blade_col,
+            });
+        }
+    }))
+}
+
+/// Build the full declarative SIGV v2.0 Floating `sigv-bar` tree (Form A Rail or Form B Tri-Island).
 #[allow(clippy::too_many_arguments)]
 pub fn build_sigv_bar(
     config: &SigvConfig,
@@ -287,26 +341,21 @@ pub fn build_sigv_bar(
     logical_h: f32,
     now: Instant,
 ) -> Element {
-    let dark = config.theme.polarity == Polarity::Dark;
-    let material = match config.theme.material {
-        Material::Blur => ChromaMaterial::Blur,
-        Material::Matte => ChromaMaterial::Matte,
-    };
-    let palette = tokens.to_palette(ChromaScheme::Vivid, material);
-
-    let tint = if dark {
-        tokens.sig_soft.with_alpha_f32(0.095)
-    } else {
-        tokens.sig_soft.with_alpha_f32(0.66)
-    };
-    let elev_sub = if dark {
-        Rgba8::rgba(255, 255, 255, 12)
-    } else {
-        Rgba8::rgba(12, 16, 24, 12)
-    };
-    let hair = tokens.border_hairline;
+    let v2 = V2Tokens::from_polarity(
+        tokens,
+        config.theme.polarity,
+        config.theme.material,
+        config.theme.grain_opacity,
+    );
+    let alb_v2 = V2Tokens::from_polarity(
+        album_tokens,
+        config.theme.polarity,
+        config.theme.material,
+        config.theme.grain_opacity,
+    );
 
     let vertical = config.bar.edge == BarEdge::Left;
+    let is_tri = config.bar.form == BarForm::TriIsland;
     let now_local = Local::now();
 
     let launcher_open = mapped_surfaces.contains("sigv-launcher");
@@ -315,65 +364,65 @@ pub fn build_sigv_bar(
     let tray_open = mapped_surfaces.contains("sigv-tray");
     let media_open = mapped_surfaces.contains("sigv-media");
 
-    let mut root = if vertical {
-        col().w(logical_w).h(logical_h).align_stretch()
+    let has_media = !sys.media.title.is_empty() && sys.media.status != PlaybackStatus::Stopped;
+    let show_media = config.bar.show_media_pill && (has_media || media_open);
+    let media_playing = sys.media.status == PlaybackStatus::Playing;
+    let media_frac = if sys.media.length_us > 0 {
+        (sys.media.position_us as f64 / sys.media.length_us as f64).clamp(0.0, 1.0) as f32
     } else {
-        row().w(logical_w).h(logical_h).align_stretch()
+        0.0
     };
-    root = root.bg(palette.surface_base);
-
-    if config.theme.outline_1px {
-        root = match config.bar.edge {
-            BarEdge::Bottom => root.border_top(1.0, tokens.outline),
-            BarEdge::Top => root.border_bottom(1.0, tokens.outline),
-            BarEdge::Left => root.border_right(1.0, tokens.outline),
-        };
-    }
-
-    // 1. Start trigger (.b-start)
-    let mark_color = if launcher_open {
-        tokens.sig_vivid
+    let album_v = alb_v2.sig_vivid;
+    let album_tint = if v2.dark {
+        alb_v2.sig_soft.with_alpha_f32(0.14)
     } else {
-        tokens.text_primary
+        alb_v2.sig_soft.with_alpha_f32(0.66)
+    };
+    let unread_color = if unread_count > 0 {
+        v2.sig_vivid
+    } else {
+        v2.sig_vivid.with_alpha_f32(0.45)
+    };
+
+    // 1. Start trigger (.fb-start)
+    let mark_color = if launcher_open {
+        v2.sig_vivid
+    } else {
+        v2.text_primary
     };
     let mark_el = match distro_glyph(&config.bar.distro_mark) {
         Some(g) => text(g, FontRole::Symbols, 16.0, mark_color),
         None => svg_icon("sigv-mark", SIGV_MARK_SVG, 15.0, mark_color),
     };
     let mut start_btn = if vertical {
-        col().w(logical_w).h(44.0).align_center().justify_center()
+        col().w(logical_w).h(42.0).align_center().justify_center()
     } else {
-        row().h(logical_h).px(18.0).align_center().justify_center()
+        row().h(logical_h).px(14.0).align_center().justify_center()
     };
     start_btn = start_btn
-        .hover_bg(elev_sub)
+        .hover_bg(v2.elev_sub)
         .id(WidgetId::DistroMenu)
         .child(mark_el);
     if launcher_open {
-        start_btn = start_btn.bg(tint);
-        start_btn = match config.bar.edge {
-            BarEdge::Bottom => start_btn.border_top(2.0, tokens.sig_vivid),
-            BarEdge::Top => start_btn.border_bottom(2.0, tokens.sig_vivid),
-            BarEdge::Left => start_btn.border_right(2.0, tokens.sig_vivid),
-        };
+        start_btn = apply_active_trigger(start_btn, config.bar.edge, v2.tint, v2.sig_vivid);
     }
 
-    // 2. W4 Sliding Leica Vernier Aperture with 160ms smooth blade glide + overflow step buttons
+    // 2. W4 Sliding Leica Vernier Aperture (160ms SIGV Expo blade glide + overflow step buttons)
     let vernier = compute_vernier_window(&compositor.workspaces, config.bar.vernier_slots);
     let blade_slot_f = w4_motion.current_blade_slot_offset(motion, now);
-    let blade_col = tokens.sig_vivid;
+    let blade_col = v2.sig_vivid;
 
     let mut ws_wrap = if vertical {
         col()
             .w(logical_w)
-            .py(8.0)
+            .py(6.0)
             .align_center()
             .gap(4.0)
             .id(WidgetId::WorkspaceRail)
     } else {
         row()
             .h(logical_h)
-            .px(10.0)
+            .px(8.0)
             .align_center()
             .gap(4.0)
             .id(WidgetId::WorkspaceRail)
@@ -387,39 +436,36 @@ pub fn build_sigv_bar(
         };
         ws_wrap = ws_wrap.child(
             row()
-                .w(22.0)
+                .w(20.0)
                 .h(24.0)
                 .align_center()
                 .justify_center()
-                .hover_bg(elev_sub)
+                .hover_bg(v2.elev_sub)
                 .id(WidgetId::WorkspaceStep(-1))
                 .child(text(
                     ov_txt,
                     FontRole::Mono,
                     9.5,
                     if vernier.prev_has_occ {
-                        tokens.text_primary
+                        v2.text_primary
                     } else {
-                        tokens.text_secondary
+                        v2.text_secondary
                     },
                 )),
         );
     }
 
-    // Sliding 2px Signal Blade indicator rail smoothly interpolating across active slot positions
     let is_gliding = w4_motion.is_gliding(motion, now);
-    let slot_count = vernier.slots.len().max(1);
     let mut track = if vertical {
         col().align_center().gap(6.0)
     } else {
-        row().align_center().gap(8.0)
+        row().align_center().gap(6.0)
     };
 
     for (pos, ws) in vernier.slots.iter().enumerate() {
         let active = ws.is_focused || ws.is_active;
         let occupied = ws.window_count > 0;
         let label = format!("{:02}", ws.idx);
-        let dist = (blade_slot_f - pos as f32).abs();
         let glide_offset = if is_gliding {
             (blade_slot_f - pos as f32).clamp(-1.0, 1.0)
         } else {
@@ -428,22 +474,23 @@ pub fn build_sigv_bar(
 
         let slot = if vertical {
             if active {
-                // Smoothly gliding 22x2px horizontal blade above active numeral
-                let blade_canvas = canvas(Arc::new(move |rect: LogicalRect, scale: f32, cmds: &mut Vec<PaintCmd>| {
-                    let phys = rect.snap_physical(scale);
-                    let bw = snap_hairline_px(22.0, scale);
-                    let bh = snap_hairline_px(2.0, scale);
-                    let dy = (glide_offset * 10.0 * scale).round() as i32;
-                    cmds.push(PaintCmd::SolidQuad {
-                        rect: PhysicalRect {
-                            x: phys.x + (phys.w - bw) / 2,
-                            y: phys.y + dy,
-                            w: bw,
-                            h: bh,
-                        },
-                        color: blade_col,
-                    });
-                }))
+                let blade_canvas = canvas(Arc::new(
+                    move |rect: LogicalRect, scale: f32, cmds: &mut Vec<PaintCmd>| {
+                        let phys = rect.snap_physical(scale);
+                        let bw = snap_hairline_px(18.0, scale);
+                        let bh = snap_hairline_px(2.0, scale);
+                        let dy = (glide_offset * 10.0 * scale).round() as i32;
+                        cmds.push(PaintCmd::SolidQuad {
+                            rect: PhysicalRect {
+                                x: phys.x + (phys.w - bw) / 2,
+                                y: phys.y + dy,
+                                w: bw,
+                                h: bh,
+                            },
+                            color: blade_col,
+                        });
+                    },
+                ))
                 .w(36.0)
                 .h(3.0);
 
@@ -453,65 +500,73 @@ pub fn build_sigv_bar(
                     .align_center()
                     .justify_center()
                     .gap(3.0)
-                    .hover_bg(elev_sub)
+                    .hover_bg(v2.elev_sub)
                     .id(WidgetId::WorkspaceSlot(ws.idx))
                     .children([
                         blade_canvas,
-                        text(label, FontRole::Mono, 12.0, tokens.text_primary),
+                        text(label, FontRole::Mono, 11.5, v2.text_primary),
                     ])
             } else {
                 let tick_w = if occupied { 12.0 } else { 6.0 };
-                let tick_col = if occupied { tokens.text_secondary } else { hair };
+                let tick_col = if occupied {
+                    v2.text_secondary
+                } else {
+                    v2.border_hairline
+                };
                 row()
                     .w(36.0)
                     .h(14.0)
                     .align_center()
                     .justify_center()
-                    .hover_bg(elev_sub)
+                    .hover_bg(v2.elev_sub)
                     .id(WidgetId::WorkspaceSlot(ws.idx))
                     .child(row().w(tick_w).h(1.0).bg(tick_col))
             }
         } else if active {
-            // Smoothly gliding 2x22px vertical sig-vivid Signal Blade + bold 12px Mono numeral
-            let blade_canvas = canvas(Arc::new(move |rect: LogicalRect, scale: f32, cmds: &mut Vec<PaintCmd>| {
-                let phys = rect.snap_physical(scale);
-                let bw = snap_hairline_px(2.0, scale);
-                let bh = snap_hairline_px(22.0, scale);
-                let dx = (glide_offset * 18.0 * scale).round() as i32;
-                cmds.push(PaintCmd::SolidQuad {
-                    rect: PhysicalRect {
-                        x: phys.x + dx,
-                        y: phys.y + (phys.h - bh) / 2,
-                        w: bw,
-                        h: bh,
-                    },
-                    color: blade_col,
-                });
-            }))
+            let blade_canvas = canvas(Arc::new(
+                move |rect: LogicalRect, scale: f32, cmds: &mut Vec<PaintCmd>| {
+                    let phys = rect.snap_physical(scale);
+                    let bw = snap_hairline_px(2.0, scale);
+                    let bh = snap_hairline_px(16.0, scale);
+                    let dx = (glide_offset * 18.0 * scale).round() as i32;
+                    cmds.push(PaintCmd::SolidQuad {
+                        rect: PhysicalRect {
+                            x: phys.x + dx,
+                            y: phys.y + (phys.h - bh) / 2,
+                            w: bw,
+                            h: bh,
+                        },
+                        color: blade_col,
+                    });
+                },
+            ))
             .w(2.0)
-            .h(24.0);
+            .h(22.0);
 
-            let _ = (dist, slot_count);
             row()
-                .w(34.0)
+                .w(32.0)
                 .h(26.0)
                 .align_center()
-                .gap(6.0)
-                .hover_bg(elev_sub)
+                .gap(5.0)
+                .hover_bg(v2.elev_sub)
                 .id(WidgetId::WorkspaceSlot(ws.idx))
                 .children([
                     blade_canvas,
-                    text(label, FontRole::Mono, 12.0, tokens.text_primary),
+                    text(label, FontRole::Mono, 11.5, v2.text_primary),
                 ])
         } else {
             let tick_h = if occupied { 12.0 } else { 6.0 };
-            let tick_col = if occupied { tokens.text_secondary } else { hair };
+            let tick_col = if occupied {
+                v2.text_secondary
+            } else {
+                v2.border_hairline
+            };
             row()
                 .w(14.0)
                 .h(26.0)
                 .align_center()
                 .justify_center()
-                .hover_bg(elev_sub)
+                .hover_bg(v2.elev_sub)
                 .id(WidgetId::WorkspaceSlot(ws.idx))
                 .child(row().w(1.0).h(tick_h).bg(tick_col))
         };
@@ -527,20 +582,20 @@ pub fn build_sigv_bar(
         };
         ws_wrap = ws_wrap.child(
             row()
-                .w(22.0)
+                .w(20.0)
                 .h(24.0)
                 .align_center()
                 .justify_center()
-                .hover_bg(elev_sub)
+                .hover_bg(v2.elev_sub)
                 .id(WidgetId::WorkspaceStep(1))
                 .child(text(
                     ov_txt,
                     FontRole::Mono,
                     9.5,
                     if vernier.next_has_occ {
-                        tokens.text_primary
+                        v2.text_primary
                     } else {
-                        tokens.text_secondary
+                        v2.text_secondary
                     },
                 )),
         );
@@ -552,319 +607,589 @@ pub fn build_sigv_bar(
         read_sysfs_battery_pct().unwrap_or(82)
     };
     let tray_count = sys.tray_items.len();
-    let has_media = !sys.media.title.is_empty();
-    let media_playing = sys.media.status == PlaybackStatus::Playing;
-    let media_frac = if sys.media.length_us > 0 {
-        (sys.media.position_us as f64 / sys.media.length_us as f64).clamp(0.0, 1.0) as f32
-    } else {
-        0.0
-    };
-    let album_v = album_tokens.sig_vivid;
-    let album_tint = if dark {
-        album_tokens.sig_soft.with_alpha_f32(0.14)
-    } else {
-        album_tokens.sig_soft.with_alpha_f32(0.66)
-    };
-    let unread_color = if unread_count > 0 {
-        tokens.sig_vivid
-    } else {
-        tokens.sig_vivid.with_alpha_f32(0.45)
+
+    let vsep = || row().w(1.0).h(14.0).bg(v2.hair_soft).shrink(0.0);
+    let hsep = || row().w(20.0).h(1.0).bg(v2.hair_soft).shrink(0.0);
+
+    // Optional Form B Tri-Island 1px hairline bridge (`SURFACES_V2.md §1.2`)
+    let apply_tri_bridge = |el: Element| -> Element {
+        if !config.bar.tri_bridge {
+            return el;
+        }
+        let bridge_col = v2.v_28;
+        el.bg_canvas(Arc::new(move |rect, scale, cmds| {
+            let phys = rect.snap_physical(scale);
+            let t = snap_hairline_px(1.0, scale);
+            let inset = (16.0 * scale).round() as i32;
+            let bar_rect = if vertical {
+                PhysicalRect {
+                    x: phys.x + (phys.w - t) / 2,
+                    y: phys.y + inset,
+                    w: t,
+                    h: (phys.h - inset * 2).max(0),
+                }
+            } else {
+                PhysicalRect {
+                    x: phys.x + inset,
+                    y: phys.y + (phys.h - t) / 2,
+                    w: (phys.w - inset * 2).max(0),
+                    h: t,
+                }
+            };
+            if bar_rect.w > 0 && bar_rect.h > 0 {
+                cmds.push(PaintCmd::SolidQuad {
+                    rect: bar_rect,
+                    color: bridge_col,
+                });
+            }
+        }))
     };
 
     if vertical {
         let ime_chip = row()
-            .px(6.0)
-            .py(2.0)
-            .bg(elev_sub)
-            .align_center()
-            .justify_center()
-            .child(text("EN", FontRole::SansMedium, 10.5, tokens.text_primary));
-
-        let mut media_vert = col()
             .w(logical_w)
-            .h(42.0)
+            .h(28.0)
             .align_center()
             .justify_center()
-            .gap(4.0)
-            .hover_bg(elev_sub)
-            .id(WidgetId::MediaPill)
-            .children([
-                row().align_center().gap(2.0).children([
-                    row().w(2.0).h(if media_playing { 8.0 } else { 3.0 }).bg(album_v),
-                    row().w(2.0).h(if media_playing { 12.0 } else { 3.0 }).bg(album_v),
-                    row().w(2.0).h(if media_playing { 6.0 } else { 3.0 }).bg(album_v),
-                ]),
-                row().w(22.0).h(2.0).bg(hair).child(
-                    row().w((22.0 * media_frac).max(2.0)).h(2.0).bg(album_v),
-                ),
-            ]);
-        if media_open {
-            media_vert = media_vert.bg(album_tint).border_right(2.0, album_v);
+            .hover_bg(v2.elev_sub)
+            .child(text("EN", FontRole::SansMedium, 10.5, v2.text_primary));
+
+        let mut tray_vert = row()
+            .w(logical_w)
+            .h(26.0)
+            .align_center()
+            .justify_center()
+            .hover_bg(v2.elev_sub)
+            .id(WidgetId::Custom("tray".into()))
+            .child(text(
+                format!("^{tray_count}"),
+                FontRole::Mono,
+                10.0,
+                if tray_open { v2.sig_vivid } else { v2.text_muted },
+            ));
+        if tray_open {
+            tray_vert = apply_active_trigger(tray_vert, config.bar.edge, v2.tint, v2.sig_vivid);
         }
 
-        let ctrl_col = col()
-            .w(logical_w)
-            .py(10.0)
-            .align_center()
-            .gap(10.0)
-            .hover_bg(elev_sub)
-            .id(WidgetId::StatusCluster)
-            .children([
-                svg_icon("wifi", ICON_WIFI_SVG, 15.0, tokens.text_secondary),
-                svg_icon("vol", ICON_VOL_SVG, 15.0, tokens.text_secondary),
-                svg_icon("bat", ICON_BAT_SVG, 15.0, tokens.text_secondary),
-            ]);
-
-        let hh = now_local.format("%H").to_string();
-        let mm = now_local.format("%M").to_string();
-        let day_num = now_local.format("%d").to_string();
-        let clock_col = col()
-            .w(logical_w)
-            .py(12.0)
-            .align_center()
-            .gap(3.0)
-            .hover_bg(elev_sub)
-            .id(WidgetId::ClockTrigger)
-            .children([
-                text(hh, FontRole::Mono, 13.0, tokens.text_primary),
-                text(mm, FontRole::Mono, 13.0, tokens.text_primary),
-                text(day_num, FontRole::Mono, 10.5, tokens.text_muted),
-                square(5.0, unread_color),
-            ]);
-
-        root = root.children([
-            start_btn,
-            ws_wrap,
-            spacer(),
-            media_vert,
-            row().w(16.0).h(1.0).bg(hair),
-            ime_chip,
-            row().w(16.0).h(1.0).bg(hair),
-            ctrl_col,
-            row().w(16.0).h(1.0).bg(hair),
-            clock_col,
-        ]);
-    } else {
-        let app_name = clean_app_label(compositor.focused_window_app_id.as_deref());
-        let win_title = compositor
-            .focused_window_title
-            .as_deref()
-            .filter(|t| !t.trim().is_empty())
-            .map(|t| truncate_chars(t, 36))
-            .unwrap_or_else(|| "Desktop".to_string());
-
-        let focus_el = row()
-            .h(logical_h)
-            .px(16.0)
-            .align_center()
-            .gap(8.0)
-            .children([
-                text(app_name, FontRole::SansMedium, 12.5, tokens.text_primary),
-                text("·", FontRole::SansRegular, 12.0, tokens.text_muted),
-                text(win_title, FontRole::SansRegular, 12.5, tokens.text_muted),
-            ]);
-
-        // Centered Media Capsule colored by independent Per-Track Album Chroma (Zero-Idle static EQ)
         let eq_col = if media_playing {
             album_v
         } else {
             album_v.with_alpha_f32(0.45)
         };
-        let eq_bars = row().h(10.0).align_center().gap(2.0).children([
-            row().w(2.0).h(if media_playing { 6.0 } else { 2.0 }).bg(eq_col),
-            row().w(2.0).h(if media_playing { 10.0 } else { 2.0 }).bg(eq_col),
-            row().w(2.0).h(if media_playing { 4.0 } else { 2.0 }).bg(eq_col),
-            row().w(2.0).h(if media_playing { 8.0 } else { 2.0 }).bg(eq_col),
-        ]);
-        let media_label = if has_media {
-            truncate_chars(&sys.media.title, 20)
-        } else {
-            "Media".to_string()
-        };
-        let media_artist = if !sys.media.artist.is_empty() {
-            truncate_chars(&sys.media.artist, 14)
-        } else {
-            String::new()
-        };
-        let mut media_pill = row()
-            .h(logical_h)
-            .px(14.0)
+        let prog_track = v2.hair_soft;
+        let mut media_vert = col()
+            .w(logical_w)
+            .h(46.0)
+            .align_center()
+            .justify_center()
+            .gap(4.0)
+            .hover_bg(album_tint)
+            .id(WidgetId::MediaPill)
+            .bg_canvas(Arc::new(move |rect, scale, cmds| {
+                let phys = rect.snap_physical(scale);
+                let rw = snap_hairline_px(2.0, scale);
+                let rx = phys.x + phys.w - rw;
+                cmds.push(PaintCmd::SolidQuad {
+                    rect: PhysicalRect {
+                        x: rx,
+                        y: phys.y,
+                        w: rw,
+                        h: phys.h,
+                    },
+                    color: prog_track,
+                });
+                let fh = ((phys.h as f32) * media_frac).round() as i32;
+                if fh > 0 {
+                    cmds.push(PaintCmd::SolidQuad {
+                        rect: PhysicalRect {
+                            x: rx,
+                            y: phys.y + phys.h - fh,
+                            w: rw,
+                            h: fh,
+                        },
+                        color: album_v,
+                    });
+                }
+            }))
+            .child(row().align_center().gap(2.0).children([
+                row().w(2.0).h(if media_playing { 7.0 } else { 2.0 }).bg(eq_col),
+                row().w(2.0).h(if media_playing { 12.0 } else { 2.0 }).bg(eq_col),
+                row().w(2.0).h(if media_playing { 9.0 } else { 2.0 }).bg(eq_col),
+            ]));
+        if media_open {
+            media_vert = apply_active_trigger(media_vert, config.bar.edge, album_tint, album_v);
+        }
+
+        let mut ctrl_col = col()
+            .w(logical_w)
+            .py(9.0)
             .align_center()
             .gap(9.0)
-            .hover_bg(elev_sub)
-            .id(WidgetId::MediaPill)
-            .child(eq_bars)
-            .child(text(media_label, FontRole::SansMedium, 12.0, tokens.text_primary));
-        if !media_artist.is_empty() {
-            media_pill = media_pill
-                .child(text("·", FontRole::SansRegular, 11.5, tokens.text_muted))
-                .child(text(media_artist, FontRole::SansRegular, 11.5, tokens.text_muted));
-        }
-        media_pill = media_pill.child(
-            row()
-                .w(44.0)
-                .h(2.0)
-                .bg(hair)
-                .child(row().w((44.0 * media_frac).max(2.0)).h(2.0).bg(album_v)),
-        );
-        if media_open {
-            media_pill = media_pill.bg(album_tint);
-            media_pill = match config.bar.edge {
-                BarEdge::Bottom => media_pill.border_top(2.0, album_v),
-                BarEdge::Top => media_pill.border_bottom(2.0, album_v),
-                BarEdge::Left => media_pill,
-            };
-        }
-
-        let vsep = || row().w(1.0).h(12.0).bg(hair).shrink(0.0);
-
-        let fold_glyph = if config.bar.edge == BarEdge::Top { "v" } else { "^" };
-        let mut tray_zone = row()
-            .h(logical_h)
-            .px(12.0)
-            .align_center()
-            .gap(10.0)
-            .hover_bg(elev_sub)
-            .id(WidgetId::Custom("tray".into()))
-            .children([
-                row()
-                    .px(6.0)
-                    .py(2.0)
-                    .bg(elev_sub)
-                    .align_center()
-                    .justify_center()
-                    .child(text("EN", FontRole::SansMedium, 11.0, tokens.text_primary)),
-                svg_icon("proxy", ICON_PROXY_SVG, 14.0, tokens.sig_secondary),
-                svg_icon("shield", ICON_SHIELD_SVG, 14.0, tokens.text_secondary),
-                text(
-                    format!("{fold_glyph} {tray_count}"),
-                    FontRole::Mono,
-                    10.0,
-                    if tray_open { tokens.sig_vivid } else { tokens.text_muted },
-                ),
-            ]);
-        if tray_open {
-            tray_zone = tray_zone.bg(tint);
-            tray_zone = match config.bar.edge {
-                BarEdge::Bottom => tray_zone.border_top(2.0, tokens.sig_vivid),
-                BarEdge::Top => tray_zone.border_bottom(2.0, tokens.sig_vivid),
-                BarEdge::Left => tray_zone,
-            };
-        }
-
-        let vol_str = if muted {
-            "MUTE".to_string()
-        } else {
-            format!("{volume_pct}")
-        };
-        let vol_col = if muted || volume_pct > config.controls.overdrive_threshold_pct {
-            tokens.sig_tertiary
-        } else {
-            tokens.text_primary
-        };
-        let mut ctrl_zone = row()
-            .h(logical_h)
-            .px(14.0)
-            .align_center()
-            .gap(14.0)
-            .hover_bg(elev_sub)
+            .hover_bg(v2.elev_sub)
             .id(WidgetId::StatusCluster)
             .children([
-                svg_icon(
-                    "wifi",
-                    ICON_WIFI_SVG,
-                    15.0,
-                    if sys.network.wifi_enabled {
-                        tokens.text_secondary
-                    } else {
-                        tokens.text_muted
-                    },
-                ),
-                row().align_center().gap(5.0).children([
-                    svg_icon("vol", ICON_VOL_SVG, 15.0, tokens.text_secondary),
-                    text(vol_str, FontRole::Mono, 12.0, vol_col),
-                ]),
-                row().align_center().gap(5.0).children([
-                    svg_icon("bat", ICON_BAT_SVG, 15.0, tokens.text_secondary),
-                    text(
-                        if sys.battery.charging {
-                            format!("+{bat_pct}%")
-                        } else {
-                            format!("{bat_pct}%")
-                        },
-                        FontRole::Mono,
-                        12.0,
-                        tokens.text_primary,
-                    ),
-                ]),
+                svg_icon("wifi", ICON_WIFI_SVG, 14.0, v2.text_secondary),
+                svg_icon("vol", ICON_VOL_SVG, 14.0, v2.text_secondary),
+                svg_icon("bat", ICON_BAT_SVG, 14.0, v2.text_secondary),
             ]);
         if control_open {
-            ctrl_zone = ctrl_zone.bg(tint);
-            ctrl_zone = match config.bar.edge {
-                BarEdge::Bottom => ctrl_zone.border_top(2.0, tokens.sig_vivid),
-                BarEdge::Top => ctrl_zone.border_bottom(2.0, tokens.sig_vivid),
-                BarEdge::Left => ctrl_zone,
-            };
+            ctrl_col = apply_active_trigger(ctrl_col, config.bar.edge, v2.tint, v2.sig_vivid);
         }
 
-        let time_str = now_local.format("%H:%M").to_string();
-        let date_str = now_local.format("%a %d").to_string();
-        let mut clk_zone = row()
-            .h(logical_h)
-            .px(16.0)
+        let hh = now_local.format("%H").to_string();
+        let mm = now_local.format("%M").to_string();
+        let day_num = now_local.format("%d").to_string();
+        let mut clock_col = col()
+            .w(logical_w)
+            .py(10.0)
             .align_center()
-            .gap(10.0)
-            .hover_bg(elev_sub)
+            .gap(3.0)
+            .hover_bg(v2.elev_sub)
             .id(WidgetId::ClockTrigger)
             .children([
-                text(time_str, FontRole::Mono, 14.0, tokens.text_primary),
-                text(date_str, FontRole::SansRegular, 11.5, tokens.text_muted),
-                square(5.0, unread_color),
+                text(hh, FontRole::Mono, 12.5, v2.text_primary),
+                text(mm, FontRole::Mono, 12.5, v2.text_primary),
+                text(day_num, FontRole::Mono, 10.0, v2.text_muted),
+                square(4.0, unread_color),
             ]);
         if inbox_open {
-            clk_zone = clk_zone.bg(tint);
-            clk_zone = match config.bar.edge {
-                BarEdge::Bottom => clk_zone.border_top(2.0, tokens.sig_vivid),
-                BarEdge::Top => clk_zone.border_bottom(2.0, tokens.sig_vivid),
-                BarEdge::Left => clk_zone,
-            };
+            clock_col = apply_active_trigger(clock_col, config.bar.edge, v2.tint, v2.sig_vivid);
         }
 
-        // True 3-column symmetric flex layout (1fr | auto | 1fr) so `media_pill` locks to
-        // pixel-exact screen center directly below `sigv-media` regardless of title/cluster width.
+        if is_tri {
+            let top_island = apply_surface_chrome(
+                col()
+                    .w(logical_w)
+                    .align_center()
+                    .children([start_btn, hsep(), ws_wrap]),
+                &v2,
+                0.0,
+                config.theme.outline_1px,
+            )
+            .surface_region();
+
+            let bot_island = apply_surface_chrome(
+                col().w(logical_w).align_center().children([
+                    ime_chip,
+                    hsep(),
+                    tray_vert,
+                    hsep(),
+                    ctrl_col,
+                    hsep(),
+                    clock_col,
+                ]),
+                &v2,
+                0.0,
+                config.theme.outline_1px,
+            )
+            .surface_region();
+
+            let mut root = apply_tri_bridge(
+                col().w(logical_w).h(logical_h).align_stretch().gap(12.0),
+            );
+            let top_zone = col()
+                .grow(1.0)
+                .basis(0.0)
+                .min_h(0.0)
+                .w(logical_w)
+                .align_stretch()
+                .child(top_island);
+            let bot_zone = col()
+                .grow(1.0)
+                .basis(0.0)
+                .min_h(0.0)
+                .w(logical_w)
+                .align_stretch()
+                .justify_end()
+                .child(bot_island);
+
+            if show_media {
+                let mid_island = apply_surface_chrome(
+                    col().w(logical_w).align_center().child(media_vert),
+                    &v2,
+                    0.0,
+                    config.theme.outline_1px,
+                )
+                .shrink(0.0)
+                .surface_region();
+                root = root.children([top_zone, mid_island, bot_zone]);
+            } else {
+                root = root.children([top_zone, bot_zone]);
+            }
+            return root;
+        }
+
+        let mut rail = apply_surface_chrome(
+            col().w(logical_w).h(logical_h).align_center(),
+            &v2,
+            V2Metrics::CORNER_TICK_PX,
+            config.theme.outline_1px,
+        )
+        .surface_region();
+        let top_zone = col()
+            .grow(1.0)
+            .basis(0.0)
+            .min_h(0.0)
+            .w(logical_w)
+            .align_center()
+            .children([start_btn, hsep(), ws_wrap]);
+        let bot_zone = col()
+            .grow(1.0)
+            .basis(0.0)
+            .min_h(0.0)
+            .w(logical_w)
+            .align_center()
+            .justify_end()
+            .children([
+                ime_chip,
+                hsep(),
+                tray_vert,
+                hsep(),
+                ctrl_col,
+                hsep(),
+                clock_col,
+            ]);
+        if show_media {
+            rail = rail.children([top_zone, media_vert.shrink(0.0), bot_zone]);
+        } else {
+            rail = rail.children([top_zone, bot_zone]);
+        }
+        return rail;
+    }
+
+    // Horizontal Floating Bar (Bottom / Top, 38px height)
+    // Screen width <= 1360px corresponds to bar width <= 1332px after 2x14px outer margins.
+    let compact_vp = logical_w <= 1340.0;
+    let max_focus_w = if compact_vp { 188.0 } else { 252.0 };
+    let app_name = clean_app_label(compositor.focused_window_app_id.as_deref());
+    let app_chars = app_name.chars().count();
+    let max_title_chars = if compact_vp {
+        22_usize.saturating_sub(app_chars).max(8)
+    } else {
+        34_usize.saturating_sub(app_chars).max(12)
+    };
+    let win_title = compositor
+        .focused_window_title
+        .as_deref()
+        .filter(|t| !t.trim().is_empty())
+        .map(|t| truncate_chars(t, max_title_chars))
+        .unwrap_or_else(|| "Desktop".to_string());
+
+    let focus_el = row()
+        .h(logical_h)
+        .px(12.0)
+        .max_w(max_focus_w)
+        .min_w(0.0)
+        .align_center()
+        .gap(7.0)
+        .clip()
+        .children([
+            text(app_name, FontRole::SansMedium, 12.0, v2.text_primary).shrink(0.0),
+            text(win_title, FontRole::SansRegular, 12.0, v2.text_muted).shrink(0.0),
+        ]);
+
+    // Center Per-Track Album Chroma Media Capsule (exact midpoint; 2px bottom progress rail)
+    let eq_col = if media_playing {
+        album_v
+    } else {
+        album_v.with_alpha_f32(0.45)
+    };
+    let eq_bars = row().h(12.0).align_center().gap(2.0).shrink(0.0).children([
+        row().w(2.0).h(if media_playing { 7.0 } else { 2.0 }).bg(eq_col),
+        row().w(2.0).h(if media_playing { 12.0 } else { 2.0 }).bg(eq_col),
+        row().w(2.0).h(if media_playing { 9.0 } else { 2.0 }).bg(eq_col),
+    ]);
+    let media_label = if !sys.media.title.is_empty() {
+        truncate_chars(&sys.media.title, 20)
+    } else {
+        "Media".to_string()
+    };
+    let media_artist = if !sys.media.artist.is_empty() {
+        truncate_chars(&sys.media.artist, 15)
+    } else {
+        String::new()
+    };
+    let prog_track = v2.hair_soft;
+    let mut media_pill = row()
+        .h(logical_h)
+        .min_w(224.0)
+        .max_w(310.0)
+        .px(14.0)
+        .align_center()
+        .justify_center()
+        .gap(9.0)
+        .clip()
+        .hover_bg(album_tint)
+        .id(WidgetId::MediaPill)
+        .bg_canvas(Arc::new(move |rect, scale, cmds| {
+            let phys = rect.snap_physical(scale);
+            let ph = snap_hairline_px(2.0, scale);
+            let py = phys.y + phys.h - ph;
+            cmds.push(PaintCmd::SolidQuad {
+                rect: PhysicalRect {
+                    x: phys.x,
+                    y: py,
+                    w: phys.w,
+                    h: ph,
+                },
+                color: prog_track,
+            });
+            let fw = ((phys.w as f32) * media_frac).round() as i32;
+            if fw > 0 {
+                cmds.push(PaintCmd::SolidQuad {
+                    rect: PhysicalRect {
+                        x: phys.x,
+                        y: py,
+                        w: fw,
+                        h: ph,
+                    },
+                    color: album_v,
+                });
+            }
+        }))
+        .child(eq_bars)
+        .child(text(media_label, FontRole::SansMedium, 12.0, v2.text_primary).shrink(0.0));
+    if !media_artist.is_empty() {
+        media_pill = media_pill.child(
+            text(media_artist, FontRole::SansRegular, 11.0, v2.text_muted).shrink(0.0),
+        );
+    }
+    if media_open {
+        media_pill = media_pill.bg(album_tint);
+    }
+
+    // Right Zone: IME + Tray + Hardware Cluster + Clock + 4x4 ■
+    let fold_glyph = if config.bar.edge == BarEdge::Top {
+        "v"
+    } else {
+        "^"
+    };
+    let mut tray_zone = row()
+        .h(logical_h)
+        .px(11.0)
+        .align_center()
+        .gap(9.0)
+        .hover_bg(v2.elev_sub)
+        .id(WidgetId::Custom("tray".into()))
+        .children([
+            row()
+                .px(5.0)
+                .py(2.0)
+                .bg(v2.elev_sub)
+                .align_center()
+                .justify_center()
+                .child(text("EN", FontRole::SansMedium, 10.5, v2.text_primary)),
+            svg_icon("proxy", ICON_PROXY_SVG, 13.5, v2.sig_secondary),
+            svg_icon("shield", ICON_SHIELD_SVG, 13.5, v2.text_secondary),
+            text(
+                format!("{fold_glyph} {tray_count}"),
+                FontRole::Mono,
+                10.0,
+                if tray_open { v2.sig_vivid } else { v2.text_muted },
+            ),
+        ]);
+    if tray_open {
+        tray_zone = apply_active_trigger(tray_zone, config.bar.edge, v2.tint, v2.sig_vivid);
+    }
+
+    let vol_str = if muted {
+        "MUTE".to_string()
+    } else {
+        format!("{volume_pct}%")
+    };
+    let vol_col = if muted || volume_pct > config.controls.overdrive_threshold_pct {
+        v2.sig_tertiary
+    } else {
+        v2.text_primary
+    };
+    let mut ctrl_zone = row()
+        .h(logical_h)
+        .px(12.0)
+        .align_center()
+        .gap(12.0)
+        .hover_bg(v2.elev_sub)
+        .id(WidgetId::StatusCluster)
+        .children([
+            svg_icon(
+                "wifi",
+                ICON_WIFI_SVG,
+                14.0,
+                if sys.network.wifi_enabled {
+                    v2.text_secondary
+                } else {
+                    v2.text_muted
+                },
+            ),
+            row().align_center().gap(5.0).children([
+                svg_icon("vol", ICON_VOL_SVG, 14.0, v2.text_secondary),
+                text(vol_str, FontRole::Mono, 11.5, vol_col),
+            ]),
+            row().align_center().gap(5.0).children([
+                svg_icon("bat", ICON_BAT_SVG, 14.0, v2.text_secondary),
+                text(
+                    if sys.battery.charging {
+                        format!("+{bat_pct}%")
+                    } else {
+                        format!("{bat_pct}%")
+                    },
+                    FontRole::Mono,
+                    11.5,
+                    v2.text_primary,
+                ),
+            ]),
+        ]);
+    if control_open {
+        ctrl_zone = apply_active_trigger(ctrl_zone, config.bar.edge, v2.tint, v2.sig_vivid);
+    }
+
+    let time_str = now_local.format("%H:%M").to_string();
+    let date_str = now_local.format("%a %d").to_string();
+    let mut clk_zone = row()
+        .h(logical_h)
+        .px(13.0)
+        .align_center()
+        .gap(9.0)
+        .hover_bg(v2.elev_sub)
+        .id(WidgetId::ClockTrigger)
+        .children([
+            text(time_str, FontRole::Mono, 13.0, v2.text_primary),
+            text(date_str, FontRole::SansRegular, 11.0, v2.text_muted),
+            square(4.0, unread_color),
+        ]);
+    if inbox_open {
+        clk_zone = apply_active_trigger(clk_zone, config.bar.edge, v2.tint, v2.sig_vivid);
+    }
+
+    if is_tri {
+        // Form B: 3 independent 0px floating islands (`1fr | auto | 1fr`, `min-gap: 14px`)
+        let left_island = apply_surface_chrome(
+            row()
+                .h(logical_h)
+                .align_center()
+                .min_w(0.0)
+                .clip()
+                .children([
+                    start_btn.shrink(0.0),
+                    vsep(),
+                    ws_wrap.shrink(0.0),
+                    vsep(),
+                    focus_el,
+                ]),
+            &v2,
+            0.0,
+            config.theme.outline_1px,
+        )
+        .surface_region();
+
+        let right_island = apply_surface_chrome(
+            row()
+                .h(logical_h)
+                .align_center()
+                .shrink(0.0)
+                .children([
+                    tray_zone.shrink(0.0),
+                    vsep(),
+                    ctrl_zone.shrink(0.0),
+                    vsep(),
+                    clk_zone.shrink(0.0),
+                ]),
+            &v2,
+            0.0,
+            config.theme.outline_1px,
+        )
+        .surface_region();
+
         let left_wing = row()
             .grow(1.0)
             .basis(0.0)
             .min_w(0.0)
             .h(logical_h)
-            .align_center()
-            .clip()
-            .children([start_btn.shrink(0.0), ws_wrap.shrink(0.0), focus_el]);
+            .align_stretch()
+            .child(left_island);
 
         let right_wing = row()
             .grow(1.0)
             .basis(0.0)
+            .min_w(0.0)
             .h(logical_h)
-            .align_center()
+            .align_stretch()
             .justify_end()
-            .children([
-                row().h(logical_h).align_center().shrink(0.0).child(vsep()),
-                tray_zone.shrink(0.0),
-                row().h(logical_h).align_center().shrink(0.0).child(vsep()),
-                ctrl_zone.shrink(0.0),
-                row().h(logical_h).align_center().shrink(0.0).child(vsep()),
-                clk_zone.shrink(0.0),
-            ]);
+            .child(right_island);
 
-        root = root.children([left_wing, media_pill.shrink(0.0), right_wing]);
+        let mut root = apply_tri_bridge(
+            row()
+                .w(logical_w)
+                .h(logical_h)
+                .align_stretch()
+                .gap(V2Metrics::BAR_TRI_MIN_GAP_PX),
+        );
+        if show_media {
+            let center_island = apply_surface_chrome(
+                row().h(logical_h).align_center().child(media_pill),
+                &v2,
+                0.0,
+                config.theme.outline_1px,
+            )
+            .shrink(0.0)
+            .surface_region();
+            root = root.children([left_wing, center_island, right_wing]);
+        } else {
+            root = root.children([left_wing, right_wing]);
+        }
+        return root;
     }
 
-    root
+    // Form A (Locked Default): Single Detached 0px Architectural Rail (`1fr | auto | 1fr`)
+    let left_wing = row()
+        .grow(1.0)
+        .basis(0.0)
+        .min_w(0.0)
+        .h(logical_h)
+        .align_center()
+        .clip()
+        .children([
+            start_btn.shrink(0.0),
+            vsep(),
+            ws_wrap.shrink(0.0),
+            vsep(),
+            focus_el,
+        ]);
+
+    let right_wing = row()
+        .grow(1.0)
+        .basis(0.0)
+        .min_w(0.0)
+        .h(logical_h)
+        .align_center()
+        .justify_end()
+        .children([
+            tray_zone.shrink(0.0),
+            vsep(),
+            ctrl_zone.shrink(0.0),
+            vsep(),
+            clk_zone.shrink(0.0),
+        ]);
+
+    let mut rail = apply_surface_chrome(
+        row().w(logical_w).h(logical_h).align_stretch(),
+        &v2,
+        V2Metrics::CORNER_TICK_PX,
+        config.theme.outline_1px,
+    )
+    .surface_region();
+
+    if show_media {
+        rail = rail.children([left_wing, media_pill.shrink(0.0), right_wing]);
+    } else {
+        rail = rail.children([left_wing, right_wing]);
+    }
+    rail
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sigv_chroma::{ChromaPolarity, ChromaScheme, static_preset};
 
     fn mk_ws(count: u8, focused: u8) -> Vec<WorkspaceInfo> {
         (1..=count)
@@ -903,9 +1228,7 @@ mod tests {
         let mut w4 = W4MotionState::default();
         let t0 = Instant::now();
         assert_eq!(w4.consume_wheel_delta(1.0, t0), 1);
-        // Within 140ms cooldown -> ignored
         assert_eq!(w4.consume_wheel_delta(1.0, t0 + Duration::from_millis(50)), 0);
-        // After 140ms cooldown -> fires again
         assert_eq!(w4.consume_wheel_delta(-1.0, t0 + Duration::from_millis(160)), -1);
     }
 
@@ -915,13 +1238,10 @@ mod tests {
         let motion = MotionSpec::default();
         let t0 = Instant::now();
 
-        // Focused on workspace 8 (last slot, pos = 4 inside 5-slot vernier [4..=8])
         let ws8 = mk_ws(8, 8);
         w4.observe_workspaces(&ws8, 5, motion, t0);
         assert!((w4.current_blade_slot_offset(motion, t0) - 4.0).abs() < 0.001);
 
-        // Opening a window on workspace 8 causes Niri to append empty workspace 9,
-        // shifting workspace 8 from pos = 4 to pos = 3 inside [5..=9] while focus stays on 8.
         let ws9 = mk_ws(9, 8);
         let t1 = t0 + Duration::from_millis(50);
         w4.observe_workspaces(&ws9, 5, motion, t1);
@@ -930,16 +1250,18 @@ mod tests {
     }
 
     #[test]
-    fn horizontal_bar_centers_media_pill_at_exact_screen_midpoint() {
-        let cfg = SigvConfig::default();
-        let tokens = sigv_chroma::static_preset(ChromaScheme::Obsidian)
-            .for_polarity(sigv_chroma::ChromaPolarity::Dark)
+    fn horizontal_bar_centers_media_pill_in_both_form_a_and_form_b() {
+        let tokens = static_preset(ChromaScheme::Obsidian)
+            .for_polarity(ChromaPolarity::Dark)
             .clone();
         let comp = CompositorSnapshot {
             backend_name: "mock".into(),
             workspaces: mk_ws(4, 1),
             focused_window_app_id: Some("kitty".into()),
-            focused_window_title: Some("Very long window title that must never push the centered media pill off axis".into()),
+            focused_window_title: Some(
+                "Very long window title that must never push the centered media pill off axis"
+                    .into(),
+            ),
         };
         let mut sys = SystemSnapshot::default();
         sys.media.title = "Aruarian Dance".into();
@@ -951,30 +1273,95 @@ mod tests {
         let now = Instant::now();
         let mut engine = sigv_render::atlas::TextAndAtlasEngine::new();
 
-        for bar_w in [1280.0_f32, 1920.0_f32] {
-            let root = build_sigv_bar(
-                &cfg, &tokens, &tokens, &comp, &sys, 68, false, &mapped, &w4, motion, 0, bar_w, 38.0,
-                now,
-            );
-            let scene = sigv_render::layout::compute_scene(
-                root,
-                Some(bar_w),
-                Some(38.0),
-                1.0,
-                None,
-                &mut engine,
-            );
-            let pill = scene
-                .hits
-                .iter()
-                .find(|h| h.id == WidgetId::MediaPill)
-                .expect("media pill hit rect");
-            let pill_center = pill.rect.x + pill.rect.w * 0.5;
-            assert!(
-                (pill_center - bar_w * 0.5).abs() <= 1.0,
-                "media pill center {pill_center} != bar midpoint {} for width {bar_w}",
-                bar_w * 0.5
-            );
+        for form in [BarForm::Rail, BarForm::TriIsland] {
+            let mut cfg = SigvConfig::default();
+            cfg.bar.form = form;
+            for bar_w in [1252.0_f32, 1892.0_f32] {
+                let root = build_sigv_bar(
+                    &cfg, &tokens, &tokens, &comp, &sys, 68, false, &mapped, &w4, motion, 0,
+                    bar_w, 38.0, now,
+                );
+                let scene = sigv_render::layout::compute_scene(
+                    root,
+                    Some(bar_w),
+                    Some(38.0),
+                    1.0,
+                    None,
+                    &mut engine,
+                );
+                let pill = scene
+                    .hits
+                    .iter()
+                    .find(|h| h.id == WidgetId::MediaPill)
+                    .expect("media pill hit rect");
+                let pill_center = pill.rect.x + pill.rect.w * 0.5;
+                assert!(
+                    (pill_center - bar_w * 0.5).abs() <= 1.0,
+                    "{form:?}: media pill center {pill_center} != bar midpoint {} for width {bar_w}",
+                    bar_w * 0.5
+                );
+                if form == BarForm::Rail {
+                    assert_eq!(scene.surface_regions.len(), 1);
+                } else {
+                    assert_eq!(scene.surface_regions.len(), 3);
+                    // Verify exposed live wallpaper gaps between islands (>= 14px)
+                    let left = scene.surface_regions[0];
+                    let mid = scene.surface_regions[1];
+                    let right = scene.surface_regions[2];
+                    assert!(mid.x - (left.x + left.w) >= 13.5);
+                    assert!(right.x - (mid.x + mid.w) >= 13.5);
+                }
+            }
         }
+    }
+
+    #[test]
+    fn form_b_unmaps_center_island_completely_when_media_idle() {
+        let mut cfg = SigvConfig::default();
+        cfg.bar.form = BarForm::TriIsland;
+        let tokens = static_preset(ChromaScheme::Obsidian)
+            .for_polarity(ChromaPolarity::Dark)
+            .clone();
+        let comp = CompositorSnapshot {
+            backend_name: "mock".into(),
+            workspaces: mk_ws(5, 2),
+            focused_window_app_id: Some("zed".into()),
+            focused_window_title: Some("bar.rs".into()),
+        };
+        let sys = SystemSnapshot::default(); // title empty, Stopped -> Idle
+        let mapped = BTreeSet::new();
+        let w4 = W4MotionState::default();
+        let motion = MotionSpec::default();
+        let mut engine = sigv_render::atlas::TextAndAtlasEngine::new();
+
+        let root = build_sigv_bar(
+            &cfg,
+            &tokens,
+            &tokens,
+            &comp,
+            &sys,
+            68,
+            false,
+            &mapped,
+            &w4,
+            motion,
+            0,
+            1892.0,
+            38.0,
+            Instant::now(),
+        );
+        let scene = sigv_render::layout::compute_scene(
+            root,
+            Some(1892.0),
+            Some(38.0),
+            1.0,
+            None,
+            &mut engine,
+        );
+        assert_eq!(scene.surface_regions.len(), 2, "only Left & Right islands should map when media is idle");
+        assert!(
+            !scene.hits.iter().any(|h| h.id == WidgetId::MediaPill),
+            "no empty MediaPill hit rect allowed when idle"
+        );
     }
 }

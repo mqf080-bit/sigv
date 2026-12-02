@@ -98,12 +98,17 @@ pub struct Element {
     pub style: Style,
     pub bg: Option<Rgba8>,
     pub hover_bg: Option<Rgba8>,
-    /// Optional full-bleed background canvas painted behind children (e.g. 42px faders, graticules).
+    /// Optional full-bleed background canvas painted behind children (e.g. grain, faders, graticules).
     pub bg_canvas: Option<CanvasPaintFn>,
+    /// Optional full-bleed foreground canvas painted above children & borders (e.g. corner micro-ticks).
+    pub fg_canvas: Option<CanvasPaintFn>,
     /// Optional full-bleed RGBA8 background image painted behind children (e.g. album sleeve).
     pub bg_image: Option<(String, u32, u32, Arc<Vec<u8>>)>,
     pub borders: Borders,
     pub clip: bool,
+    /// When `true`, records this element's laid-out logical rect in `ComputedScene::surface_regions`
+    /// for exact per-island `ext_background_effect_v1` blur & click-through `wl_region` sync.
+    pub surface_region: bool,
     pub id: Option<WidgetId>,
     pub kind: ElementKind,
     pub children: Vec<Element>,
@@ -120,9 +125,11 @@ impl Element {
             bg: None,
             hover_bg: None,
             bg_canvas: None,
+            fg_canvas: None,
             bg_image: None,
             borders: Borders::default(),
             clip: false,
+            surface_region: false,
             id: None,
             kind: ElementKind::Container,
             children: Vec::new(),
@@ -146,6 +153,16 @@ impl Element {
 
     pub fn min_h(mut self, px: f32) -> Self {
         self.style.min_size.height = length(px);
+        self
+    }
+
+    pub fn max_w(mut self, px: f32) -> Self {
+        self.style.max_size.width = length(px);
+        self
+    }
+
+    pub fn max_h(mut self, px: f32) -> Self {
+        self.style.max_size.height = length(px);
         self
     }
 
@@ -238,6 +255,16 @@ impl Element {
 
     pub fn bg_canvas(mut self, draw_fn: CanvasPaintFn) -> Self {
         self.bg_canvas = Some(draw_fn);
+        self
+    }
+
+    pub fn fg_canvas(mut self, draw_fn: CanvasPaintFn) -> Self {
+        self.fg_canvas = Some(draw_fn);
+        self
+    }
+
+    pub fn surface_region(mut self) -> Self {
+        self.surface_region = true;
         self
     }
 
@@ -367,9 +394,11 @@ pub fn text(content: impl Into<String>, role: FontRole, font_size: f32, color: R
         bg: None,
         hover_bg: None,
         bg_canvas: None,
+        fg_canvas: None,
         bg_image: None,
         borders: Borders::default(),
         clip: false,
+        surface_region: false,
         id: None,
         kind: ElementKind::Text {
             content: content.into(),
@@ -394,9 +423,11 @@ pub fn svg_icon(key: impl Into<String>, svg: &'static str, size: f32, color: Rgb
         bg: None,
         hover_bg: None,
         bg_canvas: None,
+        fg_canvas: None,
         bg_image: None,
         borders: Borders::default(),
         clip: false,
+        surface_region: false,
         id: None,
         kind: ElementKind::SvgIcon {
             key: key.into(),
@@ -415,9 +446,11 @@ pub fn canvas(draw_fn: CanvasPaintFn) -> Element {
         bg: None,
         hover_bg: None,
         bg_canvas: None,
+        fg_canvas: None,
         bg_image: None,
         borders: Borders::default(),
         clip: false,
+        surface_region: false,
         id: None,
         kind: ElementKind::Canvas(draw_fn),
         children: Vec::new(),
@@ -436,9 +469,11 @@ pub fn rgba_image(
         bg: None,
         hover_bg: None,
         bg_canvas: None,
+        fg_canvas: None,
         bg_image: None,
         borders: Borders::default(),
         clip: false,
+        surface_region: false,
         id: None,
         kind: ElementKind::RgbaImage {
             key: key.into(),
@@ -494,12 +529,14 @@ pub struct HitRegion {
     pub clip: Option<LogicalRect>,
 }
 
-/// Output of a single layout pass: ready-to-render `PaintCmd` stream + `HitRegion` list.
+/// Output of a single layout pass: ready-to-render `PaintCmd` stream + `HitRegion` list +
+/// explicit logical `surface_regions` for per-island Wayland blur & click-through input masks.
 pub struct ComputedScene {
     pub content_width: f32,
     pub content_height: f32,
     pub commands: Vec<PaintCmd>,
     pub hits: Vec<HitRegion>,
+    pub surface_regions: Vec<LogicalRect>,
 }
 
 impl ComputedScene {
@@ -545,9 +582,11 @@ struct FlatNode {
     bg: Option<Rgba8>,
     hover_bg: Option<Rgba8>,
     bg_canvas: Option<CanvasPaintFn>,
+    fg_canvas: Option<CanvasPaintFn>,
     bg_image: Option<(String, u32, u32, Arc<Vec<u8>>)>,
     borders: Borders,
     clip: bool,
+    surface_region: bool,
     id: Option<WidgetId>,
     kind: ElementKind,
     taffy_id: NodeId,
@@ -696,6 +735,7 @@ pub fn compute_scene_interactive(
     let root_layout = tree.layout(root_taffy).copied().unwrap_or_default();
     let mut commands = Vec::with_capacity(nodes.len() * 2);
     let mut hits = Vec::new();
+    let mut surface_regions = Vec::new();
 
     let root_bounds = (root_layout.size.width, root_layout.size.height);
 
@@ -711,6 +751,7 @@ pub fn compute_scene_interactive(
         &mut nodes,
         &mut commands,
         &mut hits,
+        &mut surface_regions,
     );
 
     ComputedScene {
@@ -718,6 +759,7 @@ pub fn compute_scene_interactive(
         content_height: root_layout.size.height,
         commands,
         hits,
+        surface_regions,
     }
 }
 
@@ -763,9 +805,11 @@ fn build_taffy_recursive(
         bg: el.bg,
         hover_bg: el.hover_bg,
         bg_canvas: el.bg_canvas,
+        fg_canvas: el.fg_canvas,
         bg_image: el.bg_image,
         borders: el.borders,
         clip: el.clip,
+        surface_region: el.surface_region,
         id: el.id,
         kind: el.kind,
         taffy_id,
@@ -797,6 +841,7 @@ fn emit_recursive(
     nodes: &mut [FlatNode],
     commands: &mut Vec<PaintCmd>,
     hits: &mut Vec<HitRegion>,
+    surface_regions: &mut Vec<LogicalRect>,
 ) {
     let taffy_id = nodes[idx].taffy_id;
     let layout = tree.layout(taffy_id).copied().unwrap_or_default();
@@ -807,6 +852,10 @@ fn emit_recursive(
         layout.size.height,
     );
     let rest_phys = rect.snap_physical(scale);
+
+    if nodes[idx].surface_region && rect.w > 0.5 && rect.h > 0.5 {
+        surface_regions.push(rect);
+    }
 
     let is_hovered = nodes[idx]
         .id
@@ -1084,7 +1133,12 @@ fn emit_recursive(
             nodes,
             commands,
             hits,
+            surface_regions,
         );
+    }
+
+    if let Some(draw_fn) = &nodes[idx].fg_canvas {
+        draw_fn(face_rect, scale, commands);
     }
 
     // Step 3: Crisp interior press micro-flash quad decaying over 140ms SIGV Expo Exit.

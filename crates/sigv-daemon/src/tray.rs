@@ -5,12 +5,14 @@
 
 use std::time::Instant;
 
-use sigv_chroma::{ChromaMaterial, ChromaScheme, PolarityTokens, Rgba8};
+use sigv_chroma::{PolarityTokens, Rgba8};
 use sigv_config::{BarEdge, Material, Polarity, SigvConfig};
 use sigv_motion::MotionSpec;
 use sigv_render::SurfaceId;
 use sigv_render::atlas::FontRole;
+use sigv_render::kit::apply_surface_chrome;
 use sigv_render::layout::{Element, WidgetId, col, row, svg_icon, text};
+use sigv_render::tokens::{V2Metrics, V2Tokens};
 use sigv_render::wayland::{
     CurtainEdge, LogicalMotionTransform, OverlayAnchor, OverlayLayer, OverlaySpec,
 };
@@ -173,22 +175,23 @@ impl TrayController {
         let count = items.len().clamp(1, 8) as u32;
         let width = (16 + count * 38 + count.saturating_sub(1) * 4).max(112);
 
+        let gap = V2Metrics::POPOVER_GAP_PX;
         let (anchor, margin, curtain, shift_vec) = match config.bar.edge {
             BarEdge::Bottom => (
                 OverlayAnchor::BottomRight,
-                (0, 272, 14, 0),
+                (0, 270, gap, 0),
                 CurtainEdge::Bottom,
                 (0.0, 1.0),
             ),
             BarEdge::Top => (
                 OverlayAnchor::TopRight,
-                (14, 272, 0, 0),
+                (gap, 270, 0, 0),
                 CurtainEdge::Top,
                 (0.0, -1.0),
             ),
             BarEdge::Left => (
                 OverlayAnchor::BottomLeft,
-                (0, 0, 184, 14),
+                (0, 0, 184, gap),
                 CurtainEdge::Left,
                 (-1.0, 0.0),
             ),
@@ -253,11 +256,12 @@ impl TrayController {
         logical_h: f32,
     ) -> Element {
         let dark = config.theme.polarity == Polarity::Dark;
-        let material = match config.theme.material {
-            Material::Blur => ChromaMaterial::Blur,
-            Material::Matte => ChromaMaterial::Matte,
-        };
-        let palette = tokens.to_palette(ChromaScheme::Vivid, material);
+        let v2 = V2Tokens::from_polarity(
+            tokens,
+            config.theme.polarity,
+            config.theme.material,
+            config.theme.grain_opacity,
+        );
         let elev_sub = if dark {
             Rgba8::rgba(255, 255, 255, 14)
         } else {
@@ -269,18 +273,18 @@ impl TrayController {
             tokens.sig_soft.with_alpha_f32(0.66)
         };
 
-        let mut strip = row()
-            .w(logical_w)
-            .h(logical_h)
-            .px(8.0)
-            .align_center()
-            .justify_center()
-            .gap(4.0)
-            .bg(palette.surface_base);
-
-        if config.theme.outline_1px {
-            strip = strip.border_all(1.0, tokens.outline);
-        }
+        let mut strip = apply_surface_chrome(
+            row()
+                .w(logical_w)
+                .h(logical_h)
+                .px(8.0)
+                .align_center()
+                .justify_center()
+                .gap(4.0),
+            &v2,
+            V2Metrics::CORNER_TICK_PX,
+            config.theme.outline_1px,
+        );
 
         if items.is_empty() {
             strip = strip.child(text("NO SNI", FontRole::Mono, 10.0, tokens.text_muted));

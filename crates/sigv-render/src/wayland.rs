@@ -14,7 +14,7 @@ use calloop::channel::{Channel, Event as ChannelEvent};
 use calloop::timer::{TimeoutAction, Timer};
 use calloop::{EventLoop, LoopHandle, LoopSignal, RegistrationToken};
 use calloop_wayland_source::WaylandSource;
-use sigv_config::BarEdge;
+use sigv_config::{BarEdge, BarForm};
 use smithay_client_toolkit::compositor::{
     CompositorHandler, CompositorState, FrameCallbackData, Region,
 };
@@ -104,13 +104,27 @@ pub enum WakeSignal {
     Shutdown,
 }
 
-/// Active `sigv-bar` geometry and blur material configuration.
+/// Active detached floating `sigv-bar` geometry, form, and blur material configuration (`SURFACES_V2.md §1`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BarGeometry {
     pub edge: BarEdge,
+    pub form: BarForm,
     pub height_px: u32,
     pub left_width_px: u32,
+    /// Outer floating margins `(top, right, bottom, left)` in logical pixels.
+    pub margin: (i32, i32, i32, i32),
     pub blur_enabled: bool,
+}
+
+impl BarGeometry {
+    /// Compute canonical SIGV v2.0 floating outer margins for `edge` (`10px` anchored / `14px` lateral).
+    pub const fn floating_margin(edge: BarEdge) -> (i32, i32, i32, i32) {
+        match edge {
+            BarEdge::Bottom => (0, V2Metrics::BAR_MARGIN_H_PX, V2Metrics::BAR_MARGIN_V_PX, V2Metrics::BAR_MARGIN_H_PX),
+            BarEdge::Top => (V2Metrics::BAR_MARGIN_V_PX, V2Metrics::BAR_MARGIN_H_PX, 0, V2Metrics::BAR_MARGIN_H_PX),
+            BarEdge::Left => (V2Metrics::BAR_MARGIN_H_PX, 0, V2Metrics::BAR_MARGIN_H_PX, V2Metrics::BAR_MARGIN_V_PX),
+        }
+    }
 }
 
 /// Layer depth for lazy transient surfaces.
@@ -496,6 +510,7 @@ struct HostState {
     active_drag: Option<(SurfaceId, WidgetId, LogicalRect)>,
     bar_c3: Concept3Tracker,
     last_applied_bar_blur: Option<Vec<(i32, i32, i32, i32)>>,
+    last_applied_bar_input: Option<Vec<(i32, i32, i32, i32)>>,
     app: Box<dyn ShellApp>,
 
     // Keep Wayland Connection last so wl_display outlives every Vulkan & Wayland proxy.
@@ -818,36 +833,76 @@ impl HostState {
                 geom.left_width_px as i32,
             ),
         };
+        let (mt, mr, mb, ml) = geom.margin;
         self.bar_layer.set_anchor(anchor);
         self.bar_layer.set_size(req_w, req_h);
+        self.bar_layer.set_margin(mt, mr, mb, ml);
+        // Smithay / Niri LayerMap adds the anchored margin to `exclusive_zone` (`10 + 38 = 48px`
+        // horizontal, `10 + 48 = 58px` Left), keeping windows and popovers cleanly outside the bar.
         self.bar_layer.set_exclusive_zone(excl);
         self.bar_layer
             .set_keyboard_interactivity(KeyboardInteractivity::None);
-        self.sync_bar_blur_region();
+        self.last_applied_bar_blur = None;
+        self.last_applied_bar_input = None;
+        self.sync_bar_regions(&[]);
         self.bar_layer.commit();
         self.dirty = true;
     }
 
-    fn sync_bar_blur_region(&mut self) {
-        let Some(effect) = &self.bar_bg_effect else {
-            return;
-        };
-        let desired = if self.bar_geom.blur_enabled && self.logical_w > 0 && self.logical_h > 0 {
-            vec![(0, 0, self.logical_w as i32, self.logical_h as i32)]
+    /// Synchronize exact per-island `ext_background_effect_v1` blur and click-through input
+    /// regions for `sigv-bar` (Form A unified rail vs Form B Tri-Island with live wallpaper gaps).
+    fn sync_bar_regions(&mut self, surface_regions: &[LogicalRect]) {
+        let mut rects: Vec<(i32, i32, i32, i32)> = surface_regions
+            .iter()
+            .filter_map(|r| {
+                let x = r.x.round() as i32;
+                let y = r.y.round() as i32;
+                let w = ((r.x + r.w).round() as i32 - x).max(0);
+                let h = ((r.y + r.h).round() as i32 - y).max(0);
+                (w > 0 && h > 0).then_some((x, y, w, h))
+            })
+            .collect();
+        if rects.is_empty() && self.logical_w > 0 && self.logical_h > 0 {
+            rects.push((0, 0, self.logical_w as i32, self.logical_h as i32));
+        }
+
+        if let Some(effect) = &self.bar_bg_effect {
+            let desired_blur = if self.bar_geom.blur_enabled {
+                rects.clone()
+            } else {
+                Vec::new()
+            };
+            if self.last_applied_bar_blur.as_ref() != Some(&desired_blur)
+                && let Ok(region) = Region::new(&self.compositor_state)
+            {
+                // Always submit an explicit wl_region (empty when blur is off) so Niri
+                // `layer-rule { blur true }` never blurs Matte mode or Form B transparent gaps.
+                for &(x, y, w, h) in &desired_blur {
+                    region.add(x, y, w, h);
+                }
+                effect.set_blur_region(Some(region.wl_region()));
+                self.last_applied_bar_blur = Some(desired_blur);
+            }
+        }
+
+        let desired_input = if self.bar_geom.form == BarForm::TriIsland && !rects.is_empty() {
+            rects
         } else {
             Vec::new()
         };
-        if self.last_applied_bar_blur.as_ref() == Some(&desired) {
-            return;
-        }
-        // Always submit an explicit wl_region (empty when blur is off) so compositor
-        // layer-rules (`blur true`) never fall back to full-surface blur in Matte mode.
-        if let Ok(region) = Region::new(&self.compositor_state) {
-            for &(x, y, w, h) in &desired {
-                region.add(x, y, w, h);
+        if self.last_applied_bar_input.as_ref() != Some(&desired_input) {
+            if desired_input.is_empty() {
+                self.bar_layer.wl_surface().set_input_region(None);
+                self.last_applied_bar_input = Some(Vec::new());
+            } else if let Ok(region) = Region::new(&self.compositor_state) {
+                for &(x, y, w, h) in &desired_input {
+                    region.add(x, y, w, h);
+                }
+                self.bar_layer
+                    .wl_surface()
+                    .set_input_region(Some(region.wl_region()));
+                self.last_applied_bar_input = Some(desired_input);
             }
-            effect.set_blur_region(Some(region.wl_region()));
-            self.last_applied_bar_blur = Some(desired);
         }
     }
 
@@ -1051,14 +1106,15 @@ impl HostState {
 
         let desired_bar = self.app.bar_geometry();
         if desired_bar != self.bar_geom {
-            let edge_changed = desired_bar.edge != self.bar_geom.edge
+            let layer_geom_changed = desired_bar.edge != self.bar_geom.edge
                 || desired_bar.height_px != self.bar_geom.height_px
-                || desired_bar.left_width_px != self.bar_geom.left_width_px;
+                || desired_bar.left_width_px != self.bar_geom.left_width_px
+                || desired_bar.margin != self.bar_geom.margin;
             self.bar_geom = desired_bar;
-            if edge_changed {
+            if layer_geom_changed {
                 self.apply_bar_layer_geometry(desired_bar);
             } else {
-                self.sync_bar_blur_region();
+                // Force fresh scene layout & atomic per-island blur/input region sync in render_bar_if_dirty.
                 self.dirty = true;
             }
         }
@@ -1239,7 +1295,6 @@ impl HostState {
                 .wl_surface()
                 .set_buffer_scale(self.scale.round().max(1.0) as i32);
         }
-        self.sync_bar_blur_region();
 
         let colors = self.app.interaction_colors(&SurfaceId::Bar);
         let root = self
@@ -1253,6 +1308,9 @@ impl HostState {
             c3_sample.as_interaction(colors),
             &mut self.text_engine,
         );
+        // Sync per-island blur & click-through input regions right before Vulkan present so
+        // they commit atomically on the exact same wl_surface frame with zero 1-frame lag.
+        self.sync_bar_regions(&scene.surface_regions);
 
         // Request next frame callback ONLY while bar animation (W4 glide or Concept 03) is active!
         if animating {
@@ -1540,6 +1598,7 @@ pub fn run_wayland_shell<A: ShellApp + 'static>(
         active_drag: None,
         bar_c3: Concept3Tracker::default(),
         last_applied_bar_blur: None,
+        last_applied_bar_input: None,
         app: Box::new(app),
     };
 

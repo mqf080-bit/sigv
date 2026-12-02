@@ -219,6 +219,19 @@ def main() -> int:
         run_cli(sigv_bin, rt_dir, "theme", "polarity", "light")
         run_cli(sigv_bin, rt_dir, "theme", "polarity", "dark")
 
+        # Verify v2 Phase 1 CLI controls (floating bar form/bridge, grain, display font, dashboard toggle)
+        assert "TriIsland" in run_cli(sigv_bin, rt_dir, "bar", "form", "tri-island")["message"]
+        assert "true" in run_cli(sigv_bin, rt_dir, "bar", "bridge", "on")["message"]
+        assert "false" in run_cli(sigv_bin, rt_dir, "bar", "bridge", "off")["message"]
+        assert "Rail" in run_cli(sigv_bin, rt_dir, "bar", "form", "rail")["message"]
+        assert "0.060" in run_cli(sigv_bin, rt_dir, "theme", "grain", "heavy")["message"]
+        assert "0.032" in run_cli(sigv_bin, rt_dir, "theme", "grain", "standard")["message"]
+        assert "font=02" in run_cli(sigv_bin, rt_dir, "theme", "font", "02")["message"]
+        assert "font=01" in run_cli(sigv_bin, rt_dir, "theme", "font", "01")["message"]
+        db_on = run_cli(sigv_bin, rt_dir, "toggle", "dashboard")
+        assert "sigv-dashboard" in db_on["metrics"]["mapped_surfaces"], db_on
+        run_cli(sigv_bin, rt_dir, "toggle", "dashboard")
+
         assert run_cli(sigv_bin, rt_dir, "reload")["message"] == "config reloaded"
 
         # Verify standalone M1 CLI utilities (motion-export, config-diff, optional chroma)

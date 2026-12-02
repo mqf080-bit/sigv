@@ -10,11 +10,13 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use sigv_chroma::{ChromaMaterial, ChromaScheme, PolarityTokens, Rgba8};
+use sigv_chroma::{PolarityTokens, Rgba8};
 use sigv_config::{Material, Polarity, SigvConfig};
 use sigv_motion::MotionSpec;
 use sigv_render::atlas::FontRole;
+use sigv_render::kit::apply_surface_chrome;
 use sigv_render::layout::{Element, PaintCmd, WidgetId, canvas, col, row, spacer, square, text};
+use sigv_render::tokens::{V2Metrics, V2Tokens};
 use sigv_render::wayland::{
     CurtainEdge, LogicalMotionTransform, OverlayAnchor, OverlayLayer, OverlaySpec,
 };
@@ -298,9 +300,9 @@ impl NotifyController {
         }
 
         let top_margin = if config.bar.edge == sigv_config::BarEdge::Top {
-            54
+            V2Metrics::POPOVER_GAP_PX
         } else {
-            20
+            V2Metrics::NOTIFY_MARGIN_PX
         };
 
         // Keep Wayland surface height fixed at MAX_NOTIFY_H with exact per-card blur/input rects
@@ -309,7 +311,7 @@ impl NotifyController {
             id: SurfaceId::Notify,
             layer: OverlayLayer::Overlay,
             anchor: OverlayAnchor::TopRight,
-            margin: (top_margin, 20, 0, 0),
+            margin: (top_margin, V2Metrics::NOTIFY_MARGIN_PX, 0, 0),
             width: NOTIFY_W,
             height: MAX_NOTIFY_H,
             keyboard_exclusive: false,
@@ -339,11 +341,12 @@ impl NotifyController {
         now: Instant,
     ) -> Element {
         let dark = config.theme.polarity == Polarity::Dark;
-        let material = match config.theme.material {
-            Material::Blur => ChromaMaterial::Blur,
-            Material::Matte => ChromaMaterial::Matte,
-        };
-        let palette = tokens.to_palette(ChromaScheme::Vivid, material);
+        let v2 = V2Tokens::from_polarity(
+            tokens,
+            config.theme.polarity,
+            config.theme.material,
+            config.theme.grain_opacity,
+        );
         let hover_sub = if dark {
             Rgba8::rgba(255, 255, 255, 16)
         } else {
@@ -384,14 +387,15 @@ impl NotifyController {
                 format!("{secs}s")
             };
 
-            let mut card_box = col()
-                .w(logical_w)
-                .h(CARD_EST_H as f32)
-                .bg(palette.surface_base)
-                .id(WidgetId::NotifyCard(card.item.id));
-            if config.theme.outline_1px {
-                card_box = card_box.border_all(1.0, tokens.outline);
-            }
+            let mut card_box = apply_surface_chrome(
+                col()
+                    .w(logical_w)
+                    .h(CARD_EST_H as f32)
+                    .id(WidgetId::NotifyCard(card.item.id)),
+                &v2,
+                V2Metrics::CORNER_TICK_PX,
+                config.theme.outline_1px,
+            );
 
             let meta_row = row()
                 .full_w()

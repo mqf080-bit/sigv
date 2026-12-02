@@ -38,16 +38,18 @@ enum Command {
     Metrics,
     /// Query current workspaces and focused window from active compositor backend.
     Workspaces,
-    /// Toggle a layer surface (bar, control, inbox, media, tray, launcher, osd, notify).
+    /// Toggle a layer surface (bar, control, inbox, media, tray, launcher, dashboard, osd, notify).
     Toggle { surface: String },
+    /// Lock the active Wayland session via two-stage `sigv-lock`.
+    Lock,
     /// Focus a workspace index via the active compositor backend.
     Workspace { idx: u8 },
-    /// Live-update theme polarity, material, chroma scheme, or wallpaper on running daemon.
+    /// Live-update theme polarity, material, chroma scheme, wallpaper, grain, or clock font.
     Theme {
         #[command(subcommand)]
         action: ThemeAction,
     },
-    /// Live-update sigv-bar placement (bottom | top | left).
+    /// Live-update floating sigv-bar placement, form (rail | tri-island), or bridge hairline.
     Bar {
         #[command(subcommand)]
         action: BarAction,
@@ -120,12 +122,20 @@ enum ThemeAction {
     Scheme { value: String },
     /// Set wallpaper path (single-decode OKLCH + Layer::Background update).
     Wallpaper { path: PathBuf },
+    /// Set mineral film grain opacity (eco | standard | heavy | <float 0.0..0.12>).
+    Grain { value: String },
+    /// Set monumental display clock font preset (01..06).
+    Font { value: String },
 }
 
 #[derive(Debug, Subcommand)]
 enum BarAction {
     /// Set bar edge placement (bottom | top | left).
     Edge { value: String },
+    /// Set floating bar form (rail | tri-island | toggle).
+    Form { value: String },
+    /// Toggle optional 1px hairline bridge behind Form B Tri-Island gaps (on | off | toggle).
+    Bridge { value: String },
 }
 
 #[derive(Debug, Subcommand)]
@@ -326,6 +336,7 @@ fn main() {
         Command::Metrics => CliRequest::Metrics,
         Command::Workspaces => CliRequest::Workspaces,
         Command::Toggle { surface } => CliRequest::Toggle { surface },
+        Command::Lock => CliRequest::Lock,
         Command::Workspace { idx } => CliRequest::FocusWorkspace { idx },
         Command::Theme { action } => match action {
             ThemeAction::Polarity { value } => CliRequest::SetTheme {
@@ -333,18 +344,24 @@ fn main() {
                 material: None,
                 scheme: None,
                 wallpaper: None,
+                grain: None,
+                display_font: None,
             },
             ThemeAction::Material { value } => CliRequest::SetTheme {
                 polarity: None,
                 material: Some(value),
                 scheme: None,
                 wallpaper: None,
+                grain: None,
+                display_font: None,
             },
             ThemeAction::Scheme { value } => CliRequest::SetTheme {
                 polarity: None,
                 material: None,
                 scheme: Some(value),
                 wallpaper: None,
+                grain: None,
+                display_font: None,
             },
             ThemeAction::Wallpaper { path } => {
                 let abs = path.canonicalize().unwrap_or(path);
@@ -353,11 +370,31 @@ fn main() {
                     material: None,
                     scheme: None,
                     wallpaper: Some(abs.to_string_lossy().into_owned()),
+                    grain: None,
+                    display_font: None,
                 }
             }
+            ThemeAction::Grain { value } => CliRequest::SetTheme {
+                polarity: None,
+                material: None,
+                scheme: None,
+                wallpaper: None,
+                grain: Some(value),
+                display_font: None,
+            },
+            ThemeAction::Font { value } => CliRequest::SetTheme {
+                polarity: None,
+                material: None,
+                scheme: None,
+                wallpaper: None,
+                grain: None,
+                display_font: Some(value),
+            },
         },
         Command::Bar { action } => match action {
             BarAction::Edge { value } => CliRequest::SetBarEdge { edge: value },
+            BarAction::Form { value } => CliRequest::SetBarForm { form: value },
+            BarAction::Bridge { value } => CliRequest::SetBarBridge { value },
         },
         Command::Osd { action } => match action {
             OsdAction::Vol { value, muted } => CliRequest::ShowOsd {

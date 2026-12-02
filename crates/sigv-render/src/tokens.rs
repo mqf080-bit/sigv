@@ -21,11 +21,16 @@ impl V2Metrics {
     pub const BAR_MARGIN_H_PX: i32 = 14;
     /// Minimum gap between Form B Tri-Island modules (`SURFACES_V2.md §1.2`).
     pub const BAR_TRI_MIN_GAP_PX: f32 = 14.0;
-    /// Standard clearance gap between Floating Bar and anchored popovers.
+    /// Margin gap between an `exclusive_zone = 0` popover and the floating bar's reserved zone.
+    ///
+    /// In Smithay / Niri `wlr-layer-shell`, the floating bar's exclusive zone already reserves
+    /// `BAR_MARGIN_V_PX + BAR_HEIGHT_PX = 48px` (horizontal) or `BAR_MARGIN_V_PX + BAR_LEFT_WIDTH_PX = 58px`
+    /// (Left), so setting a popover's anchored edge margin to `POPOVER_GAP_PX = 10` yields exact
+    /// `58px` / `68px` clearance from the screen edge (`SURFACES_V2.md §7`).
     pub const POPOVER_GAP_PX: i32 = 10;
-    /// Total bottom/top popover clearance (`10 + 38 + 10 = 58px`, `SURFACES_V2.md §7`).
+    /// Total bottom/top screen-edge clearance (`10 + 38 + 10 = 58px`) for `exclusive_zone = -1` surfaces.
     pub const FLOAT_CLEARANCE_H_PX: i32 = 58;
-    /// Total Left-bar popover clearance (`10 + 48 + 10 = 68px`, `SURFACES_V2.md §7`).
+    /// Total Left-bar screen-edge clearance (`10 + 48 + 10 = 68px`) for `exclusive_zone = -1` surfaces.
     pub const FLOAT_CLEARANCE_LEFT_PX: i32 = 68;
     /// Lateral screen edge margin matching Form A/B & Niri default gaps.
     pub const SCREEN_EDGE_MARGIN_PX: i32 = 14;

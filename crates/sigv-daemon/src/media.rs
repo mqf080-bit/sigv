@@ -13,15 +13,17 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use sigv_chroma::{
-    ChromaMaterial, ChromaPolarity, ChromaScheme, ChromaTuning, ExtractionResult, PolarityTokens,
-    Rgba8, extract_from_dynamic_image,
+    ChromaPolarity, ChromaScheme, ChromaTuning, ExtractionResult, PolarityTokens, Rgba8,
+    extract_from_dynamic_image,
 };
 use sigv_config::{BarEdge, Material, Polarity, SigvConfig};
 use sigv_motion::MotionSpec;
 use sigv_render::atlas::FontRole;
+use sigv_render::kit::apply_surface_chrome;
 use sigv_render::layout::{
     Element, PaintCmd, WidgetId, canvas, col, row, square, svg_icon, text,
 };
+use sigv_render::tokens::{V2Metrics, V2Tokens};
 use sigv_render::wallpaper::decode_wallpaper_image;
 use sigv_render::wayland::{
     CurtainEdge, LogicalMotionTransform, OverlayAnchor, OverlayLayer, OverlaySpec,
@@ -282,22 +284,23 @@ impl MediaController {
             return None;
         }
 
+        let gap = V2Metrics::POPOVER_GAP_PX;
         let (anchor, margin, curtain, shift_vec) = match config.bar.edge {
             BarEdge::Bottom => (
                 OverlayAnchor::BottomCenter,
-                (0, 0, 14, 0),
+                (0, 0, gap, 0),
                 CurtainEdge::Bottom,
                 (0.0, 1.0),
             ),
             BarEdge::Top => (
                 OverlayAnchor::TopCenter,
-                (14, 0, 0, 0),
+                (gap, 0, 0, 0),
                 CurtainEdge::Top,
                 (0.0, -1.0),
             ),
             BarEdge::Left => (
                 OverlayAnchor::LeftCenter,
-                (0, 0, 0, 14),
+                (0, 0, 0, gap),
                 CurtainEdge::Left,
                 (-1.0, 0.0),
             ),
@@ -364,12 +367,13 @@ impl MediaController {
         now: Instant,
     ) -> Element {
         let dark = config.theme.polarity == Polarity::Dark;
-        let material = match config.theme.material {
-            Material::Blur => ChromaMaterial::Blur,
-            Material::Matte => ChromaMaterial::Matte,
-        };
         let tokens = self.album_tokens(config.theme.polarity, wallpaper_tokens);
-        let palette = tokens.to_palette(ChromaScheme::Vivid, material);
+        let v2 = V2Tokens::from_polarity(
+            tokens,
+            config.theme.polarity,
+            config.theme.material,
+            config.theme.grain_opacity,
+        );
         let elev_sub = if dark {
             Rgba8::rgba(255, 255, 255, 14)
         } else {
@@ -685,15 +689,15 @@ impl MediaController {
                 trans,
             ]);
 
-        let mut root = col()
-            .w(logical_w)
-            .h(logical_h)
-            .bg(palette.surface_base)
-            .children([sleeve, body]);
-        if config.theme.outline_1px {
-            root = root.border_all(1.0, tokens.outline);
-        }
-        root
+        apply_surface_chrome(
+            col()
+                .w(logical_w)
+                .h(logical_h)
+                .children([sleeve, body]),
+            &v2,
+            V2Metrics::CORNER_TICK_PX,
+            config.theme.outline_1px,
+        )
     }
 }
 

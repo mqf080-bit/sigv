@@ -66,6 +66,30 @@ pub enum BarEdge {
     Left,
 }
 
+/// Visual layout form of the detached floating `sigv-bar` (`SURFACES_V2.md §1`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum BarForm {
+    /// Form A (Locked Default): single detached 0px floating rail (`1fr | auto | 1fr`).
+    #[default]
+    Rail,
+    /// Form B (First-Class Toggle): 3 independent 0px floating islands exposing live wallpaper.
+    TriIsland,
+}
+
+/// Surface material preset for standalone `sigv-widget-*` desktop widgets (`SURFACES_V2.md §3.2`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum WidgetStyle {
+    /// Locked default: lightweight 1px gallery wireframe with adaptive contrast backing.
+    #[default]
+    Wireframe,
+    /// Single-pass 26px compositor backdrop blur.
+    Frosted,
+    /// 100% opaque `surface-base` Matte Solid.
+    Matte,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ThemeConfig {
@@ -79,6 +103,10 @@ pub struct ThemeConfig {
     pub sync_portal_color_scheme: bool,
     pub wallpaper_backend: WallpaperBackend,
     pub wallpaper: Option<PathBuf>,
+    /// Light-mode mineral film grain intensity (`0.000` Eco, `0.032` Standard, `0.060` Heavy).
+    pub grain_opacity: f32,
+    /// Locked 6-preset monumental display clock font ID (`"01"`..`"06"`, default `"01"`).
+    pub display_font: String,
 }
 
 impl Default for ThemeConfig {
@@ -94,6 +122,8 @@ impl Default for ThemeConfig {
             sync_portal_color_scheme: true,
             wallpaper_backend: WallpaperBackend::Builtin,
             wallpaper: None,
+            grain_opacity: 0.032,
+            display_font: "01".into(),
         }
     }
 }
@@ -102,6 +132,9 @@ impl Default for ThemeConfig {
 #[serde(default)]
 pub struct BarConfig {
     pub edge: BarEdge,
+    pub form: BarForm,
+    /// Optional 1px `--v-28` hairline bridge behind Form B Tri-Island gaps (`false` = Pure default).
+    pub tri_bridge: bool,
     pub height_px: u32,
     pub left_width_px: u32,
     pub vernier_slots: usize,
@@ -114,6 +147,8 @@ impl Default for BarConfig {
     fn default() -> Self {
         Self {
             edge: BarEdge::Bottom,
+            form: BarForm::Rail,
+            tri_bridge: false,
             height_px: 38,
             left_width_px: 48,
             vernier_slots: 5,
@@ -245,6 +280,8 @@ impl Default for StandaloneWidgetConfig {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct WidgetsConfig {
+    /// Surface material preset for standalone desktop widgets (`wireframe` | `frosted` | `matte`).
+    pub style: WidgetStyle,
     pub python_bin: PathBuf,
     pub helpers_dir: PathBuf,
     #[serde(default = "default_true")]
@@ -261,6 +298,7 @@ pub struct WidgetsConfig {
 impl Default for WidgetsConfig {
     fn default() -> Self {
         Self {
+            style: WidgetStyle::Wireframe,
             python_bin: PathBuf::from("helpers/.venv/bin/python"),
             helpers_dir: PathBuf::from("helpers"),
             auto_start_helpers: true,
@@ -271,6 +309,28 @@ impl Default for WidgetsConfig {
             weather_lon: 13.405,
             panel_slots: vec!["inbox.weather".into(), "inbox.agenda".into()],
             standalone: Vec::new(),
+        }
+    }
+}
+
+/// Two-stage `sigv-lock` (`ext-session-lock-v1`) configuration (`SURFACES_V2.md §2`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LockConfig {
+    /// Display clock font preset ID (`"01"`..`"06"`, locked default `"01"` Editorial Serif).
+    pub font_preset: String,
+    /// Optional sparse Stage 1 corner micro-widgets (`false` default for pure ambient rest).
+    pub stage1_micro_widgets: bool,
+    /// Stage 2 inactivity countdown before returning cleanly to Stage 1 (`12` seconds default).
+    pub inactivity_timeout_secs: u64,
+}
+
+impl Default for LockConfig {
+    fn default() -> Self {
+        Self {
+            font_preset: "01".into(),
+            stage1_micro_widgets: false,
+            inactivity_timeout_secs: 12,
         }
     }
 }
@@ -297,7 +357,7 @@ impl Default for PowerConfig {
     }
 }
 
-/// Complete modular SIGV configuration split across 6 TOML files under `$XDG_CONFIG_HOME/sigv/`.
+/// Complete modular SIGV configuration split across modular TOML files under `$XDG_CONFIG_HOME/sigv/`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct SigvConfig {
@@ -307,6 +367,7 @@ pub struct SigvConfig {
     pub motion: MotionConfig,
     pub widgets: WidgetsConfig,
     pub power: PowerConfig,
+    pub lock: LockConfig,
 }
 
 /// Leaf-level configuration modification record powering `Modified (N)` and `CONFIG DIFF`.
@@ -319,13 +380,14 @@ pub struct ConfigDiffEntry {
 }
 
 impl SigvConfig {
-    pub const MODULES: [&'static str; 6] = [
+    pub const MODULES: [&'static str; 7] = [
         "theme.toml",
         "bar.toml",
         "controls.toml",
         "motion.toml",
         "widgets.toml",
         "power.toml",
+        "lock.toml",
     ];
 
     fn load_file<T>(dir: &Path, file: &str) -> Result<T, ConfigError>
@@ -364,8 +426,8 @@ impl SigvConfig {
         })
     }
 
-    /// Load all 6 modular TOML files from a SIGV config directory (`$XDG_CONFIG_HOME/sigv`).
-    /// Missing files gracefully fall back to locked v1.0 defaults.
+    /// Load all modular TOML files from a SIGV config directory (`$XDG_CONFIG_HOME/sigv`).
+    /// Missing files and v1.0 files omitting v2 fields gracefully fall back to locked defaults.
     pub fn load_from_dir(dir: &Path) -> Result<Self, ConfigError> {
         Ok(Self {
             theme: Self::load_file(dir, "theme.toml")?,
@@ -374,10 +436,11 @@ impl SigvConfig {
             motion: Self::load_file(dir, "motion.toml")?,
             widgets: Self::load_file(dir, "widgets.toml")?,
             power: Self::load_file(dir, "power.toml")?,
+            lock: Self::load_file(dir, "lock.toml")?,
         })
     }
 
-    /// Atomically persist all 6 modular TOML files into `dir`.
+    /// Atomically persist all modular TOML files into `dir`.
     pub fn save_to_dir(&self, dir: &Path) -> Result<(), ConfigError> {
         Self::save_file_atomic(dir, "theme.toml", &self.theme)?;
         Self::save_file_atomic(dir, "bar.toml", &self.bar)?;
@@ -385,6 +448,7 @@ impl SigvConfig {
         Self::save_file_atomic(dir, "motion.toml", &self.motion)?;
         Self::save_file_atomic(dir, "widgets.toml", &self.widgets)?;
         Self::save_file_atomic(dir, "power.toml", &self.power)?;
+        Self::save_file_atomic(dir, "lock.toml", &self.lock)?;
         Ok(())
     }
 
@@ -392,7 +456,7 @@ impl SigvConfig {
         Ok(toml::to_string_pretty(&self.theme)?)
     }
 
-    /// Compute every leaf key modified away from the locked v1.0 defaults.
+    /// Compute every leaf key modified away from the locked v2.0 defaults.
     pub fn diff_from_defaults(&self) -> Vec<ConfigDiffEntry> {
         let def = Self::default();
         let mut out = Vec::new();
@@ -402,6 +466,7 @@ impl SigvConfig {
         diff_section("motion.toml", &def.motion, &self.motion, &mut out);
         diff_section("widgets.toml", &def.widgets, &self.widgets, &mut out);
         diff_section("power.toml", &def.power, &self.power, &mut out);
+        diff_section("lock.toml", &def.lock, &self.lock, &mut out);
         out
     }
 }
@@ -646,18 +711,51 @@ mod tests {
     use super::*;
 
     #[test]
-    fn default_config_matches_v1_locks() {
+    fn default_config_matches_v2_locks() {
         let cfg = SigvConfig::default();
         assert_eq!(cfg.theme.polarity, Polarity::Dark);
         assert_eq!(cfg.theme.material, Material::Blur);
         assert!(cfg.theme.outline_1px);
+        assert!((cfg.theme.grain_opacity - 0.032).abs() < 1e-6);
+        assert_eq!(cfg.theme.display_font, "01");
         assert_eq!(cfg.bar.edge, BarEdge::Bottom);
+        assert_eq!(cfg.bar.form, BarForm::Rail);
+        assert!(!cfg.bar.tri_bridge);
         assert_eq!(cfg.bar.height_px, 38);
         assert_eq!(cfg.bar.left_width_px, 48);
         assert_eq!(cfg.bar.vernier_slots, 5);
+        assert_eq!(cfg.widgets.style, WidgetStyle::Wireframe);
+        assert_eq!(cfg.lock.font_preset, "01");
+        assert!(!cfg.lock.stage1_micro_widgets);
+        assert_eq!(cfg.lock.inactivity_timeout_secs, 12);
         assert_eq!(cfg.motion.enter_ms, 200);
         assert_eq!(cfg.motion.exit_ms, 155);
         assert!(cfg.diff_from_defaults().is_empty());
+    }
+
+    #[test]
+    fn loads_legacy_v1_toml_with_v2_defaults() {
+        let dir = PathBuf::from(format!("/tmp/sigv-cfg-v1-compat-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+        fs::write(
+            dir.join("theme.toml"),
+            "polarity = \"light\"\nmaterial = \"matte\"\nscheme = \"obsidian\"\n",
+        )
+        .expect("write theme");
+        fs::write(dir.join("bar.toml"), "edge = \"top\"\nheight_px = 38\n").expect("write bar");
+
+        let loaded = SigvConfig::load_from_dir(&dir).expect("load legacy v1 config");
+        assert_eq!(loaded.theme.polarity, Polarity::Light);
+        assert_eq!(loaded.theme.material, Material::Matte);
+        assert!((loaded.theme.grain_opacity - 0.032).abs() < 1e-6);
+        assert_eq!(loaded.theme.display_font, "01");
+        assert_eq!(loaded.bar.edge, BarEdge::Top);
+        assert_eq!(loaded.bar.form, BarForm::Rail);
+        assert!(!loaded.bar.tri_bridge);
+        assert_eq!(loaded.widgets.style, WidgetStyle::Wireframe);
+        assert_eq!(loaded.lock.inactivity_timeout_secs, 12);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

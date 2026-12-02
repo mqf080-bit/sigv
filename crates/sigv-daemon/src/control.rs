@@ -10,13 +10,15 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use sigv_chroma::{ChromaMaterial, ChromaScheme, PolarityTokens, Rgba8};
+use sigv_chroma::{PolarityTokens, Rgba8};
 use sigv_config::{BarEdge, Material, Polarity, SigvConfig};
 use sigv_motion::MotionSpec;
 use sigv_render::atlas::FontRole;
+use sigv_render::kit::apply_surface_chrome;
 use sigv_render::layout::{
     Element, PaintCmd, WidgetId, canvas, col, row, spacer, square, svg_icon, text,
 };
+use sigv_render::tokens::{V2Metrics, V2Tokens};
 use sigv_render::wayland::{
     CurtainEdge, LogicalMotionTransform, OverlayAnchor, OverlayLayer, OverlaySpec,
 };
@@ -243,22 +245,24 @@ impl ControlController {
             return None;
         }
 
+        let gap = V2Metrics::POPOVER_GAP_PX;
+        let lat = V2Metrics::SCREEN_EDGE_MARGIN_PX;
         let (anchor, margin, curtain, shift_vec) = match config.bar.edge {
             BarEdge::Bottom => (
                 OverlayAnchor::BottomRight,
-                (0, 16, 14, 0),
+                (0, lat, gap, 0),
                 CurtainEdge::Bottom,
                 (0.0, 1.0),
             ),
             BarEdge::Top => (
                 OverlayAnchor::TopRight,
-                (14, 16, 0, 0),
+                (gap, lat, 0, 0),
                 CurtainEdge::Top,
                 (0.0, -1.0),
             ),
             BarEdge::Left => (
                 OverlayAnchor::BottomLeft,
-                (0, 0, 16, 14),
+                (0, 0, lat, gap),
                 CurtainEdge::Left,
                 (-1.0, 0.0),
             ),
@@ -323,11 +327,12 @@ impl ControlController {
         logical_h: f32,
     ) -> Element {
         let dark = config.theme.polarity == Polarity::Dark;
-        let material = match config.theme.material {
-            Material::Blur => ChromaMaterial::Blur,
-            Material::Matte => ChromaMaterial::Matte,
-        };
-        let palette = tokens.to_palette(ChromaScheme::Vivid, material);
+        let v2 = V2Tokens::from_polarity(
+            tokens,
+            config.theme.polarity,
+            config.theme.material,
+            config.theme.grain_opacity,
+        );
 
         let tint = if dark {
             tokens.sig_soft.with_alpha_f32(0.11)
@@ -847,15 +852,15 @@ impl ControlController {
             .border_top(1.0, hair)
             .children([swatches, scheme_row]);
 
-        let mut root = col()
-            .w(logical_w)
-            .h(logical_h)
-            .bg(palette.surface_base)
-            .children([top_zone, spacer(), perf_zone, footer]);
-        if config.theme.outline_1px {
-            root = root.border_all(1.0, tokens.outline);
-        }
-        root
+        apply_surface_chrome(
+            col()
+                .w(logical_w)
+                .h(logical_h)
+                .children([top_zone, spacer(), perf_zone, footer]),
+            &v2,
+            V2Metrics::CORNER_TICK_PX,
+            config.theme.outline_1px,
+        )
     }
 }
 

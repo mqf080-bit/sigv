@@ -14,7 +14,7 @@ pub mod wayland;
 use serde::{Deserialize, Serialize};
 use sigv_config::BarEdge;
 
-/// The 8 locked `wlr-layer-shell` surfaces plus extensible `sigv-widget-*` surfaces.
+/// Locked `wlr-layer-shell` surfaces plus extensible `sigv-widget-*` surfaces.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum SurfaceId {
@@ -24,6 +24,7 @@ pub enum SurfaceId {
     Media,
     Tray,
     Launcher,
+    Dashboard,
     Osd,
     Notify,
     Widget(String),
@@ -39,6 +40,7 @@ impl SurfaceId {
             Self::Media => "sigv-media".into(),
             Self::Tray => "sigv-tray".into(),
             Self::Launcher => "sigv-launcher".into(),
+            Self::Dashboard => "sigv-dashboard".into(),
             Self::Osd => "sigv-osd".into(),
             Self::Notify => "sigv-notify".into(),
             Self::Widget(name) => format!("sigv-widget-{name}"),
@@ -53,6 +55,7 @@ impl SurfaceId {
             "media" | "sigv-media" => Some(Self::Media),
             "tray" | "sigv-tray" => Some(Self::Tray),
             "launcher" | "sigv-launcher" => Some(Self::Launcher),
+            "dashboard" | "sigv-dashboard" => Some(Self::Dashboard),
             "osd" | "sigv-osd" => Some(Self::Osd),
             "notify" | "sigv-notify" => Some(Self::Notify),
             other if other.starts_with("widget:") => {

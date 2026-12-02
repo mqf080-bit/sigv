@@ -9,11 +9,13 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use sigv_chroma::{ChromaMaterial, ChromaScheme, PolarityTokens, Rgba8};
+use sigv_chroma::{PolarityTokens, Rgba8};
 use sigv_config::{BarEdge, Material, Polarity, SigvConfig};
 use sigv_motion::MotionSpec;
 use sigv_render::atlas::FontRole;
+use sigv_render::kit::apply_surface_chrome;
 use sigv_render::layout::{Element, PaintCmd, canvas, row, spacer, svg_icon, text};
+use sigv_render::tokens::{V2Metrics, V2Tokens};
 use sigv_render::wayland::{
     CurtainEdge, LogicalMotionTransform, OverlayAnchor, OverlayLayer, OverlaySpec,
 };
@@ -210,10 +212,12 @@ impl OsdController {
             return None;
         }
 
+        let gap = V2Metrics::POPOVER_GAP_PX;
+        let edge_m = V2Metrics::SCREEN_EDGE_MARGIN_PX;
         let (anchor, margin, curtain, shift_vec) = match config.bar.edge {
-            BarEdge::Bottom => (OverlayAnchor::BottomCenter, (0, 0, 14, 0), CurtainEdge::Bottom, (0.0, 1.0)),
-            BarEdge::Top => (OverlayAnchor::TopCenter, (14, 0, 0, 0), CurtainEdge::Top, (0.0, -1.0)),
-            BarEdge::Left => (OverlayAnchor::BottomCenter, (0, 0, 20, 0), CurtainEdge::Bottom, (0.0, 1.0)),
+            BarEdge::Bottom => (OverlayAnchor::BottomCenter, (0, 0, gap, 0), CurtainEdge::Bottom, (0.0, 1.0)),
+            BarEdge::Top => (OverlayAnchor::TopCenter, (gap, 0, 0, 0), CurtainEdge::Top, (0.0, -1.0)),
+            BarEdge::Left => (OverlayAnchor::BottomCenter, (0, 0, edge_m, 0), CurtainEdge::Bottom, (0.0, 1.0)),
         };
 
         let shift_px = (motion.shift_px * 0.72).round();
@@ -278,11 +282,12 @@ impl OsdController {
         now: Instant,
     ) -> Element {
         let dark = config.theme.polarity == Polarity::Dark;
-        let material = match config.theme.material {
-            Material::Blur => ChromaMaterial::Blur,
-            Material::Matte => ChromaMaterial::Matte,
-        };
-        let palette = tokens.to_palette(ChromaScheme::Vivid, material);
+        let v2 = V2Tokens::from_polarity(
+            tokens,
+            config.theme.polarity,
+            config.theme.material,
+            config.theme.grain_opacity,
+        );
 
         let val = self.display_value(motion, now);
         let pct_int = self.target_val.round() as u32;
@@ -397,17 +402,17 @@ impl OsdController {
         .grow(1.0)
         .h(24.0);
 
-        let mut root = row()
-            .w(logical_w)
-            .h(logical_h)
-            .px(14.0)
-            .align_center()
-            .gap(12.0)
-            .bg(palette.surface_base);
-
-        if config.theme.outline_1px {
-            root = root.border_all(1.0, tokens.outline);
-        }
+        let root = apply_surface_chrome(
+            row()
+                .w(logical_w)
+                .h(logical_h)
+                .px(14.0)
+                .align_center()
+                .gap(12.0),
+            &v2,
+            V2Metrics::CORNER_TICK_PX,
+            config.theme.outline_1px,
+        );
 
         let head_col = if self.muted || overdrive {
             tokens.sig_tertiary
