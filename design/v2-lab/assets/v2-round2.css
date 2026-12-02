@@ -1,0 +1,1424 @@
+/* ==========================================================================
+   SIGV // v2 Design Lab — Round 2 Live Desktop Shell Surfaces
+   Modules:
+     1) Floating sigv-bar (Form A Unified Rail & Form B Tri-Island, Bottom/Top/Left)
+     2) Three Redesigned Desktop Widgets (W1 Poster Clock, W2 Pixel-Aperture Album,
+        W3 Minimal Agenda/Telemetry) + Live Occlusion Auto-Sleep Mock Window
+     3) Two-Stage Lock Screen (sigv-lock: Stage 1 Ambient -> Stage 2 Hairline Auth
+        -> ■ Registration Squares -> Wrong Mechanical Shear -> 0px Pixel-Shutter)
+   Strict 0px geometry, quad-safe visuals, zero idle animations, Concept 3 snap.
+   ========================================================================== */
+
+/* ==========================================================================
+   SHARED LIVE DESKTOP VIEWPORT STAGE (R2-STAGE & R2-LOCK)
+   ========================================================================== */
+.r2-stage-frame {
+  position: relative;
+  width: 100%;
+  height: clamp(560px, calc(100vh - 186px), 780px);
+  overflow: hidden;
+  border: 1px solid var(--outline);
+  background-color: var(--base);
+  background-size: cover;
+  background-position: center;
+  isolation: isolate;
+}
+
+.r2-stage-veil {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 1;
+}
+.r2-stage-frame[data-ink="light"] .r2-stage-veil {
+  background: linear-gradient(180deg, rgba(6, 8, 12, 0.24) 0%, rgba(6, 8, 12, 0.06) 50%, rgba(6, 8, 12, 0.24) 100%);
+}
+.r2-stage-frame[data-ink="dark"] .r2-stage-veil {
+  background: linear-gradient(180deg, rgba(246, 248, 252, 0.44) 0%, rgba(246, 248, 252, 0.14) 55%, rgba(246, 248, 252, 0.24) 100%);
+}
+
+/* Subtle perimeter frame marks over live desktop stage */
+.r2-perim-marks {
+  position: absolute;
+  inset: 12px 16px;
+  pointer-events: none;
+  z-index: 2;
+}
+.r2-perim-morse-top {
+  position: absolute;
+  top: 0;
+  left: 50%;
+  transform: translateX(-50%);
+}
+
+/* Safe content playfield that adapts cleanly to Bottom / Top / Left floating bars */
+.r2-desktop-safe {
+  position: absolute;
+  inset: 18px 22px 66px 22px;
+  z-index: 5;
+  pointer-events: none;
+  transition: inset calc(var(--m-enter-ms) * var(--motion-scale)) var(--m-enter-ease);
+}
+.r2-stage-frame[data-bar-edge="top"] .r2-desktop-safe {
+  inset: 66px 22px 18px 22px;
+}
+.r2-stage-frame[data-bar-edge="left"] .r2-desktop-safe {
+  inset: 18px 22px 18px 76px;
+}
+
+/* ==========================================================================
+   MODULE 1: FLOATING SIGV-BAR (FORM A UNIFIED RAIL & FORM B TRI-ISLAND)
+   ========================================================================== */
+.fbar-host {
+  position: absolute;
+  z-index: 20;
+  pointer-events: none;
+}
+
+/* Horizontal Bottom / Top Floating Margins (harmonizing with Niri window gaps) */
+.fbar-host[data-edge="bottom"] {
+  left: 14px;
+  right: 14px;
+  bottom: 10px;
+  height: 38px;
+}
+.fbar-host[data-edge="top"] {
+  left: 14px;
+  right: 14px;
+  top: 10px;
+  height: 38px;
+}
+
+/* Vertical Left 48px Floating Rail / Tri-Island Stack */
+.fbar-host[data-edge="left"] {
+  top: 14px;
+  bottom: 14px;
+  left: 10px;
+  width: 48px;
+}
+
+/* Form A: Single Detached 0px Architectural Rail (1fr | auto | 1fr) */
+.fbar-rail {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  display: grid;
+  grid-template-columns: 1fr auto 1fr;
+  align-items: stretch;
+  pointer-events: auto;
+  border: 1px solid var(--outline);
+  background: var(--base-a);
+  color: var(--tx);
+}
+
+.v2-app[data-mat="blur"] .fbar-rail,
+.v2-app[data-mat="blur"] .fbar-island {
+  -webkit-backdrop-filter: blur(var(--blur-r)) saturate(132%);
+  backdrop-filter: blur(var(--blur-r)) saturate(132%);
+}
+.v2-app[data-mat="matte"] .fbar-rail,
+.v2-app[data-mat="matte"] .fbar-island {
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+}
+
+/* Subtle corner registration ticks on Form A Rail (ref/ micro-craft) */
+.fbar-rail::before,
+.fbar-rail::after {
+  content: "";
+  position: absolute;
+  width: 4px;
+  height: 4px;
+  pointer-events: none;
+  border-color: var(--v);
+  opacity: 0.65;
+}
+.fbar-rail::before {
+  top: -1px;
+  left: -1px;
+  border-top: 1px solid;
+  border-left: 1px solid;
+}
+.fbar-rail::after {
+  bottom: -1px;
+  right: -1px;
+  border-bottom: 1px solid;
+  border-right: 1px solid;
+}
+
+/* Form B: Tri-Island Floating Bar (3 independent 0px islands, wallpaper exposed) */
+.fbar-tri {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  display: grid;
+  grid-template-columns: 1fr auto 1fr;
+  align-items: stretch;
+  gap: 14px;
+  pointer-events: none;
+}
+
+/* Optional faint 1px architectural hairline connector linking the 3 islands */
+.fbar-tri.bridge::before {
+  content: "";
+  position: absolute;
+  left: 16px;
+  right: 16px;
+  top: 50%;
+  height: 1px;
+  background: var(--v-28);
+  pointer-events: none;
+  z-index: 0;
+}
+
+.fbar-zone-l {
+  display: flex;
+  align-items: stretch;
+  justify-content: flex-start;
+  min-width: 0;
+}
+.fbar-zone-c {
+  display: flex;
+  align-items: stretch;
+  justify-content: center;
+  min-width: 0;
+}
+.fbar-zone-r {
+  display: flex;
+  align-items: stretch;
+  justify-content: flex-end;
+  min-width: 0;
+}
+
+.fbar-island {
+  position: relative;
+  z-index: 1;
+  display: inline-flex;
+  align-items: stretch;
+  border: 1px solid var(--outline);
+  background: var(--base-a);
+  color: var(--tx);
+  pointer-events: auto;
+  max-width: 100%;
+}
+
+/* Vertical Left 48px Overrides (Form A & Form B) */
+.fbar-host[data-edge="left"] .fbar-rail {
+  grid-template-columns: 1fr;
+  grid-template-rows: auto 1fr auto;
+}
+.fbar-host[data-edge="left"] .fbar-tri {
+  grid-template-columns: 1fr;
+  grid-template-rows: auto 1fr auto;
+  gap: 12px;
+}
+.fbar-host[data-edge="left"] .fbar-tri.bridge::before {
+  top: 16px;
+  bottom: 16px;
+  left: 50%;
+  right: auto;
+  width: 1px;
+  height: auto;
+}
+.fbar-host[data-edge="left"] .fbar-zone-l,
+.fbar-host[data-edge="left"] .fbar-zone-c,
+.fbar-host[data-edge="left"] .fbar-zone-r {
+  flex-direction: column;
+  align-items: stretch;
+  justify-content: center;
+}
+.fbar-host[data-edge="left"] .fbar-zone-l { justify-content: flex-start; }
+.fbar-host[data-edge="left"] .fbar-zone-r { justify-content: flex-end; }
+.fbar-host[data-edge="left"] .fbar-island {
+  flex-direction: column;
+  width: 100%;
+}
+
+/* Interactive Bar Triggers (Concept 3 crisp mechanical feedback + active Signal Blade) */
+.fb-btn {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  padding: 0 11px;
+  height: 100%;
+  color: var(--tx);
+  font-size: 12px;
+  white-space: nowrap;
+  transition:
+    background-color calc(120ms * var(--motion-scale)) var(--m-enter-ease),
+    color calc(120ms * var(--motion-scale)) var(--m-enter-ease),
+    transform calc(110ms * var(--motion-scale)) var(--m-enter-ease);
+}
+
+.fb-btn:hover {
+  background: var(--elev-sub);
+}
+.fb-btn:active {
+  transform: translate(1px, 1px);
+}
+.fb-btn.active {
+  background: var(--tint);
+}
+.fb-btn.active::after {
+  content: "";
+  position: absolute;
+  bottom: 0;
+  left: 50%;
+  transform: translateX(-50%);
+  width: 24px;
+  height: 2px;
+  background: var(--v);
+}
+
+.fbar-host[data-edge="top"] .fb-btn.active::after {
+  bottom: auto;
+  top: 0;
+}
+.fbar-host[data-edge="left"] .fb-btn {
+  width: 100%;
+  height: auto;
+  min-height: 30px;
+  padding: 5px 4px;
+  flex-direction: column;
+  gap: 2px;
+}
+.fbar-host[data-edge="left"] .fb-btn.active::after {
+  left: 0;
+  top: 50%;
+  bottom: auto;
+  transform: translateY(-50%);
+  width: 2px;
+  height: 20px;
+}
+
+.fb-sep {
+  width: 1px;
+  align-self: stretch;
+  margin: 8px 0;
+  background: var(--hair-soft);
+  flex: none;
+}
+.fbar-host[data-edge="left"] .fb-sep {
+  width: auto;
+  height: 1px;
+  margin: 0 8px;
+}
+
+/* Distro Start Glyph */
+.fb-start {
+  padding: 0 12px;
+  font-family: var(--f-nf);
+  font-size: 16px;
+  color: var(--tx);
+}
+.fb-start.active { color: var(--v); }
+
+/* W4 Leica Vernier Workspace Rail (5-slot sliding vernier aperture, 130px locked) */
+.fb-vernier {
+  display: inline-flex;
+  align-items: stretch;
+  width: 134px;
+  padding: 0 6px;
+  position: relative;
+  flex: none;
+}
+.fbar-host[data-edge="left"] .fb-vernier {
+  flex-direction: column;
+  width: 100%;
+  height: 126px;
+  padding: 6px 0;
+}
+
+.fb-ws {
+  position: relative;
+  flex: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  color: var(--tx3);
+  font-family: var(--f-mono);
+  font-size: 11px;
+  font-weight: 500;
+  transition: color calc(140ms * var(--motion-scale)) var(--m-enter-ease),
+              background-color calc(120ms * var(--motion-scale)) var(--m-enter-ease);
+}
+.fb-ws:hover {
+  color: var(--tx);
+  background: var(--elev-sub);
+}
+
+.fb-ws-tick {
+  width: 1px;
+  height: 6px;
+  background: var(--tx3);
+  opacity: 0.45;
+  transition: height calc(var(--m-blade-ms) * var(--motion-scale)) var(--m-enter-ease),
+              width calc(var(--m-blade-ms) * var(--motion-scale)) var(--m-enter-ease),
+              background-color calc(var(--m-blade-ms) * var(--motion-scale)) var(--m-enter-ease),
+              opacity calc(var(--m-blade-ms) * var(--motion-scale)) var(--m-enter-ease);
+}
+.fb-ws.occ .fb-ws-tick {
+  height: 12px;
+  background: var(--tx2);
+  opacity: 0.78;
+}
+.fb-ws.active {
+  color: var(--tx);
+  flex: 1.9;
+}
+.fb-ws.active .fb-ws-tick {
+  width: 2px;
+  height: 16px;
+  background: var(--v);
+  opacity: 1;
+}
+.fb-ws-num {
+  display: none;
+  font-variant-numeric: tabular-nums;
+}
+.fb-ws.active .fb-ws-num {
+  display: inline;
+}
+
+.fbar-host[data-edge="left"] .fb-ws-tick {
+  width: 6px;
+  height: 1px;
+}
+.fbar-host[data-edge="left"] .fb-ws.occ .fb-ws-tick {
+  width: 12px;
+  height: 1px;
+}
+.fbar-host[data-edge="left"] .fb-ws.active .fb-ws-tick {
+  width: 16px;
+  height: 2px;
+}
+.fbar-host[data-edge="left"] .fb-ws.active {
+  flex-direction: column;
+  gap: 2px;
+}
+
+/* Focused Window Identity */
+.fb-win {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 0 12px 0 8px;
+  min-width: 0;
+  max-width: 240px;
+  overflow: hidden;
+}
+.fb-win-app {
+  font-weight: 500;
+  font-size: 12px;
+  color: var(--tx);
+  flex: none;
+}
+.fb-win-title {
+  font-size: 12px;
+  color: var(--tx3);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.fbar-host[data-edge="left"] .fb-win {
+  display: none;
+}
+
+/* Center Per-Track Album Chroma Media Capsule */
+.fb-media {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 9px;
+  padding: 0 14px;
+  height: 100%;
+  min-width: 224px;
+  max-width: 310px;
+  color: var(--tx);
+  overflow: hidden;
+  transition: background-color calc(140ms * var(--motion-scale)) var(--m-enter-ease);
+}
+.fb-media:hover {
+  background: var(--alb-tint, var(--tint));
+}
+.fb-media.active {
+  background: var(--alb-tint, var(--tint));
+}
+.fb-media-eq {
+  display: inline-flex;
+  align-items: flex-end;
+  gap: 2px;
+  height: 12px;
+  flex: none;
+}
+.fb-media-eq i {
+  display: block;
+  width: 2px;
+  background: var(--alb-v, var(--v));
+  transition: height calc(160ms * var(--motion-scale)) var(--m-enter-ease);
+}
+.fb-media.paused .fb-media-eq i {
+  height: 2px !important;
+  opacity: 0.45;
+}
+.fb-media-txt {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  min-width: 0;
+  overflow: hidden;
+}
+.fb-media-song {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--tx);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.fb-media-artist {
+  font-size: 11px;
+  color: var(--tx3);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.fb-media-prog {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 2px;
+  background: var(--hair-soft);
+}
+.fb-media-prog span {
+  display: block;
+  height: 100%;
+  background: var(--alb-v, var(--v));
+}
+
+.fbar-host[data-edge="left"] .fb-media {
+  min-width: 0;
+  max-width: none;
+  width: 100%;
+  height: auto;
+  padding: 10px 4px;
+  flex-direction: column;
+  gap: 5px;
+}
+.fbar-host[data-edge="left"] .fb-media-txt { display: none; }
+.fbar-host[data-edge="left"] .fb-media-prog {
+  top: 0;
+  bottom: 0;
+  left: auto;
+  right: 0;
+  width: 2px;
+  height: auto;
+}
+.fbar-host[data-edge="left"] .fb-media-prog span {
+  width: 100%;
+  height: 62%;
+}
+
+/* Right Status Cluster: IME / Tray / Hardware / Clock + Unread ■ */
+.fb-ime {
+  font-family: var(--f-mono);
+  font-size: 11px;
+  font-weight: 500;
+  padding: 0 9px;
+}
+.fb-tray {
+  font-family: var(--f-mono);
+  font-size: 10.5px;
+  color: var(--tx2);
+  padding: 0 9px;
+}
+.fb-ctrl {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  padding: 0 11px;
+  font-family: var(--f-mono);
+  font-size: 11px;
+  color: var(--tx2);
+}
+.fb-ctrl-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.fb-clock {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0 12px;
+  font-family: var(--f-mono);
+  font-size: 11.5px;
+  font-weight: 500;
+}
+.fb-clock-date {
+  font-size: 10.5px;
+  font-weight: 400;
+  color: var(--tx3);
+}
+.fbar-host[data-edge="left"] .fb-ctrl {
+  flex-direction: column;
+  gap: 5px;
+  font-size: 9.5px;
+  padding: 8px 2px;
+}
+.fbar-host[data-edge="left"] .fb-clock {
+  flex-direction: column;
+  gap: 3px;
+  font-size: 10.5px;
+  padding: 8px 2px;
+}
+.fbar-host[data-edge="left"] .fb-clock-date { display: none; }
+
+/* ==========================================================================
+   MODULE 3: THREE REDESIGNED DESKTOP WIDGETS (CORNER-STAGGERED GALLERY FAMILY)
+   ========================================================================== */
+.r2-widgets-grid {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+}
+
+.dw-card {
+  position: absolute;
+  pointer-events: auto;
+  transition:
+    opacity calc(180ms * var(--motion-scale)) var(--m-enter-ease),
+    border-color calc(150ms * var(--motion-scale)) var(--m-enter-ease),
+    background-color calc(150ms * var(--motion-scale)) var(--m-enter-ease);
+}
+
+/* Corner-staggered placement leaves scenic desktop center unobstructed */
+.dw-poster-clock {
+  top: 6px;
+  left: 6px;
+  width: 326px;
+}
+.dw-agenda-widget {
+  top: 6px;
+  right: 6px;
+  width: 304px;
+}
+.dw-album-widget {
+  bottom: 6px;
+  right: 6px;
+  width: 304px;
+}
+
+/* Widget Style A: Light Gallery-Poster / Wireframe with subtle translucent contrast guard */
+.r2-stage-frame[data-wstyle="wireframe"] .dw-card {
+  border: 1px solid color-mix(in srgb, currentColor 24%, transparent);
+}
+.r2-stage-frame[data-wstyle="wireframe"][data-ink="light"] .dw-card {
+  color: #f6f8fc;
+  background: rgba(8, 11, 16, 0.46);
+  border-color: rgba(255, 255, 255, 0.22);
+}
+.r2-stage-frame[data-wstyle="wireframe"][data-ink="dark"] .dw-card {
+  color: #12161e;
+  background: rgba(246, 248, 252, 0.72);
+  border-color: rgba(14, 18, 26, 0.22);
+}
+
+/* Widget Style B: Frosted Blur Surface */
+.r2-stage-frame[data-wstyle="frosted"] .dw-card {
+  background: var(--base-a);
+  border: 1px solid var(--outline);
+  color: var(--tx);
+  -webkit-backdrop-filter: blur(var(--blur-r)) saturate(128%);
+  backdrop-filter: blur(var(--blur-r)) saturate(128%);
+}
+
+/* Widget Style C: Matte Solid Surface */
+.r2-stage-frame[data-wstyle="matte"] .dw-card {
+  background: var(--base);
+  border: 1px solid var(--outline);
+  color: var(--tx);
+}
+
+/* Occlusion Auto-Sleep State (silent at rest; badge appears only when occluded) */
+.dw-card.is-occluded {
+  opacity: 0.42;
+}
+.dw-sleep-badge {
+  display: none;
+  align-items: center;
+  gap: 5px;
+  padding: 1px 6px;
+  border: 1px solid var(--ter);
+  color: var(--ter);
+  font-family: var(--f-mono);
+  font-size: 9px;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+.dw-card.is-occluded .dw-sleep-badge {
+  display: inline-flex;
+}
+
+.dw-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-family: var(--f-mono);
+  font-size: 9.5px;
+  letter-spacing: 0.09em;
+  text-transform: uppercase;
+  opacity: 0.78;
+}
+
+/* --- W1: Poster Clock & Solar Widget --- */
+.dw-poster-clock {
+  padding: 20px 22px 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.dw-w1-time {
+  font-family: var(--f-serif);
+  font-weight: 300;
+  font-size: clamp(62px, 5.2vw, 84px);
+  line-height: 0.9;
+  letter-spacing: -0.03em;
+  font-variant-numeric: tabular-nums;
+}
+
+.dw-w1-meta {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  padding-top: 10px;
+  border-top: 1px solid color-mix(in srgb, currentColor 18%, transparent);
+}
+.dw-w1-date {
+  font-family: var(--f-mono);
+  font-size: 10.5px;
+  letter-spacing: 0.10em;
+  text-transform: uppercase;
+}
+.dw-w1-temp {
+  font-family: var(--f-sans);
+  font-weight: 200;
+  font-size: 24px;
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
+}
+
+.dw-solar {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.dw-solar-rail {
+  position: relative;
+  height: 1px;
+  background: color-mix(in srgb, currentColor 28%, transparent);
+  margin: 4px 0;
+}
+.dw-solar-fill {
+  position: absolute;
+  left: 0;
+  top: 0;
+  height: 2px;
+  width: 64%;
+  background: var(--v);
+  transform: translateY(-0.5px);
+}
+.dw-solar-mark {
+  position: absolute;
+  left: 64%;
+  top: 50%;
+  width: 6px;
+  height: 6px;
+  background: var(--v);
+  transform: translate(-50%, -50%);
+}
+.dw-solar-labels {
+  display: flex;
+  justify-content: space-between;
+  font-family: var(--f-mono);
+  font-size: 9.5px;
+  letter-spacing: 0.06em;
+  opacity: 0.78;
+}
+
+/* --- W2: Pixel-Aperture Album Frame Widget (ref/ Image 2) --- */
+.dw-album-widget {
+  padding: 14px 16px 13px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.dw-alb-stage {
+  position: relative;
+  height: 148px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.dw-alb-rig {
+  position: relative;
+  width: 116px;
+  height: 116px;
+}
+
+.dw-alb-canvas {
+  position: absolute;
+  left: -17px;
+  top: -17px;
+  width: 150px;
+  height: 150px;
+  image-rendering: pixelated;
+  z-index: 2;
+}
+
+.dw-alb-wf {
+  position: absolute;
+  border: 1px solid var(--alb-v, var(--v));
+  pointer-events: none;
+}
+.dw-alb-wf.main { inset: 0; z-index: 3; }
+.dw-alb-wf.ul { width: 56px; height: 56px; top: -15px; left: -20px; opacity: 0.48; z-index: 1; }
+.dw-alb-wf.lr { width: 64px; height: 64px; right: -18px; bottom: -15px; opacity: 0.65; z-index: 3; }
+
+.dw-alb-info {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 10px;
+}
+.dw-alb-title {
+  font-family: var(--f-sans);
+  font-weight: 500;
+  font-size: 14px;
+  line-height: 1.2;
+}
+.dw-alb-sub {
+  font-family: var(--f-mono);
+  font-size: 10px;
+  letter-spacing: 0.06em;
+  opacity: 0.72;
+  margin-top: 2px;
+}
+
+.dw-alb-controls {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex: none;
+}
+.dw-alb-controls button {
+  width: 24px;
+  height: 24px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid color-mix(in srgb, currentColor 28%, transparent);
+  background: color-mix(in srgb, var(--base) 55%, transparent);
+  color: inherit;
+}
+.dw-alb-controls button.play-main {
+  border-color: var(--alb-v, var(--v));
+  background: var(--alb-v, var(--v));
+  color: var(--alb-onv, var(--onv));
+}
+
+.dw-alb-prog-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.dw-alb-prog {
+  position: relative;
+  height: 2px;
+  background: color-mix(in srgb, currentColor 22%, transparent);
+}
+.dw-alb-prog span {
+  display: block;
+  height: 100%;
+  background: var(--alb-v, var(--v));
+  position: relative;
+}
+.dw-alb-prog span::after {
+  content: "";
+  position: absolute;
+  right: 0;
+  top: -3px;
+  width: 2px;
+  height: 8px;
+  background: var(--alb-v, var(--v));
+}
+.dw-alb-times {
+  display: flex;
+  justify-content: space-between;
+  font-family: var(--f-mono);
+  font-size: 9.5px;
+  opacity: 0.74;
+}
+
+/* --- W3: Minimal Agenda & Telemetry Wireframe Widget --- */
+.dw-agenda-widget {
+  padding: 16px 18px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.dw-agenda-list {
+  display: flex;
+  flex-direction: column;
+  border-top: 1px solid color-mix(in srgb, currentColor 16%, transparent);
+}
+
+.dw-agenda-row {
+  position: relative;
+  display: grid;
+  grid-template-columns: 44px 1fr auto;
+  align-items: center;
+  gap: 10px;
+  padding: 9px 0 9px 8px;
+  border-bottom: 1px solid color-mix(in srgb, currentColor 14%, transparent);
+}
+.dw-agenda-row.next::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 6px;
+  bottom: 6px;
+  width: 2px;
+  background: var(--v);
+}
+.dw-ag-time {
+  font-family: var(--f-mono);
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+  opacity: 0.78;
+}
+.dw-ag-title {
+  font-size: 12.5px;
+  font-weight: 500;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.dw-ag-tag {
+  font-family: var(--f-mono);
+  font-size: 9px;
+  letter-spacing: 0.06em;
+  opacity: 0.72;
+}
+
+.dw-telem-foot {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 10px;
+  padding-top: 2px;
+}
+.dw-telem-item {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-family: var(--f-mono);
+  font-size: 9.5px;
+}
+.dw-telem-top {
+  display: flex;
+  justify-content: space-between;
+  opacity: 0.85;
+}
+.dw-telem-bar {
+  height: 2px;
+  background: color-mix(in srgb, currentColor 20%, transparent);
+}
+.dw-telem-bar i {
+  display: block;
+  height: 100%;
+  background: var(--v);
+}
+.dw-telem-bar i.sec { background: var(--sec); }
+
+/* --- Draggable Mock Niri Window (Live Occlusion Auto-Sleep Simulator) --- */
+.mock-niri-win {
+  position: absolute;
+  top: 26px;
+  left: 260px;
+  width: 460px;
+  height: 310px;
+  z-index: 14;
+  display: none;
+  flex-direction: column;
+  border: 1px solid var(--v-48);
+  background: var(--base-a);
+  color: var(--tx);
+  pointer-events: auto;
+}
+.mock-niri-win.visible {
+  display: flex;
+}
+.v2-app[data-mat="blur"] .mock-niri-win {
+  -webkit-backdrop-filter: blur(var(--blur-r)) saturate(124%);
+  backdrop-filter: blur(var(--blur-r)) saturate(124%);
+}
+.mnw-head {
+  height: 32px;
+  padding: 0 12px;
+  border-bottom: 1px solid var(--hair-soft);
+  background: var(--zone-deep);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-family: var(--f-mono);
+  font-size: 10.5px;
+  letter-spacing: 0.06em;
+  cursor: grab;
+  user-select: none;
+}
+.mnw-head:active { cursor: grabbing; }
+.mnw-body {
+  padding: 14px 16px;
+  flex: 1;
+  font-family: var(--f-mono);
+  font-size: 11.5px;
+  line-height: 1.65;
+  color: var(--tx2);
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+}
+.mnw-code-line {
+  display: flex;
+  gap: 12px;
+}
+.mnw-ln { color: var(--tx3); width: 20px; text-align: right; flex: none; }
+.mnw-status {
+  padding-top: 10px;
+  border-top: 1px solid var(--hair-soft);
+  display: flex;
+  justify-content: space-between;
+  font-size: 10px;
+  color: var(--v);
+}
+
+/* ==========================================================================
+   TAB 05: BAR FORM A vs FORM B ANATOMY COMPARATOR
+   ========================================================================== */
+.bar-compare-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+}
+
+.bar-demo-box {
+  position: relative;
+  padding: 18px 20px 22px;
+  overflow: hidden;
+}
+
+.bar-demo-wall {
+  position: relative;
+  height: 112px;
+  border: 1px solid var(--outline);
+  background-size: cover;
+  background-position: center;
+  overflow: hidden;
+}
+
+.bar-vert-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 20px;
+}
+
+.bar-vert-wall {
+  position: relative;
+  height: 456px;
+  border: 1px solid var(--outline);
+  background-size: cover;
+  background-position: center;
+  overflow: hidden;
+}
+
+.bar-vert-note {
+  position: absolute;
+  right: 20px;
+  top: 20px;
+  max-width: 260px;
+  padding: 14px 16px;
+}
+
+/* ==========================================================================
+   MODULE 2: TWO-STAGE LOCK SCREEN (SIGV-LOCK, EXT-SESSION-LOCK-V1)
+   ========================================================================== */
+.lock2-stage {
+  position: relative;
+  width: 100%;
+  height: clamp(560px, calc(100vh - 186px), 780px);
+  overflow: hidden;
+  border: 1px solid var(--outline);
+  background: var(--base);
+  isolation: isolate;
+}
+
+/* Underlying Live Desktop revealed when Stepped Pixel-Shutter unlocks */
+.lock2-under-desktop {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  background-size: cover;
+  background-position: center;
+}
+
+.lock2-unlocked-banner {
+  position: absolute;
+  top: 22px;
+  right: 22px;
+  z-index: 25;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 14px;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity calc(200ms * var(--motion-scale)) var(--m-enter-ease);
+}
+.lock2-stage[data-lock-state="unlocked"] .lock2-unlocked-banner {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+/* Active Lock Overlay Surface */
+.lock2-surface {
+  position: absolute;
+  inset: 0;
+  z-index: 10;
+  background-size: cover;
+  background-position: center;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: flex-start;
+  cursor: pointer;
+  user-select: none;
+}
+
+.lock2-stage[data-lock-state="unlocked"] .lock2-surface {
+  opacity: 0;
+  pointer-events: none;
+}
+
+.lock2-surface[data-ink="light"] { color: #f6f8fc; }
+.lock2-surface[data-ink="dark"] { color: #12161e; }
+
+.lock2-veil {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 1;
+  transition: background-color calc(var(--m-enter-ms) * var(--motion-scale)) var(--m-enter-ease);
+}
+.lock2-surface[data-ink="light"] .lock2-veil {
+  background: linear-gradient(180deg, rgba(6, 8, 12, 0.34) 0%, rgba(6, 8, 12, 0.16) 52%, rgba(6, 8, 12, 0.30) 100%);
+}
+.lock2-surface[data-ink="dark"] .lock2-veil {
+  background: linear-gradient(180deg, rgba(246, 248, 252, 0.62) 0%, rgba(246, 248, 252, 0.40) 50%, rgba(246, 248, 252, 0.18) 100%);
+}
+
+/* Subtle extra contrast calm when Stage 2 Auth opens */
+.lock2-stage[data-lock-state="stage2"] .lock2-surface[data-ink="light"] .lock2-veil {
+  background: linear-gradient(180deg, rgba(6, 8, 12, 0.48) 0%, rgba(6, 8, 12, 0.38) 52%, rgba(6, 8, 12, 0.46) 100%);
+}
+.lock2-stage[data-lock-state="stage2"] .lock2-surface[data-ink="dark"] .lock2-veil {
+  background: linear-gradient(180deg, rgba(246, 248, 252, 0.72) 0%, rgba(246, 248, 252, 0.58) 52%, rgba(246, 248, 252, 0.34) 100%);
+}
+
+/* Monumental Upper-Middle-Third Clock (glides smoothly up on Stage 2) */
+.lock2-clock-wrap {
+  position: relative;
+  z-index: 3;
+  margin-top: 9.5%;
+  text-align: center;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  transform: translateY(0) scale(1);
+  transform-origin: center top;
+  transition: transform calc(var(--m-enter-ms) * var(--motion-scale)) var(--m-enter-ease);
+}
+
+.lock2-stage[data-lock-state="stage2"] .lock2-clock-wrap {
+  transform: translateY(-42px) scale(0.72);
+}
+
+.lock2-date {
+  font-family: var(--f-mono);
+  font-size: 11.5px;
+  letter-spacing: 0.22em;
+  text-transform: uppercase;
+  opacity: 0.84;
+}
+
+.lock2-clock {
+  font-family: var(--f-serif);
+  font-weight: 300;
+  font-size: clamp(92px, 10.8vw, 152px);
+  line-height: 0.90;
+  letter-spacing: -0.03em;
+  font-variant-numeric: tabular-nums;
+}
+
+/* Stage 1 Quiet Bottom Prompt (fades out cleanly in Stage 2) */
+.lock2-wake-hint {
+  position: absolute;
+  bottom: 52px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 3;
+  font-family: var(--f-mono);
+  font-size: 10.5px;
+  letter-spacing: 0.16em;
+  text-transform: uppercase;
+  opacity: 0.82;
+  padding: 5px 12px;
+  border: 1px solid color-mix(in srgb, currentColor 24%, transparent);
+  transition: opacity calc(var(--m-exit-ms) * var(--motion-scale)) var(--m-exit-ease);
+}
+.lock2-stage[data-lock-state="stage2"] .lock2-wake-hint {
+  opacity: 0;
+  pointer-events: none;
+}
+
+/* Stage 2 Simplified Hairline Auth Slot (zero persistent clip-path on open parent for live backdrop blur) */
+.lock2-auth-outer {
+  position: relative;
+  z-index: 5;
+  margin-top: -10px;
+  width: 326px;
+  max-width: calc(100% - 32px);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  pointer-events: none;
+  opacity: 0;
+  transform: translateY(14px);
+  transition:
+    opacity calc(var(--m-exit-ms) * var(--motion-scale)) var(--m-exit-ease),
+    transform calc(var(--m-exit-ms) * var(--motion-scale)) var(--m-exit-ease);
+}
+
+.lock2-stage[data-lock-state="stage2"] .lock2-auth-outer {
+  pointer-events: auto;
+  opacity: 1;
+  transform: translateY(0);
+  transition:
+    opacity calc(var(--m-enter-ms) * var(--motion-scale)) var(--m-enter-ease),
+    transform calc(var(--m-enter-ms) * var(--motion-scale)) var(--m-enter-ease);
+}
+
+.lock2-user-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 2px;
+  font-family: var(--f-mono);
+  font-size: 10.5px;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  opacity: 0.86;
+}
+.lock2-user-id {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-weight: 500;
+}
+.lock2-kb-plain {
+  font-size: 10px;
+  opacity: 0.68;
+}
+
+/* Single floating hairline bar with +4px subtle ghost wireframe echo (no heavy outer box) */
+.lock2-slot-frame {
+  position: relative;
+  padding: 0 4px 4px 0;
+}
+
+.lock2-auth-wire {
+  position: absolute;
+  top: 4px;
+  left: 4px;
+  right: 0;
+  bottom: 0;
+  border: 1px solid var(--v-48);
+  pointer-events: none;
+  z-index: 0;
+}
+.lock2-auth-outer.is-wrong .lock2-auth-wire {
+  border-color: var(--ter);
+}
+
+.lock2-auth-card {
+  position: relative;
+  z-index: 1;
+  background: var(--base-a);
+  border: 1px solid var(--outline);
+  color: var(--tx);
+  display: grid;
+  grid-template-columns: 1fr auto;
+  align-items: stretch;
+  cursor: default;
+}
+
+.v2-app[data-mat="blur"] .lock2-auth-card {
+  background: var(--base-a);
+  -webkit-backdrop-filter: blur(var(--blur-r)) saturate(132%);
+  backdrop-filter: blur(var(--blur-r)) saturate(132%);
+}
+.v2-app[data-mat="matte"] .lock2-auth-card {
+  background: var(--base);
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+}
+
+.lock2-auth-card.wrong {
+  border-color: var(--ter);
+  background-color: color-mix(in srgb, var(--ter) 16%, var(--base-a));
+}
+
+.lock2-pw-slot {
+  position: relative;
+  height: 40px;
+  padding: 0 13px;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  overflow: hidden;
+  cursor: text;
+}
+
+.lock2-pw-placeholder {
+  font-family: var(--f-mono);
+  font-size: 10.5px;
+  letter-spacing: 0.10em;
+  text-transform: uppercase;
+  color: var(--tx3);
+}
+
+.lock2-pw-squares {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.lock2-pw-sq {
+  width: 6px;
+  height: 6px;
+  background: var(--tx);
+  flex: none;
+}
+.lock2-pw-caret {
+  width: 2px;
+  height: 15px;
+  background: var(--v);
+  flex: none;
+}
+.lock2-auth-card.wrong .lock2-pw-caret {
+  background: var(--ter);
+}
+
+.lock2-submit-btn {
+  width: 40px;
+  height: 40px;
+  border-left: 1px solid var(--hair-soft);
+  background: transparent;
+  color: var(--tx);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  transition: background-color calc(120ms * var(--motion-scale)) var(--m-enter-ease),
+              color calc(120ms * var(--motion-scale)) var(--m-enter-ease);
+}
+.lock2-submit-btn:hover {
+  background: var(--v);
+  color: var(--onv);
+}
+
+.lock2-auth-msg {
+  min-height: 16px;
+  padding: 0 2px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-family: var(--f-mono);
+  font-size: 10px;
+  letter-spacing: 0.10em;
+  text-transform: uppercase;
+  color: var(--ter);
+  opacity: 0;
+  transition: opacity calc(140ms * var(--motion-scale)) var(--m-enter-ease);
+}
+.lock2-auth-msg.err {
+  opacity: 1;
+}
+
+/* Quiet 2px Stage-2 Inactivity Auto-Return Countdown Hairline */
+.lock2-timeout-rail {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 2px;
+  background: var(--hair-soft);
+  overflow: hidden;
+}
+.lock2-timeout-fill {
+  height: 100%;
+  width: 100%;
+  background: var(--v);
+  transform-origin: left center;
+}
+
+/* Stepped 0px Pixel-Shutter Dissolve Layer (pure axis-aligned quads) */
+.lock2-shutter-layer {
+  position: absolute;
+  inset: 0;
+  z-index: 30;
+  pointer-events: none;
+  overflow: hidden;
+}
+.lock2-shutter-band {
+  position: absolute;
+  left: 0;
+  right: 0;
+  will-change: transform, opacity;
+  background-color: var(--base);
+  border-bottom: 1px solid var(--v-28);
+}
+
+/* Responsive Calibration at 1280x800 */
+@media (max-width: 1360px) {
+  .dw-poster-clock { width: 292px; padding: 15px 16px; }
+  .dw-agenda-widget { width: 274px; padding: 12px 14px; }
+  .dw-album-widget { width: 274px; padding: 12px 14px; }
+  .dw-alb-stage { height: 128px; }
+  .dw-alb-rig { width: 100px; height: 100px; }
+  .dw-alb-canvas { width: 132px; height: 132px; left: -16px; top: -16px; }
+  .fb-win { max-width: 170px; }
+}
+
+@media (max-width: 1040px) {
+  .bar-vert-grid { grid-template-columns: 1fr; }
+}

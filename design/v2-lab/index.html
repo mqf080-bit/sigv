@@ -1,0 +1,1657 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SIGV // v2 Design Lab — Rounds 1–3 Complete Exploration</title>
+<link rel="stylesheet" href="assets/v2-core.css">
+<link rel="stylesheet" href="assets/v2-round1.css">
+<link rel="stylesheet" href="assets/v2-round2.css">
+<link rel="stylesheet" href="assets/v2-round3.css">
+</head>
+<body>
+
+<div class="v2-app v2-booting" id="v2App" data-pol="dark" data-mat="blur" data-backdrop="gallery" data-grid="off" data-rupture="on">
+  <!-- Full-viewport live wallpaper & mineral gallery layers -->
+  <div class="v2-wall-layer" id="v2WallLayer" aria-hidden="true"></div>
+  <div class="v2-scrim-layer" aria-hidden="true"></div>
+  <div class="v2-grain-layer" id="v2GrainLayer" aria-hidden="true"></div>
+
+  <!-- Optional 12-Column Swiss Architectural Grid Debug Overlay -->
+  <div class="swiss-grid-overlay" aria-hidden="true">
+    <span></span><span></span><span></span><span></span>
+    <span></span><span></span><span></span><span></span>
+    <span></span><span></span><span></span><span></span>
+  </div>
+
+  <!-- Persistent Top Architectural Shell Bar -->
+  <header class="v2-topbar v2-surf">
+    <div class="tb-brand">
+      <span class="reg-triad" aria-hidden="true"><i></i><i></i><i></i></span>
+      <div class="tb-wordmark">
+        <span>SIGV // V2</span>
+        <div class="tb-rounds" role="group" aria-label="Design Round">
+          <button type="button" class="tb-round-btn" data-round="r1" title="Round 1 (Locked): Language, Lock Fonts, Click Lab">R1</button>
+          <button type="button" class="tb-round-btn" data-round="r2" title="Round 2 (Refined): Floating Bar, Lock Screen, Widgets">R2</button>
+          <button type="button" class="tb-round-btn active" data-round="r3" title="Round 3 (Active): Spatial Dashboard, Clean Settings v2, v1-v2 Parity">R3</button>
+        </div>
+      </div>
+    </div>
+
+    <nav class="tb-tabs" role="tablist" aria-label="SIGV v2 Workspaces">
+      <div class="tb-tab-group" data-round-group="r1">
+        <button type="button" class="tb-tab" role="tab" aria-selected="false" data-tab="language">
+          <span class="tab-idx">01</span><span>Visual Language</span>
+        </button>
+        <button type="button" class="tb-tab" role="tab" aria-selected="false" data-tab="lock-fonts">
+          <span class="tab-idx">02</span><span>Lock Fonts</span>
+        </button>
+        <button type="button" class="tb-tab" role="tab" aria-selected="false" data-tab="click-lab">
+          <span class="tab-idx">03</span><span>Click Lab</span>
+        </button>
+      </div>
+      <div class="tb-tab-group" data-round-group="r2">
+        <button type="button" class="tb-tab" role="tab" aria-selected="false" data-tab="r2-stage">
+          <span class="tab-idx">04</span><span>Desktop Stage</span>
+        </button>
+        <button type="button" class="tb-tab" role="tab" aria-selected="false" data-tab="r2-bar">
+          <span class="tab-idx">05</span><span>Bar Form A / B</span>
+        </button>
+        <button type="button" class="tb-tab" role="tab" aria-selected="false" data-tab="r2-lock">
+          <span class="tab-idx">06</span><span>Two-Stage Lock</span>
+        </button>
+      </div>
+      <div class="tb-tab-group active" data-round-group="r3">
+        <button type="button" class="tb-tab" role="tab" aria-selected="false" data-tab="r3-dashboard">
+          <span class="tab-idx">07</span><span>Dashboard</span>
+        </button>
+        <button type="button" class="tb-tab" role="tab" aria-selected="false" data-tab="r3-settings">
+          <span class="tab-idx">08</span><span>Settings v2</span>
+        </button>
+        <button type="button" class="tb-tab active" role="tab" aria-selected="true" data-tab="r3-launcher">
+          <span class="tab-idx">09</span><span>Launcher v2</span>
+        </button>
+        <button type="button" class="tb-tab" role="tab" aria-selected="false" data-tab="r3-parity">
+          <span class="tab-idx">10</span><span>v1→v2 Parity</span>
+        </button>
+      </div>
+    </nav>
+
+    <div class="tb-controls">
+      <div class="seg-group" role="group" aria-label="Polarity">
+        <button type="button" class="seg-btn active" data-set-pol="light">Light</button>
+        <button type="button" class="seg-btn" data-set-pol="dark">Dark</button>
+      </div>
+      <div class="seg-group" role="group" aria-label="Material">
+        <button type="button" class="seg-btn active" data-set-mat="blur">Blur</button>
+        <button type="button" class="seg-btn" data-set-mat="matte">Matte</button>
+      </div>
+      <button type="button" class="wall-trigger" id="wallTrigger" title="Switch wallpaper, OKLCH scheme, or upload custom image">
+        <span class="wall-swatch-mini" id="wallTriggerSwatch"></span>
+        <span id="wallTriggerLabel">W03 · VIVID</span>
+      </button>
+      <div class="idle-chip" id="idleChip" title="Zero-Idle GPU &amp; Wakeup Telemetry">
+        <span class="led"></span>
+        <span id="idleText">IDLE · 0.0% GPU<span class="idle-extra"> · 0 WAKE/S</span></span>
+      </div>
+    </div>
+  </header>
+
+  <!-- Live OKLCH Chroma & Wallpaper Popover -->
+  <aside class="chroma-popover v2-surf" id="chromaPopover" aria-label="Dynamic OKLCH Chroma Engine">
+    <div class="cp-head">
+      <div class="cp-title">
+        <span class="reg-sq"></span>
+        <span>OKLCH CHROMA &amp; WALLPAPERS</span>
+      </div>
+      <button type="button" class="cp-close" id="cpClose" aria-label="Close">×</button>
+    </div>
+    <div class="cp-body">
+      <div>
+        <div class="cp-label">
+          <span>5-Scheme Selector</span>
+          <span>Live OKLCH</span>
+        </div>
+        <div class="cp-schemes">
+          <button type="button" class="active" data-set-scheme="0">Vivid</button>
+          <button type="button" data-set-scheme="1">Adj</button>
+          <button type="button" data-set-scheme="2">Ind</button>
+          <button type="button" data-set-scheme="3">Obs</button>
+          <button type="button" data-set-scheme="4">Chalk</button>
+        </div>
+      </div>
+
+      <div>
+        <div class="cp-label">
+          <span>Active 6-Color Semantic Tokens</span>
+          <span>WCAG Tone-Locked</span>
+        </div>
+        <div class="cp-swatches" id="cpSwatches"></div>
+      </div>
+
+      <label class="cp-drop" id="cpDropZone">
+        <span>+ Drop or Browse Custom Wallpaper (Live OKLCH Extract)</span>
+        <span>PNG/JPG</span>
+        <input type="file" id="cpFileInput" accept="image/*" hidden>
+      </label>
+
+      <div>
+        <div class="cp-label">
+          <span>SIGV Wallpaper Corpus (29 Local Assets · 6 Baselines)</span>
+          <span>Click to Switch</span>
+        </div>
+        <div class="cp-wall-grid" id="cpWallGrid"></div>
+      </div>
+    </div>
+  </aside>
+
+  <!-- ======================================================================
+       MAIN WORKSPACE CONTAINER
+       ====================================================================== -->
+  <main class="v2-main">
+
+    <!-- ====================================================================
+         PANE 01: VISUAL LANGUAGE CALIBRATION & 90/10 SPECIMEN
+         ==================================================================== -->
+    <section class="v2-pane" data-pane="language" aria-label="Visual Language Specimen">
+      <!-- Editorial Hero Spread (12-Column Asymmetric Balance) -->
+      <div class="lang-hero v2-surf g12">
+        <span class="crosshair rupture-ornament" style="top:10px;left:10px;" aria-hidden="true"></span>
+        <span class="crosshair rupture-ornament" style="bottom:10px;right:10px;" aria-hidden="true"></span>
+
+        <div class="col-7">
+          <div class="hero-eyebrow">
+            <span class="reg-triad" aria-hidden="true"><i></i><i></i><i></i></span>
+            <span>SIGV V2.0 // VISUAL LANGUAGE CALIBRATION</span>
+            <span class="morse-ticks rupture-ornament" aria-hidden="true">
+              <i class="d2"></i><i class="d1"></i><i class="d3"></i>
+            </span>
+          </div>
+
+          <p class="hero-kicker">Signal · Vector</p>
+          <h1 class="hero-display">Aperture</h1>
+
+          <p class="hero-thesis">
+            Synthesizing SIGV v1.0's razor-sharp <strong>0px Leica-industrial spine</strong> with
+            <strong>Kinetic Neo-Swiss Editorial × Digital Pixel-Aperture</strong> craft from <code>ref/</code>.
+            Strictly <strong>90% deterministic 12-column Swiss order</strong> for operational clarity,
+            paired with <strong>10% controlled poetic rupture</strong> across pixel-cluster edges,
+            overlapping <code>1px</code> wireframe apertures, and quad-native micro-motion.
+          </p>
+
+          <div class="hero-cal-bar">
+            <div class="ctrl-group">
+              <span class="ctrl-label">Canvas</span>
+              <div class="seg-group">
+                <button type="button" class="seg-btn active" data-set-backdrop="gallery">Gallery</button>
+                <button type="button" class="seg-btn" data-set-backdrop="wallpaper">Wallpaper</button>
+              </div>
+            </div>
+            <div class="ctrl-group">
+              <span class="ctrl-label">12-Col Grid</span>
+              <div class="seg-group">
+                <button type="button" class="seg-btn active" data-set-grid="off">Off</button>
+                <button type="button" class="seg-btn" data-set-grid="on">Show</button>
+              </div>
+            </div>
+            <div class="ctrl-group">
+              <span class="ctrl-label">10% Rupture</span>
+              <div class="seg-group">
+                <button type="button" class="seg-btn active" data-set-rupture="on">On</button>
+                <button type="button" class="seg-btn" data-set-rupture="minimal">Minimal</button>
+              </div>
+            </div>
+            <div class="ctrl-group">
+              <span class="ctrl-label">Mineral Grain</span>
+              <div class="seg-group">
+                <button type="button" class="seg-btn" data-set-grain="0">0%</button>
+                <button type="button" class="seg-btn active" data-set-grain="0.032">3.2%</button>
+                <button type="button" class="seg-btn" data-set-grain="0.06">6%</button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Right 5 Columns: Signature Pixel-Aperture Hero Artifact (ref/ Image 2) -->
+        <div class="col-5">
+          <div class="aperture-stage" id="apertureStage" title="Click or hover to test SIGV Expo wireframe aperture compression">
+            <div class="aperture-corner-tl">
+              <span class="reg-sq sm"></span>
+              <span>FIG.01 · PIXEL-APERTURE SPECIMEN</span>
+            </div>
+
+            <div class="aperture-rig">
+              <!-- Thin geometric SVG leader line (zero filter chains, pure 1px stroke) -->
+              <svg class="aperture-diag-svg rupture-ornament" viewBox="0 0 346 346" aria-hidden="true">
+                <line x1="22" y1="30" x2="68" y2="76" stroke="var(--v)" stroke-width="1" opacity="0.34"/>
+                <line x1="268" y1="262" x2="310" y2="304" stroke="var(--v)" stroke-width="1" opacity="0.58"/>
+              </svg>
+
+              <div class="wf-box wf-ul rupture-ornament"></div>
+              <div class="wf-box wf-inner rupture-ornament"></div>
+              <canvas class="aperture-canvas" id="apertureCanvas" width="280" height="280"></canvas>
+              <div class="wf-box wf-main"></div>
+              <div class="wf-box wf-lr rupture-ornament"></div>
+
+              <span class="crosshair rupture-ornament" style="top:-3px;left:-3px;"></span>
+              <span class="crosshair rupture-ornament" style="bottom:-45px;right:68px;"></span>
+              <span class="crosshair rupture-ornament" style="top:-41px;left:54px;"></span>
+
+              <span class="aperture-word-top rupture-ornament">SKY</span>
+              <span class="aperture-word-bot rupture-ornament">APERTURE</span>
+            </div>
+
+            <button type="button" class="aperture-dither-toggle" id="apertureDitherBtn">BAYER EDGE · ON</button>
+            <div class="aperture-corner-br">0PX · WGPU QUAD-SAFE</div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Section 1.2: The 4 Core v2 Visual DNA Pillars -->
+      <div class="sec-bar">
+        <div class="sec-bar-left">
+          <span class="sec-idx">01.A</span>
+          <span class="sec-title">Core v2 Aesthetic Ingredients (From ref/ × v1.0 Spine)</span>
+        </div>
+        <div class="sec-right">
+          <span>4 × 3-COL SWISS CELLS</span>
+          <span class="morse-ticks rupture-ornament" aria-hidden="true"><i class="d1"></i><i class="d2"></i><i class="d1"></i></span>
+        </div>
+      </div>
+
+      <div class="g12">
+        <!-- Pillar 1 -->
+        <article class="pillar-card v2-surf col-3">
+          <div class="pillar-head">
+            <span class="pillar-title">01 · Wireframe Offset</span>
+            <span class="pillar-budget">10 QUADS</span>
+          </div>
+          <div class="pillar-visual">
+            <div class="mini-wf-wrap">
+              <div class="mini-wf-a"></div>
+              <div class="mini-wf-b"></div>
+              <span class="crosshair" style="top:-4px;left:-4px;"></span>
+              <span class="crosshair" style="bottom:-10px;right:-10px;"></span>
+            </div>
+            <span class="mini-wf-tag">1PX HAIRLINE · +6PX OFFSET · HOVER SNAP</span>
+          </div>
+          <p class="pillar-desc">
+            Layered <code>1px</code> architectural apertures offset by <code>3–6px</code>, accented by
+            <code>7px</code> intersection <code>+</code> crosshairs and perimeter Morse registration ticks.
+          </p>
+        </article>
+
+        <!-- Pillar 2 -->
+        <article class="pillar-card v2-surf col-3">
+          <div class="pillar-head">
+            <span class="pillar-title">02 · Pixel-Cluster Edge</span>
+            <span class="pillar-budget">0PX MOSAIC</span>
+          </div>
+          <div class="pillar-visual">
+            <div class="pixel-demo-grid">
+              <svg class="pixel-cluster-svg" viewBox="0 0 180 92" aria-label="Stepped 0px pixel cluster rupture">
+                <rect x="4" y="10" width="76" height="72" fill="var(--v)" opacity="0.18" stroke="var(--v)" stroke-width="1"/>
+                <rect x="80" y="10" width="14" height="14" fill="var(--v)" opacity="0.88"/>
+                <rect x="96" y="14" width="10" height="10" fill="var(--v)" opacity="0.55"/>
+                <rect x="112" y="18" width="6" height="6" fill="var(--v)" opacity="0.42"/>
+                <rect x="80" y="28" width="20" height="16" fill="var(--v)" opacity="0.65"/>
+                <rect x="104" y="34" width="12" height="12" fill="var(--v)" opacity="0.85"/>
+                <rect x="122" y="36" width="6" height="6" fill="var(--v)" opacity="0.60"/>
+                <rect x="134" y="40" width="4" height="4" fill="var(--v)" opacity="0.45"/>
+                <rect x="80" y="48" width="12" height="12" fill="var(--v)" opacity="0.42"/>
+                <rect x="94" y="54" width="14" height="14" fill="var(--v)" opacity="0.72"/>
+                <rect x="114" y="60" width="8" height="8" fill="var(--v)" opacity="0.48"/>
+                <rect x="80" y="66" width="10" height="16" fill="var(--v)" opacity="0.30"/>
+                <rect x="128" y="68" width="4" height="4" fill="var(--tx)" opacity="0.55"/>
+                <!-- Bayer 2x2 stepped ramp on far right -->
+                <rect x="150" y="14" width="4" height="4" fill="var(--v)" opacity="0.7"/>
+                <rect x="158" y="14" width="4" height="4" fill="var(--v)" opacity="0.4"/>
+                <rect x="154" y="18" width="4" height="4" fill="var(--v)" opacity="0.6"/>
+                <rect x="150" y="26" width="4" height="4" fill="var(--v)" opacity="0.5"/>
+                <rect x="154" y="30" width="4" height="4" fill="var(--v)" opacity="0.35"/>
+                <rect x="150" y="42" width="4" height="4" fill="var(--v)" opacity="0.3"/>
+              </svg>
+            </div>
+          </div>
+          <p class="pillar-desc">
+            Controlled edge fracturing into staggered <code>3–14px</code> axis-aligned square clusters and
+            ordered Bayer dithering—zero blurry feather masks, 100% instanced quad native.
+          </p>
+        </article>
+
+        <!-- Pillar 3 -->
+        <article class="pillar-card v2-surf col-3">
+          <div class="pillar-head">
+            <span class="pillar-title">03 · Editorial × Mono</span>
+            <span class="pillar-budget">LOCAL NATIVE</span>
+          </div>
+          <div class="pillar-visual">
+            <div class="type-ladder">
+              <div class="tl-serif">Boundless 09:42</div>
+              <div class="tl-sans">Controls · ExtraLight 200</div>
+              <div class="tl-body">Operational Action · Medium 500</div>
+              <div class="tl-mono">TABULAR-NUMS · 0.08EM TRACKING</div>
+            </div>
+          </div>
+          <p class="pillar-desc">
+            High-contrast Editorial Display Serif reserved strictly for monumental moments (Lock Clock,
+            Dashboard hero), contrasted against crisp <code>IBM Plex Sans</code> &amp; <code>Mono</code> UI.
+          </p>
+        </article>
+
+        <!-- Pillar 4 -->
+        <article class="pillar-card v2-surf col-3">
+          <div class="pillar-head">
+            <span class="pillar-title">04 · OKLCH + Grain</span>
+            <span class="pillar-budget" id="oklchContrastBadge">TXT 14.0:1</span>
+          </div>
+          <div class="pillar-visual">
+            <div class="oklch-mini-grid" id="oklchPillarGrid"></div>
+          </div>
+          <p class="pillar-desc">
+            Live 6-color OKLCH tokens driven by <code>chroma-live.js</code> across Dark/Light × Blur/Matte,
+            layered beneath a cached <code>128×128</code> R8 mineral grain texture (zero SVG filter cost).
+          </p>
+        </article>
+      </div>
+
+      <!-- Section 1.3: The 90% Order / 10% Poetic Rupture Architectural Blueprint -->
+      <div class="order-proof-wrap">
+        <div class="sec-bar">
+          <div class="sec-bar-left">
+            <span class="sec-idx">01.B</span>
+            <span class="sec-title">Golden Rule Proof — 90% Deterministic Swiss Order / 10% Poetic Rupture</span>
+          </div>
+          <div class="sec-right">
+            <span>HOVER MODULES TO ILLUMINATE 1PX HAIRLINE LINKS</span>
+          </div>
+        </div>
+
+        <div class="g12">
+          <div class="blueprint-card v2-surf col-8">
+            <div class="blueprint-stage">
+              <svg class="blueprint-links" id="bpLinks" viewBox="0 0 900 180" preserveAspectRatio="none" aria-hidden="true">
+                <line id="bpl-1" x1="255" y1="62" x2="310" y2="62"/>
+                <line id="bpl-2" x1="595" y1="62" x2="645" y2="62"/>
+                <line id="bpl-3" x1="255" y1="126" x2="310" y2="126"/>
+                <line id="bpl-4" x1="595" y1="126" x2="645" y2="126"/>
+              </svg>
+
+              <div class="bp-nodes">
+                <div class="bp-node" data-links="bpl-1,bpl-3">
+                  <div class="bp-node-k">
+                    <span>NODE 01 · EDITORIAL</span>
+                    <span class="reg-sq sm"></span>
+                  </div>
+                  <div class="bp-node-serif num">01 DEC</div>
+                  <div class="bp-node-k"><span>TUE · W48</span><span>90% GRID</span></div>
+                </div>
+
+                <div class="bp-node" data-links="bpl-1,bpl-2,bpl-3,bpl-4">
+                  <div class="bp-node-k">
+                    <span>NODE 02 · MEDIA APERTURE</span>
+                    <span>10% RUPTURE</span>
+                  </div>
+                  <div class="bp-media-row">
+                    <div class="bp-thumb-wrap">
+                      <div class="bp-thumb-img" id="bpThumbImg"></div>
+                      <svg class="bp-thumb-pixels rupture-ornament" viewBox="0 0 18 18" aria-hidden="true">
+                        <rect x="2" y="2" width="6" height="6" fill="var(--v)"/>
+                        <rect x="10" y="0" width="4" height="4" fill="var(--v)" opacity="0.65"/>
+                        <rect x="10" y="8" width="5" height="5" fill="var(--v)" opacity="0.45"/>
+                      </svg>
+                    </div>
+                    <div style="min-width:0;flex:1;">
+                      <div style="font-weight:500;font-size:13px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">AerAir — Boundless</div>
+                      <div class="mono" style="font-size:10px;color:var(--tx3);margin-top:2px;">ALBUM CHROMA · 2:14 / 3:48</div>
+                      <div class="bp-bar-track" style="margin-top:8px;"><div class="bp-bar-fill" style="width:62%;"></div></div>
+                    </div>
+                  </div>
+                  <div class="bp-node-k"><span>GRID-LOCKED BASELINE</span><span>QUAD-SAFE</span></div>
+                </div>
+
+                <div class="bp-node" data-links="bpl-2,bpl-4">
+                  <div class="bp-node-k">
+                    <span>NODE 03 · TELEMETRY</span>
+                    <span>RC6 IDLE</span>
+                  </div>
+                  <div class="bp-telemetry-bars">
+                    <div class="bp-bar-row"><span>CPU</span><div class="bp-bar-track"><div class="bp-bar-fill" style="width:24%;"></div></div><span class="num">24%</span></div>
+                    <div class="bp-bar-row"><span>MEM</span><div class="bp-bar-track"><div class="bp-bar-fill sec" style="width:48%;"></div></div><span class="num">48%</span></div>
+                    <div class="bp-bar-row"><span>GPU</span><div class="bp-bar-track"><div class="bp-bar-fill" style="width:2%;"></div></div><span class="num">0.0%</span></div>
+                  </div>
+                  <div class="bp-node-k"><span>ZERO POLL REST</span><span>0 WAKE/S</span></div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div class="guardrails-card v2-surf col-4">
+            <div class="sec-bar-left" style="margin-bottom:4px;">
+              <span class="reg-sq"></span>
+              <span class="sec-title">Hard Rust wgpu Guardrails</span>
+            </div>
+            <div class="guard-list">
+              <div class="guard-row">
+                <span class="guard-name"><span class="reg-sq sm"></span>Corner Radius Law</span>
+                <span class="guard-val">0PX STRICT</span>
+              </div>
+              <div class="guard-row">
+                <span class="guard-name"><span class="reg-sq sm"></span>Primitive Pipeline</span>
+                <span class="guard-val">AA QUADS ONLY</span>
+              </div>
+              <div class="guard-row">
+                <span class="guard-name"><span class="reg-sq sm"></span>Rest Power Budget</span>
+                <span class="guard-val">0.0% GPU · 0 HZ</span>
+              </div>
+              <div class="guard-row">
+                <span class="guard-name"><span class="reg-sq sm"></span>Motion Overshoot</span>
+                <span class="guard-val">y1, y2 ∈ [0, 1]</span>
+              </div>
+              <div class="guard-row">
+                <span class="guard-name"><span class="reg-sq sm"></span>4-Mode Parity</span>
+                <span class="guard-val">D/L × BLUR/MATTE</span>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ====================================================================
+         PANE 02: LOCK SCREEN FONT CANDIDATE COMPARISON LAB
+         ==================================================================== -->
+    <section class="v2-pane" data-pane="lock-fonts" aria-label="Lock Screen Font Candidates">
+      <!-- Calibration Control Strip -->
+      <div class="ctrl-strip v2-surf">
+        <div class="ctrl-group">
+          <span class="ctrl-label">Layout</span>
+          <div class="seg-group">
+            <button type="button" class="seg-btn active" data-lock-layout="inline">Inline</button>
+            <button type="button" class="seg-btn" data-lock-layout="stacked">Stacked</button>
+            <button type="button" class="seg-btn" data-lock-layout="seconds">+ Sec</button>
+          </div>
+        </div>
+
+        <div class="ctrl-group">
+          <span class="ctrl-label">Weight</span>
+          <div class="seg-group">
+            <button type="button" class="seg-btn active" data-lock-weight="auto">Preset</button>
+            <button type="button" class="seg-btn" data-lock-weight="200">200</button>
+            <button type="button" class="seg-btn" data-lock-weight="300">300</button>
+            <button type="button" class="seg-btn" data-lock-weight="400">400</button>
+          </div>
+        </div>
+
+        <div class="ctrl-group">
+          <span class="ctrl-label">Tone</span>
+          <div class="seg-group">
+            <button type="button" class="seg-btn active" data-lock-tone="auto">Auto Ink</button>
+            <button type="button" class="seg-btn" data-lock-tone="vivid">Vivid</button>
+            <button type="button" class="seg-btn" data-lock-tone="dual">Dual</button>
+          </div>
+        </div>
+
+        <div class="ctrl-group">
+          <span class="ctrl-label">Ambient</span>
+          <div class="seg-group">
+            <button type="button" class="seg-btn active" data-lock-widgets="off">Pure</button>
+            <button type="button" class="seg-btn" data-lock-widgets="on">+ Micro</button>
+          </div>
+        </div>
+
+        <div class="ctrl-group">
+          <span class="ctrl-label">Veil</span>
+          <div class="seg-group">
+            <button type="button" class="seg-btn active" data-lock-veil="auto">Auto</button>
+            <button type="button" class="seg-btn" data-lock-veil="none">None</button>
+          </div>
+        </div>
+
+        <div class="ctrl-group">
+          <span class="ctrl-label">Time</span>
+          <div class="seg-group">
+            <button type="button" class="seg-btn active" data-lock-time="09:42">09:42</button>
+            <button type="button" class="seg-btn" data-lock-time="21:48">21:48</button>
+            <button type="button" class="seg-btn" data-lock-time="11:11">11:11</button>
+            <button type="button" class="seg-btn" data-lock-time="00:08">00:08</button>
+            <button type="button" class="seg-btn" data-lock-time="live">Live</button>
+          </div>
+        </div>
+
+        <div class="ctrl-group">
+          <span class="ctrl-label">Stress Test</span>
+          <div class="seg-group">
+            <button type="button" class="seg-btn active" data-lock-wall="W03">Ice</button>
+            <button type="button" class="seg-btn" data-lock-wall="W04">Snow</button>
+            <button type="button" class="seg-btn" data-lock-wall="W01">Ember</button>
+            <button type="button" class="seg-btn" data-lock-wall="W05">Canopy</button>
+            <button type="button" class="seg-btn" data-lock-wall="PAPER">Paper</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Monumental 16:9 Stage 1 Ambient Lock Screen Preview (NO password field at rest) -->
+      <div class="lock-stage-shell v2-surf">
+        <div class="lock-canvas" id="lockCanvas" data-ink="light">
+          <div class="lock-veil" aria-hidden="true"></div>
+
+          <div class="lock-perimeter">
+            <div class="lock-perim-top">
+              <span style="display:inline-flex;align-items:center;gap:8px;">
+                <span class="reg-triad" aria-hidden="true"><i></i><i></i><i></i></span>
+                <span>SIGV-LOCK · STAGE 1 AMBIENT</span>
+              </span>
+              <span class="morse-ticks" aria-hidden="true"><i class="d2"></i><i class="d1"></i><i class="d2"></i></span>
+              <span>EXT-SESSION-LOCK-V1</span>
+            </div>
+            <div class="lock-perim-bot">
+              <span>NIRI // WAYLAND</span>
+              <span style="opacity:0.78;">PRESS ANY KEY OR CLICK TO WAKE STAGE 2 AUTH</span>
+              <span>ZERO-IDLE · 0.0% GPU</span>
+            </div>
+          </div>
+
+          <div class="lock-hero-clock">
+            <div class="lock-date-line">TUESDAY · 01 DECEMBER 2026</div>
+            <div class="lock-clock-num layout-inline" id="lockClockNum">09:42</div>
+          </div>
+
+          <!-- Optional Sparse Micro-Widgets -->
+          <div class="lock-micro-layer">
+            <div class="lock-micro-weather">
+              <div>14°C · CLEAR SKY</div>
+              <div style="opacity:0.75;">BAT 88% · AC OFF · WI-FI</div>
+            </div>
+            <div class="lock-micro-media">
+              <div class="lock-micro-art" id="lockMicroArt"></div>
+              <div class="lock-micro-track">
+                <div>AERAIR — BOUNDLESS</div>
+                <div style="opacity:0.7;">M83 · 02:14 / 03:48</div>
+                <div class="lock-micro-prog"><span></span></div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="lock-stage-foot">
+          <div class="lock-active-spec" id="lockActiveSpec"></div>
+          <div class="lock-stage-nav">
+            <button type="button" class="action-btn ghost" id="lockPrevFont">&larr; Prev [</button>
+            <button type="button" class="action-btn ghost" id="lockNextFont">Next ] &rarr;</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- 6-Up Side-by-Side Candidate Matrix -->
+      <div class="sec-bar">
+        <div class="sec-bar-left">
+          <span class="sec-idx">02.A</span>
+          <span class="sec-title">6 Curated Native Linux Display Font Candidates (Click Any Card to Preview on Stage)</span>
+        </div>
+        <div class="sec-right">
+          <span>ALL FONTS VERIFIED IN LOCAL FONTCONFIG · TABULAR-NUMS</span>
+        </div>
+      </div>
+
+      <div class="font-matrix" id="fontMatrix"></div>
+    </section>
+
+    <!-- ====================================================================
+         PANE 03: BUTTON CLICK ANIMATION LAB (3 CONCEPTS + HYBRID COMPOSER)
+         ==================================================================== -->
+    <section class="v2-pane" data-pane="click-lab" aria-label="Button Click Animation Lab">
+      <!-- Lab Precision Controls -->
+      <div class="ctrl-strip v2-surf">
+        <div class="ctrl-group">
+          <span class="ctrl-label">Playback</span>
+          <div class="seg-group">
+            <button type="button" class="seg-btn active" data-set-slow="1">1.0× Realtime</button>
+            <button type="button" class="seg-btn" data-set-slow="2">0.5× Half</button>
+            <button type="button" class="seg-btn" data-set-slow="4">0.25× Slow-Mo</button>
+          </div>
+        </div>
+
+        <div class="ctrl-group">
+          <span class="ctrl-label">Motion Curve</span>
+          <div class="seg-group">
+            <button type="button" class="seg-btn active" data-set-motion="expo">SIGV Expo</button>
+            <button type="button" class="seg-btn" data-set-motion="tactical">Tactical</button>
+            <button type="button" class="seg-btn" data-set-motion="sculptural">Sculptural</button>
+            <button type="button" class="seg-btn" data-set-motion="zero">Zero</button>
+          </div>
+        </div>
+
+        <div class="ctrl-group">
+          <span class="ctrl-label">Backdrop</span>
+          <div class="seg-group">
+            <button type="button" class="seg-btn active" data-set-backdrop="gallery">Gallery</button>
+            <button type="button" class="seg-btn" data-set-backdrop="wallpaper">Wallpaper</button>
+          </div>
+        </div>
+
+        <button type="button" class="action-btn" id="fireAllBtn" title="Trigger synchronized click across all 3 concepts + hybrid (Shortcut: Space)">
+          <span class="reg-sq sm" style="--rc:var(--onv)"></span>
+          <span>Fire All Concepts [Space]</span>
+        </button>
+      </div>
+
+      <!-- Live Click Oscilloscope Telemetry Strip -->
+      <div class="click-telemetry-strip v2-surf">
+        <div class="ct-cell">
+          <span class="ct-k">Last Concept</span>
+          <span class="ct-v accent" id="ctConcept">READY — CLICK ANY BUTTON</span>
+        </div>
+        <div class="ct-cell">
+          <span class="ct-k">Archetype</span>
+          <span class="ct-v" id="ctArch">—</span>
+        </div>
+        <div class="ct-cell">
+          <span class="ct-k">Pointer Origin</span>
+          <span class="ct-v num" id="ctCoord">(0px, 0px)</span>
+        </div>
+        <div class="ct-cell">
+          <span class="ct-k">wgpu Quad Delta</span>
+          <span class="ct-v num" id="ctQuads">0 QUADS</span>
+        </div>
+        <div class="ct-cell">
+          <span class="ct-k">Scaled Duration</span>
+          <span class="ct-v num" id="ctDur">180ms (1.0×)</span>
+        </div>
+        <div class="ct-cell">
+          <span class="ct-k">Zero-Idle Status</span>
+          <span class="ct-v" id="ctSettle">SETTLED · 0.0% GPU</span>
+        </div>
+      </div>
+
+      <!-- 3-Column Primary Concept Comparison Stage -->
+      <div class="click-bench-grid" id="clickBenchGrid"></div>
+
+      <!-- Optional Hybrid Mixer Bench (H4) -->
+      <section class="hybrid-bench v2-surf" aria-label="Hybrid Click Composer">
+        <div class="hybrid-head">
+          <div class="sec-bar-left">
+            <span class="reg-sq"></span>
+            <span class="sec-idx">H4</span>
+            <span class="sec-title">Hybrid Composer — Mix Hover, Press-Hold &amp; Click Burst Across Concepts</span>
+          </div>
+
+          <div class="hybrid-mixers">
+            <div class="ctrl-group">
+              <label class="ctrl-label" for="hybHover">Hover</label>
+              <select class="hybrid-select" id="hybHover">
+                <option value="vf" selected>C1 · Viewfinder Brackets</option>
+                <option value="blade">C2 · 2px Edge Blade</option>
+                <option value="wire">C3 · Offset Wireframe</option>
+                <option value="none">None</option>
+              </select>
+            </div>
+            <div class="ctrl-group">
+              <label class="ctrl-label" for="hybPress">Hold</label>
+              <select class="hybrid-select" id="hybPress">
+                <option value="vf">C1 · Bracket Inward Snap</option>
+                <option value="wire" selected>C3 · Wireframe Flush Snap</option>
+                <option value="flash">Micro Contrast Flash</option>
+              </select>
+            </div>
+            <div class="ctrl-group">
+              <label class="ctrl-label" for="hybBurst">Click</label>
+              <select class="hybrid-select" id="hybBurst">
+                <option value="scatter">C1 · Pixel Scatter (6px)</option>
+                <option value="wipe" selected>C2 · Stepped Pixel Wipe</option>
+                <option value="flash">C3 · Clean Micro-Flash</option>
+                <option value="dual">C1+C2 · Scatter + Wipe</option>
+              </select>
+            </div>
+          </div>
+        </div>
+
+        <div class="hybrid-grid" id="hybridGrid"></div>
+      </section>
+    </section>
+
+    <!-- ====================================================================
+         PANE 04 (ROUND 2): LIVE DESKTOP STAGE (FLOATING BAR + 3 WIDGETS)
+         ==================================================================== -->
+    <section class="v2-pane" data-pane="r2-stage" aria-label="Round 2 Live Desktop Stage">
+      <div class="ctrl-strip v2-surf">
+        <div class="ctrl-group">
+          <span class="ctrl-label">Bar</span>
+          <div class="seg-group">
+            <button type="button" class="seg-btn active" data-r2-bar-form="A">Form A · Rail</button>
+            <button type="button" class="seg-btn" data-r2-bar-form="B">Form B · Tri</button>
+          </div>
+        </div>
+
+        <div class="ctrl-group">
+          <span class="ctrl-label">Edge</span>
+          <div class="seg-group">
+            <button type="button" class="seg-btn active" data-r2-bar-edge="bottom">Bot</button>
+            <button type="button" class="seg-btn" data-r2-bar-edge="top">Top</button>
+            <button type="button" class="seg-btn" data-r2-bar-edge="left">Left</button>
+          </div>
+        </div>
+
+        <div class="ctrl-group">
+          <span class="ctrl-label">Bridge</span>
+          <div class="seg-group">
+            <button type="button" class="seg-btn active" data-r2-bridge="off">Pure</button>
+            <button type="button" class="seg-btn" data-r2-bridge="on">1px</button>
+          </div>
+        </div>
+
+        <div class="ctrl-group">
+          <span class="ctrl-label">Media</span>
+          <div class="seg-group">
+            <button type="button" class="seg-btn active" data-r2-media="on">Play</button>
+            <button type="button" class="seg-btn" data-r2-media="off">Idle</button>
+          </div>
+        </div>
+
+        <div class="ctrl-group">
+          <span class="ctrl-label">Widgets</span>
+          <div class="seg-group">
+            <button type="button" class="seg-btn active" data-r2-wstyle="wireframe">Wireframe</button>
+            <button type="button" class="seg-btn" data-r2-wstyle="frosted">Frosted</button>
+            <button type="button" class="seg-btn" data-r2-wstyle="matte">Matte</button>
+          </div>
+        </div>
+
+        <div class="ctrl-group">
+          <span class="ctrl-label">Occlusion</span>
+          <div class="seg-group">
+            <button type="button" class="seg-btn active" data-r2-occ="off">Off</button>
+            <button type="button" class="seg-btn" data-r2-occ="on">Window</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Full Shared Live OKLCH Wallpaper Desktop Stage -->
+      <div class="r2-stage-frame" id="r2StageFrame" data-bar-edge="bottom" data-wstyle="wireframe" data-ink="light">
+        <div class="r2-stage-veil" aria-hidden="true"></div>
+
+        <!-- Subtle ref/ perimeter ticks -->
+        <div class="r2-perim-marks" aria-hidden="true">
+          <span class="morse-ticks r2-perim-morse-top rupture-ornament"><i class="d2"></i><i class="d1"></i><i class="d2"></i></span>
+        </div>
+
+        <!-- Safe Desktop Playfield hosting the 3 Corner-Staggered Desktop Widgets -->
+        <div class="r2-desktop-safe">
+          <div class="r2-widgets-grid">
+            <!-- Top-Left: Poster Clock & Solar Widget -->
+            <article class="dw-card dw-poster-clock" id="dwWidget1" aria-label="Poster Clock and Solar Widget">
+              <span class="crosshair rupture-ornament" style="top:-4px;left:-4px;"></span>
+              <span class="crosshair rupture-ornament" style="bottom:-4px;right:-4px;"></span>
+              <div class="dw-head">
+                <span>LOCAL TIME // SOLAR</span>
+                <span class="dw-sleep-badge">OCCLUDED · SLEEP</span>
+              </div>
+              <div class="dw-w1-time num">22:14</div>
+              <div class="dw-w1-meta">
+                <div class="dw-w1-date">TUESDAY · 01 DEC 2026</div>
+                <div class="dw-w1-temp num">14°</div>
+              </div>
+              <div class="dw-solar">
+                <div class="dw-solar-labels">
+                  <span>07:18 ↑ SUNRISE</span>
+                  <span>10H 24M</span>
+                  <span>SUNSET ↓ 17:42</span>
+                </div>
+                <div class="dw-solar-rail">
+                  <span class="dw-solar-fill"></span>
+                  <span class="dw-solar-mark"></span>
+                </div>
+              </div>
+            </article>
+
+            <!-- Top-Right: Minimal Agenda & Telemetry Wireframe Widget -->
+            <article class="dw-card dw-agenda-widget" id="dwWidget3" aria-label="Minimal Agenda and Telemetry Widget">
+              <div class="dw-head">
+                <span style="display:inline-flex;align-items:center;gap:6px;"><span class="reg-sq sm"></span>TODAY // AGENDA</span>
+                <span class="dw-sleep-badge">OCCLUDED · SLEEP</span>
+              </div>
+              <div class="dw-agenda-list">
+                <div class="dw-agenda-row">
+                  <span class="dw-ag-time">09:30</span>
+                  <span class="dw-ag-title">Niri IPC Vernier Audit</span>
+                  <span class="dw-ag-tag">DONE</span>
+                </div>
+                <div class="dw-agenda-row next">
+                  <span class="dw-ag-time" style="color:var(--v);opacity:1;">14:00</span>
+                  <span class="dw-ag-title">SIGV v2 Shell Surface Review</span>
+                  <span class="dw-ag-tag" style="color:var(--v);opacity:1;">NEXT</span>
+                </div>
+                <div class="dw-agenda-row">
+                  <span class="dw-ag-time">19:00</span>
+                  <span class="dw-ag-title">wgpu Instanced Quad Profiling</span>
+                  <span class="dw-ag-tag">.ICS</span>
+                </div>
+              </div>
+              <div class="dw-telem-foot">
+                <div class="dw-telem-item">
+                  <div class="dw-telem-top"><span>CPU</span><span class="num">18%</span></div>
+                  <div class="dw-telem-bar"><i style="width:18%;"></i></div>
+                </div>
+                <div class="dw-telem-item">
+                  <div class="dw-telem-top"><span>MEM</span><span class="num">44%</span></div>
+                  <div class="dw-telem-bar"><i class="sec" style="width:44%;"></i></div>
+                </div>
+                <div class="dw-telem-item">
+                  <div class="dw-telem-top"><span>BAT</span><span class="num">88%</span></div>
+                  <div class="dw-telem-bar"><i style="width:88%;"></i></div>
+                </div>
+              </div>
+            </article>
+
+            <!-- Bottom-Right: Pixel-Aperture Album Frame Widget (ref/ Image 2) -->
+            <article class="dw-card dw-album-widget" id="dwWidget2" aria-label="Pixel-Aperture Album Frame Widget">
+              <div class="dw-head">
+                <span>NOW PLAYING</span>
+                <span class="dw-sleep-badge">OCCLUDED · SLEEP</span>
+              </div>
+              <div class="dw-alb-stage">
+                <div class="dw-alb-rig">
+                  <div class="dw-alb-wf ul rupture-ornament"></div>
+                  <canvas class="dw-alb-canvas" id="w2AlbumCanvas" width="180" height="180"></canvas>
+                  <div class="dw-alb-wf main"></div>
+                  <div class="dw-alb-wf lr rupture-ornament"></div>
+                  <span class="crosshair rupture-ornament" style="top:-3px;left:-3px;"></span>
+                  <span class="crosshair rupture-ornament" style="bottom:-18px;right:42px;"></span>
+                </div>
+              </div>
+              <div class="dw-alb-info">
+                <div style="min-width:0;">
+                  <div class="dw-alb-title" id="w2Title">AerAir — Boundless</div>
+                  <div class="dw-alb-sub" id="w2Artist">Motion Study · 2026</div>
+                </div>
+                <div class="dw-alb-controls">
+                  <span class="v2-c3-wrap sm">
+                    <button type="button" id="w2PrevBtn" title="Previous Track (Updates Album Chroma)">
+                      <svg class="ic" width="11" height="11" viewBox="0 0 12 12"><path d="M2.5 2.5V9.5"/><path d="M9.5 2.5L4.5 6L9.5 9.5V2.5Z"/></svg>
+                    </button>
+                  </span>
+                  <span class="v2-c3-wrap sm">
+                    <button type="button" class="play-main" id="w2PlayBtn" title="Play / Pause">
+                      <svg class="ic" width="11" height="11" viewBox="0 0 12 12"><path d="M4 2.5V9.5"/><path d="M8 2.5V9.5"/></svg>
+                    </button>
+                  </span>
+                  <span class="v2-c3-wrap sm">
+                    <button type="button" id="w2NextBtn" title="Next Track (Updates Album Chroma)">
+                      <svg class="ic" width="11" height="11" viewBox="0 0 12 12"><path d="M9.5 2.5V9.5"/><path d="M2.5 2.5L7.5 6L2.5 9.5V2.5Z"/></svg>
+                    </button>
+                  </span>
+                </div>
+              </div>
+              <div class="dw-alb-prog-wrap">
+                <div class="dw-alb-prog"><span id="w2ProgFill" style="width:62%;"></span></div>
+                <div class="dw-alb-times num"><span id="w2Cur">02:14</span><span id="w2Dur">03:48</span></div>
+              </div>
+            </article>
+          </div>
+        </div>
+
+        <!-- Draggable Mock Niri Window for Live Occlusion Auto-Sleep Demonstration -->
+        <div class="mock-niri-win" id="mockNiriWin" aria-label="Mock Niri Window for Occlusion Auto-Sleep Test">
+          <div class="mnw-head" id="mnwDragHandle">
+            <span style="display:inline-flex;align-items:center;gap:7px;"><span class="reg-sq sm"></span>ZED · crates/sigv-render/src/quad.wgsl (DRAG TO OCCLUDE)</span>
+            <button type="button" id="mnwCloseBtn" style="padding:2px 6px;border:1px solid var(--hair);">×</button>
+          </div>
+          <div class="mnw-body">
+            <div>
+              <div class="mnw-code-line"><span class="mnw-ln">01</span><span>// SIGV v2 Instanced Axis-Aligned Quad Pipeline</span></div>
+              <div class="mnw-code-line"><span class="mnw-ln">02</span><span>struct QuadInstance {</span></div>
+              <div class="mnw-code-line"><span class="mnw-ln">03</span><span>&nbsp;&nbsp;rect: vec4&lt;f32&gt;, // strict 0px snapped</span></div>
+              <div class="mnw-code-line"><span class="mnw-ln">04</span><span>&nbsp;&nbsp;color: vec4&lt;f32&gt;,</span></div>
+              <div class="mnw-code-line"><span class="mnw-ln">05</span><span>&nbsp;&nbsp;grain_mask: f32, // 128x128 R8 static tile</span></div>
+              <div class="mnw-code-line"><span class="mnw-ln">06</span><span>}</span></div>
+            </div>
+            <div class="mnw-status">
+              <span id="mnwOcclusionStat">DRAG WINDOW OVER ANY WIDGET TO TRIGGER AUTO-SLEEP</span>
+              <span>GAP 14PX</span>
+            </div>
+          </div>
+        </div>
+
+        <!-- Live Floating sigv-bar (Form A Rail / Form B Tri-Island, Bottom / Top / Left) -->
+        <div class="fbar-host" id="r2MainBar" data-edge="bottom"></div>
+      </div>
+
+      <!-- Widget Visibility Quick Bar below Stage -->
+      <div class="ctrl-strip v2-surf" style="margin-top:16px;margin-bottom:0;">
+        <div class="ctrl-group">
+          <span class="ctrl-label">Visible Widgets</span>
+          <div class="seg-group">
+            <button type="button" class="seg-btn active" data-r2-wvis="w1">Poster Clock</button>
+            <button type="button" class="seg-btn active" data-r2-wvis="w2">Pixel-Aperture Album</button>
+            <button type="button" class="seg-btn active" data-r2-wvis="w3">Agenda &amp; Telemetry</button>
+          </div>
+        </div>
+        <div class="ctrl-group">
+          <span class="ctrl-label">Locked Round 1 Decisions Applied</span>
+          <span class="tb-badge">FONT 01 · EDITORIAL SERIF</span>
+          <span class="tb-badge">CLICK · C3 WIREFRAME SNAP</span>
+          <span class="tb-badge">GRAIN · 3.2%</span>
+        </div>
+      </div>
+    </section>
+
+    <!-- ====================================================================
+         PANE 05 (ROUND 2): FLOATING BAR FORM A vs FORM B ANATOMY COMPARATOR
+         ==================================================================== -->
+    <section class="v2-pane" data-pane="r2-bar" aria-label="Floating Bar Form A vs Form B Comparator">
+      <div class="ctrl-strip v2-surf">
+        <div class="ctrl-group">
+          <span class="ctrl-label">Media Capsule</span>
+          <div class="seg-group">
+            <button type="button" class="seg-btn active" data-r2-media="on">Playing (Album Chroma)</button>
+            <button type="button" class="seg-btn" data-r2-media="off">Idle (Pure Whitespace)</button>
+          </div>
+        </div>
+        <div class="ctrl-group">
+          <span class="ctrl-label">Form B Bridge</span>
+          <div class="seg-group">
+            <button type="button" class="seg-btn active" data-r2-bridge="off">Pure Floating</button>
+            <button type="button" class="seg-btn" data-r2-bridge="on">1px Hairline Link</button>
+          </div>
+        </div>
+        <div class="ctrl-group">
+          <span class="ctrl-label">Interactive Tip</span>
+          <span class="mono" style="font-size:10.5px;color:var(--tx2);">CLICK/SCROLL W4 VERNIER · CLICK MEDIA · TOGGLE IME (拼/EN)</span>
+        </div>
+      </div>
+
+      <div class="bar-compare-stack">
+        <!-- Form A: Unified Floating Rail -->
+        <article class="bar-demo-box v2-surf">
+          <div class="sec-bar" style="margin-bottom:14px;">
+            <div class="sec-bar-left">
+              <span class="sec-idx">FORM A</span>
+              <span class="sec-title">Unified Floating Rail — Single Detached 0px Architectural Bar</span>
+            </div>
+            <div class="sec-right">
+              <span>MARGIN: 10PX 14PX · HEIGHT: 38PX · 1FR | AUTO | 1FR TRUE CENTER</span>
+            </div>
+          </div>
+          <div class="bar-demo-wall">
+            <div class="fbar-host" id="cmpBarFormA" data-edge="bottom"></div>
+          </div>
+        </article>
+
+        <!-- Form B: Tri-Island Floating Bar -->
+        <article class="bar-demo-box v2-surf">
+          <div class="sec-bar" style="margin-bottom:14px;">
+            <div class="sec-bar-left">
+              <span class="sec-idx">FORM B</span>
+              <span class="sec-title">Tri-Island Floating Bar — 3 Independent 0px Islands Exposing Live Wallpaper</span>
+            </div>
+            <div class="sec-right">
+              <span>LEFT: START + W4 + WIN · CENTER: ALBUM CHROMA · RIGHT: IME + TRAY + CTRL + CLOCK</span>
+            </div>
+          </div>
+          <div class="bar-demo-wall">
+            <div class="fbar-host" id="cmpBarFormB" data-edge="bottom"></div>
+          </div>
+        </article>
+
+        <!-- Left 48px Vertical Floating Fallback (Form A vs Form B) -->
+        <div class="bar-vert-grid">
+          <article class="bar-demo-box v2-surf">
+            <div class="sec-bar" style="margin-bottom:14px;">
+              <div class="sec-bar-left">
+                <span class="sec-idx">LEFT · A</span>
+                <span class="sec-title">Vertical Left 48px Unified Rail</span>
+              </div>
+              <div class="sec-right"><span>MARGIN: 14PX 10PX</span></div>
+            </div>
+            <div class="bar-vert-wall">
+              <div class="fbar-host" id="cmpBarLeftA" data-edge="left"></div>
+              <div class="bar-vert-note v2-surf">
+                <div class="mono" style="font-size:10px;color:var(--v);margin-bottom:6px;">W4 VERTICAL VERNIER</div>
+                <div style="font-size:12px;color:var(--tx2);line-height:1.5;">
+                  Preserves full 5-slot sliding vernier aperture (126px), centered compact media progress blade, and stacked hardware telemetry within 48px width.
+                </div>
+              </div>
+            </div>
+          </article>
+
+          <article class="bar-demo-box v2-surf">
+            <div class="sec-bar" style="margin-bottom:14px;">
+              <div class="sec-bar-left">
+                <span class="sec-idx">LEFT · B</span>
+                <span class="sec-title">Vertical Left 48px Tri-Island Stack</span>
+              </div>
+              <div class="sec-right"><span>3 DETACHED ISLANDS</span></div>
+            </div>
+            <div class="bar-vert-wall">
+              <div class="fbar-host" id="cmpBarLeftB" data-edge="left"></div>
+              <div class="bar-vert-note v2-surf">
+                <div class="mono" style="font-size:10px;color:var(--v);margin-bottom:6px;">NIRI HORIZONTAL SCROLL HARMONY</div>
+                <div style="font-size:12px;color:var(--tx2);line-height:1.5;">
+                  Exposes live wallpaper between Start/Workspace, Media, and Status islands—ideal for ultra-wide monitors running Niri horizontal columns.
+                </div>
+              </div>
+            </div>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <!-- ====================================================================
+         PANE 06 (ROUND 2): TWO-STAGE LOCK SCREEN (SIGV-LOCK)
+         ==================================================================== -->
+    <section class="v2-pane" data-pane="r2-lock" aria-label="Two-Stage Lock Screen Simulator">
+      <div class="ctrl-strip v2-surf">
+        <div class="ctrl-group">
+          <span class="ctrl-label">Stage</span>
+          <div class="seg-group">
+            <button type="button" class="seg-btn active" data-r2-lock-state="stage1">S1 · Ambient</button>
+            <button type="button" class="seg-btn" data-r2-lock-state="stage2">S2 · Auth</button>
+            <button type="button" class="seg-btn" data-r2-lock-state="unlocked">Desktop</button>
+          </div>
+        </div>
+
+        <div class="ctrl-group">
+          <label class="ctrl-label" for="r2LockFontSelect">Font</label>
+          <select class="hybrid-select" id="r2LockFontSelect" aria-label="Lock Screen Clock Font Preset"></select>
+        </div>
+
+        <div class="ctrl-group">
+          <span class="ctrl-label">Ambient</span>
+          <div class="seg-group">
+            <button type="button" class="seg-btn active" data-r2-lock-widgets="off">Pure</button>
+            <button type="button" class="seg-btn" data-r2-lock-widgets="on">+ Micro</button>
+          </div>
+        </div>
+
+        <div class="ctrl-group">
+          <span class="ctrl-label">Speed</span>
+          <div class="seg-group">
+            <button type="button" class="seg-btn active" data-set-slow="1">1.0×</button>
+            <button type="button" class="seg-btn" data-set-slow="2">0.5×</button>
+            <button type="button" class="seg-btn" data-set-slow="4">0.25×</button>
+          </div>
+        </div>
+
+        <div class="ctrl-group">
+          <button type="button" class="action-btn ghost" id="r2LockWrongBtn">Wrong</button>
+          <span class="v2-c3-wrap">
+            <button type="button" class="action-btn" id="r2LockUnlockBtn">Shutter Unlock</button>
+          </span>
+        </div>
+      </div>
+
+      <!-- Full Interactive Two-Stage Lock Viewport -->
+      <div class="lock2-stage" id="lock2Stage" data-lock-state="stage1">
+        <!-- Underlying Live Desktop revealed when Stepped 0px Pixel-Shutter parts -->
+        <div class="lock2-under-desktop" id="lock2UnderDesktop">
+          <div class="lock2-unlocked-banner v2-surf">
+            <span class="reg-sq"></span>
+            <span class="mono" style="font-size:10.5px;letter-spacing:0.08em;">SESSION UNLOCKED · DESKTOP LIVE</span>
+            <span class="v2-c3-wrap">
+              <button type="button" class="action-btn" id="lock2RelockBtn">Re-Lock [L]</button>
+            </span>
+          </div>
+          <div class="fbar-host" id="lockUnderBar" data-edge="bottom"></div>
+        </div>
+
+        <!-- Lock Screen Surface (ext-session-lock-v1) -->
+        <div class="lock2-surface" id="lock2Surface" data-ink="light">
+          <div class="lock2-veil" aria-hidden="true"></div>
+
+          <div class="lock-perimeter">
+            <div class="lock-perim-top">
+              <span style="display:inline-flex;align-items:center;gap:8px;">
+                <span class="reg-triad" aria-hidden="true"><i></i><i></i><i></i></span>
+                <span>SIGV-LOCK // EXT-SESSION-LOCK-V1</span>
+              </span>
+              <span class="morse-ticks" aria-hidden="true"><i class="d2"></i><i class="d1"></i><i class="d2"></i></span>
+              <span>WAYLAND · NIRI 26.04</span>
+            </div>
+            <div class="lock-perim-bot">
+              <span>USER: LAIN</span>
+              <span class="morse-ticks" aria-hidden="true"><i class="d1"></i><i class="d2"></i><i class="d1"></i></span>
+              <span>ZERO-IDLE · 0.0% GPU</span>
+            </div>
+          </div>
+
+          <!-- Optional Sparse Stage 1 Micro-Widgets -->
+          <div class="lock-micro-layer" id="lock2MicroLayer" style="opacity:0;">
+            <div class="lock-micro-weather">
+              <div>14°C · CLEAR SKY</div>
+              <div style="opacity:0.75;">BAT 88% · WI-FI SIGV-5G</div>
+            </div>
+            <div class="lock-micro-media">
+              <div class="lock-micro-art" id="lock2MicroArt"></div>
+              <div class="lock-micro-track">
+                <div>AERAIR — BOUNDLESS</div>
+                <div style="opacity:0.72;">02:14 / 03:48</div>
+                <div class="lock-micro-prog"><span></span></div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Monumental Upper-Middle-Third Clock (Glides up & compacts in Stage 2) -->
+          <div class="lock2-clock-wrap">
+            <div class="lock2-date">TUESDAY · 01 DECEMBER 2026</div>
+            <div class="lock2-clock num" id="lock2Clock">22:14</div>
+          </div>
+
+          <!-- Stage 1 Ambient Quiet Wake Prompt -->
+          <div class="lock2-wake-hint">PRESS SPACE / ANY KEY OR CLICK TO AUTHENTICATE</div>
+
+          <!-- Stage 2 Simplified Hairline Auth Slot (Zero visibility at rest) -->
+          <div class="lock2-auth-outer">
+            <div class="lock2-user-row">
+              <span class="lock2-user-id"><span class="reg-sq sm"></span>lain</span>
+              <span class="lock2-kb-plain">EN</span>
+            </div>
+
+            <div class="lock2-slot-frame">
+              <div class="lock2-auth-wire rupture-ornament" aria-hidden="true"></div>
+              <div class="lock2-auth-card" id="lock2AuthCard">
+                <div class="lock2-pw-slot" id="lock2PwSlot" title="Type any 4+ chars (e.g. sigv) + Enter to unlock; Esc returns to Stage 1">
+                  <span class="lock2-pw-placeholder" id="lock2PwPlaceholder">PASSPHRASE</span>
+                  <span class="lock2-pw-squares" id="lock2PwSquares"></span>
+                  <span class="lock2-pw-caret" aria-hidden="true"></span>
+                </div>
+                <button type="button" class="lock2-submit-btn" id="lock2SubmitBtn" title="Unlock (Enter)" aria-label="Unlock">
+                  <svg class="ic" width="14" height="14" viewBox="0 0 14 14"><path d="M2.5 7H11.5"/><path d="M7.5 3L11.5 7L7.5 11"/></svg>
+                </button>
+                <div class="lock2-timeout-rail" title="Inactivity auto-return to Stage 1 Ambient (12s)">
+                  <div class="lock2-timeout-fill" id="lock2TimeoutFill"></div>
+                </div>
+              </div>
+            </div>
+
+            <div class="lock2-auth-msg" id="lock2AuthMsg"></div>
+          </div>
+        </div>
+
+        <!-- Stepped 0px Pixel-Shutter Dissolve Layer -->
+        <div class="lock2-shutter-layer" id="lock2ShutterLayer" aria-hidden="true"></div>
+      </div>
+    </section>
+
+    <!-- ====================================================================
+         PANE 07 (ROUND 3): SPATIAL DASHBOARD (SIGV-DASHBOARD · 12-COL SWISS)
+         ==================================================================== -->
+    <section class="v2-pane" data-pane="r3-dashboard" aria-label="Spatial Dashboard">
+      <div class="ctrl-strip v2-surf">
+        <div class="ctrl-group">
+          <span class="ctrl-label">Canvas</span>
+          <div class="seg-group">
+            <button type="button" class="seg-btn active" data-dash-bg="wallpaper">Wallpaper Overlay</button>
+            <button type="button" class="seg-btn" data-dash-bg="gallery">Gallery Paper</button>
+          </div>
+        </div>
+        <div class="ctrl-group">
+          <span class="ctrl-label">12-Col Grid</span>
+          <div class="seg-group">
+            <button type="button" class="seg-btn active" data-set-grid="off">Off</button>
+            <button type="button" class="seg-btn" data-set-grid="on">Show</button>
+          </div>
+        </div>
+        <div class="ctrl-group">
+          <span class="ctrl-label">Motion</span>
+          <div class="seg-group">
+            <button type="button" class="seg-btn active" data-set-slow="1">1.0×</button>
+            <button type="button" class="seg-btn" data-set-slow="2">0.5×</button>
+            <button type="button" class="seg-btn" data-set-slow="4">0.25×</button>
+          </div>
+        </div>
+        <div class="ctrl-group">
+          <span class="v2-c3-wrap">
+            <button type="button" class="action-btn ghost" id="dashPulseFftBtn">Step 32-Band FFT</button>
+          </span>
+          <span class="v2-c3-wrap">
+            <button type="button" class="action-btn" id="dashToggleOpenBtn">Toggle Overlay [Mod+A]</button>
+          </span>
+        </div>
+      </div>
+
+      <div class="dash-viewport" id="dashViewport" data-dash-bg="wallpaper">
+        <div class="dash-veil" aria-hidden="true"></div>
+
+        <!-- Dismissed Reopen Bar -->
+        <div class="dash-dismissed-bar">
+          <span class="v2-c3-wrap">
+            <button type="button" class="action-btn" id="dashReopenBtn">Summon Spatial Dashboard [Mod+A]</button>
+          </span>
+        </div>
+
+        <div class="dash-canvas">
+          <!-- Top Perimeter Registration Frame (ref/) -->
+          <div class="dash-perim">
+            <span style="display:inline-flex;align-items:center;gap:9px;">
+              <span class="reg-triad" aria-hidden="true"><i></i><i></i><i></i></span>
+              <span>SIGV // SPATIAL DASHBOARD · MOD+A</span>
+            </span>
+            <span class="morse-ticks rupture-ornament" aria-hidden="true"><i class="d2"></i><i class="d1"></i><i class="d3"></i></span>
+            <span>UP 04:18 · RC6 96% · 0.0% IDLE</span>
+          </div>
+
+          <!-- 12-Column Deterministic Swiss Grid + Subtle 1px Orthogonal Connector SVG -->
+          <div class="dash-grid-shell">
+            <svg class="dash-connector-svg rupture-ornament" id="dashConnSvg" viewBox="0 0 1200 560" preserveAspectRatio="none" aria-hidden="true">
+              <line id="dc-hero-media" x1="490" y1="128" x2="514" y2="128"/>
+              <line id="dc-hero-telem" x1="200" y1="258" x2="200" y2="286"/>
+              <line id="dc-media-agenda" x1="600" y1="258" x2="600" y2="286"/>
+              <line id="dc-media-util" x1="990" y1="258" x2="990" y2="286"/>
+              <line id="dc-telem-agenda" x1="392" y1="418" x2="412" y2="418"/>
+              <line id="dc-agenda-util" x1="792" y1="418" x2="812" y2="418"/>
+            </svg>
+
+            <div class="dash-grid">
+              <!-- Cell 1 (col-5): Editorial Hero Header -->
+              <article class="dash-mod v2-surf dash-hero-mod" data-links="dc-hero-media,dc-hero-telem">
+                <span class="crosshair rupture-ornament" style="top:10px;right:10px;"></span>
+                <div>
+                  <div class="dh-date-kicker">TUESDAY · WEEK 48 · 2026</div>
+                  <div class="dh-clock num">22:14</div>
+                  <div class="dh-day">01 December</div>
+                </div>
+                <div class="dh-motto">
+                  <span>BOUNDLESS PRECISION · SIGNAL OVER NOISE</span>
+                  <span class="reg-sq sm"></span>
+                </div>
+              </article>
+
+              <!-- Cell 2 (col-7): Featured Media Stage (Album Chroma + Pixel Aperture + 32-Band FFT) -->
+              <article class="dash-mod v2-surf dash-media-mod" id="dashMediaMod" data-links="dc-hero-media,dc-media-agenda,dc-media-util">
+                <div class="dm-head">
+                  <span class="dm-head-l"><span class="reg-sq sm" style="--rc:var(--alb-v,var(--v))"></span>FEATURED MEDIA STAGE // PER-TRACK ALBUM CHROMA</span>
+                  <span>PIPEWIRE 32-BAND FFT · ZERO-IDLE ON PAUSE</span>
+                </div>
+                <div class="dm-media-body">
+                  <div class="dm-alb-rig">
+                    <div class="dm-alb-wf ul rupture-ornament"></div>
+                    <canvas class="dm-alb-canvas" id="dashAlbCanvas" width="162" height="162"></canvas>
+                    <div class="dm-alb-wf main"></div>
+                    <div class="dm-alb-wf lr rupture-ornament"></div>
+                    <span class="crosshair rupture-ornament" style="top:-3px;left:-3px;"></span>
+                  </div>
+                  <div class="dm-media-col">
+                    <div>
+                      <div class="dm-track-title" id="dashTrackTitle">AerAir — Boundless</div>
+                      <div class="dm-track-sub" id="dashTrackArtist">Motion Study · 2026</div>
+                    </div>
+                    <div class="dm-fft" id="dashFft" aria-label="32-Band Logarithmic Audio Spectrum"></div>
+                    <div class="dw-alb-prog"><span id="dashTrackProg" style="width:62%;background:var(--alb-v,var(--v));"></span></div>
+                    <div class="dm-media-foot">
+                      <div class="mono num" style="font-size:10px;color:var(--tx3);">
+                        <span id="dashTrackCur">02:14</span> / <span id="dashTrackDur">03:48</span>
+                      </div>
+                      <div class="dm-media-btns">
+                        <span class="v2-c3-wrap sm"><button type="button" id="dashPrevBtn" title="Previous Track">PREV</button></span>
+                        <span class="v2-c3-wrap sm"><button type="button" class="main-play" id="dashPlayBtn" title="Play / Pause (Zeroes FFT on Pause)">PAUSE</button></span>
+                        <span class="v2-c3-wrap sm"><button type="button" id="dashNextBtn" title="Next Track">NEXT</button></span>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              </article>
+
+              <!-- Cell 3 (col-4): System Telemetry Pulse -->
+              <article class="dash-mod v2-surf dash-telem-mod" data-links="dc-hero-telem,dc-telem-agenda">
+                <div class="dm-head">
+                  <span class="dm-head-l"><span class="reg-sq sm"></span>SYSTEM TELEMETRY PULSE</span>
+                  <span>i7-11800H · UHD XE</span>
+                </div>
+                <div class="dt-grid-bg">
+                  <div class="dt-metric-top">
+                    <span class="dt-big num">18%</span>
+                    <span class="dt-sub">CPU · 46°C · 2.4 GHZ</span>
+                  </div>
+                  <div class="dt-spark" id="dashCpuSpark"></div>
+                </div>
+                <div>
+                  <div class="dt-metric-top" style="margin-bottom:5px;">
+                    <span class="mono" style="font-size:10px;color:var(--tx2);">MEMORY ALLOCATION</span>
+                    <span class="dt-sub num">7.1 / 16.0 GB (44%)</span>
+                  </div>
+                  <div class="dt-mem-matrix" id="dashMemMatrix"></div>
+                </div>
+                <div class="dt-stat-row">
+                  <div class="dt-stat-cell"><span>BATTERY</span><b class="num">88% · 10.8W</b></div>
+                  <div class="dt-stat-cell"><span>NETWORK</span><b>Atlas 5G</b></div>
+                  <div class="dt-stat-cell"><span>THERMAL</span><b class="num">46°C · RC6</b></div>
+                </div>
+              </article>
+
+              <!-- Cell 4 (col-4): Weather & Today's Agenda Preview -->
+              <article class="dash-mod v2-surf dash-agenda-mod" data-links="dc-media-agenda,dc-telem-agenda,dc-agenda-util">
+                <div class="dm-head">
+                  <span class="dm-head-l"><span class="reg-sq sm"></span>WEATHER &amp; TODAY'S AGENDA</span>
+                  <span>READ-ONLY .ICS</span>
+                </div>
+                <div class="da-weather-row">
+                  <div>
+                    <div class="da-temp num">14°C</div>
+                    <div class="mono" style="font-size:10px;color:var(--tx3);margin-top:3px;">CLEAR · H 17° / L 9°</div>
+                  </div>
+                  <div class="da-hourly" aria-hidden="true">
+                    <i style="height:44%"></i><i style="height:56%"></i><i class="now" style="height:68%"></i>
+                    <i class="warm" style="height:86%"></i><i class="warm" style="height:92%"></i>
+                    <i style="height:74%"></i><i style="height:58%"></i><i style="height:46%"></i>
+                  </div>
+                </div>
+                <div class="da-list">
+                  <div class="da-row"><span class="mono" style="color:var(--tx3);">09:30</span><span>Niri IPC Vernier Audit</span><span class="mono" style="font-size:9.5px;color:var(--tx3);">DONE</span></div>
+                  <div class="da-row next"><span class="mono" style="color:var(--v);">14:00</span><span style="font-weight:500;">SIGV v2 Macro Surface Review</span><span class="mono" style="font-size:9.5px;color:var(--v);">NEXT</span></div>
+                  <div class="da-row"><span class="mono" style="color:var(--tx3);">19:00</span><span>wgpu Quad Pipeline Profiling</span><span class="mono" style="font-size:9.5px;color:var(--tx3);">.ICS</span></div>
+                </div>
+                <div style="display:flex;align-items:center;justify-content:space-between;">
+                  <span class="mono" style="font-size:9.5px;color:var(--tx3);">07:18 ↑ · 10H 24M · ↓ 17:42</span>
+                  <span class="v2-c3-wrap sm"><button type="button" class="seg-btn" style="border:1px solid var(--hair);">Open Calendar &rarr;</button></span>
+                </div>
+              </article>
+
+              <!-- Cell 5 (col-4): Quick Workspaces & Utility Nodes -->
+              <article class="dash-mod v2-surf dash-util-mod" data-links="dc-media-util,dc-agenda-util">
+                <div class="dm-head">
+                  <span class="dm-head-l"><span class="reg-sq sm"></span>WORKSPACES &amp; UTILITY NODES</span>
+                  <span>NIRI IPC</span>
+                </div>
+                <div class="du-ws-grid">
+                  <span class="v2-c3-wrap sm"><button type="button" class="du-ws-btn active" data-dash-ws="01"><span class="du-ws-num">01</span><span class="du-ws-name">Zed · quad.wgsl</span></button></span>
+                  <span class="v2-c3-wrap sm"><button type="button" class="du-ws-btn" data-dash-ws="02"><span class="du-ws-num">02</span><span class="du-ws-name">Foot · cargo</span></button></span>
+                  <span class="v2-c3-wrap sm"><button type="button" class="du-ws-btn" data-dash-ws="03"><span class="du-ws-num">03</span><span class="du-ws-name">Chromium · Lab</span></button></span>
+                  <span class="v2-c3-wrap sm"><button type="button" class="du-ws-btn" data-dash-ws="05"><span class="du-ws-num">05</span><span class="du-ws-name">Alacritty · IPC</span></button></span>
+                </div>
+                <div class="du-toggles">
+                  <span class="v2-c3-wrap sm"><button type="button" class="du-tog-btn on" data-dash-tog="wifi">Wi-Fi</button></span>
+                  <span class="v2-c3-wrap sm"><button type="button" class="du-tog-btn" data-dash-tog="night">Night</button></span>
+                  <span class="v2-c3-wrap sm"><button type="button" class="du-tog-btn" data-dash-tog="dnd">DND</button></span>
+                  <span class="v2-c3-wrap sm"><button type="button" class="du-tog-btn on" data-dash-tog="bal">Bal</button></span>
+                </div>
+                <div class="du-notes">
+                  <div class="du-note-line"><span class="reg-sq sm"></span><span>CLIP: cubic-bezier(0.08, 0.57, 0.27, 1.00)</span></div>
+                  <div class="du-note-line"><span class="reg-sq sm" style="--rc:var(--sec)"></span><span>NOTE: Lock LANGUAGE_V2.md &amp; SURFACES_V2.md after R3</span></div>
+                </div>
+              </article>
+            </div>
+          </div>
+
+          <!-- Bottom Perimeter Frame -->
+          <div class="dash-perim">
+            <span>90% SWISS 12-COL ORDER / 10% POETIC RUPTURE</span>
+            <span class="morse-ticks rupture-ornament" aria-hidden="true"><i class="d1"></i><i class="d2"></i><i class="d1"></i></span>
+            <span>HOVER ANY MODULE TO ILLUMINATE 1PX CONNECTORS</span>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ====================================================================
+         PANE 08 (ROUND 3): CLEAN SIGV-SETTINGS V2 (2-PANE AIRY DEFAULT)
+         ==================================================================== -->
+    <section class="v2-pane" data-pane="r3-settings" aria-label="Clean Settings v2">
+      <div class="set-window v2-surf" id="setWindow">
+        <!-- Left Navigation Rail (216px, all 4 groups / 11 domains) -->
+        <aside class="set-rail" aria-label="Settings Domains">
+          <div class="set-rail-head">
+            <span style="display:inline-flex;align-items:center;gap:7px;"><span class="reg-sq sm"></span>SIGV SETTINGS</span>
+            <span style="color:var(--tx3);font-size:9.5px;">V2.0</span>
+          </div>
+          <div class="set-search-wrap">
+            <div class="set-search-box">
+              <input type="text" class="set-search-input" id="setSearchInput" placeholder="Filter domains..." aria-label="Search Settings">
+              <span class="set-kbd">^K</span>
+            </div>
+          </div>
+          <nav class="set-nav-scroll" id="setNavScroll"></nav>
+          <div class="set-rail-foot">
+            <span>NIRI 26.04</span>
+            <span>5 TOML OK</span>
+          </div>
+        </aside>
+
+        <!-- Center Airy Content Column (max-width 760px, hairline-separated rows) -->
+        <div class="set-canvas-scroll">
+          <header class="set-sticky-hd">
+            <div class="set-sticky-inner">
+              <div>
+                <h2 class="set-page-title" id="setPageTitle">Appearance</h2>
+                <div class="set-page-sub" id="setPageSub">Wallpaper Corpus, OKLCH 6-Color Chroma, Polarity, Material &amp; Mineral Grain</div>
+              </div>
+              <div class="set-hd-actions">
+                <span class="set-mod-badge" id="setModBadge">MODIFIED (0)</span>
+                <span class="v2-c3-wrap sm">
+                  <button type="button" class="set-insp-btn" data-set-open-insp="stage" title="Slide open Live Stage Inspector (closed by default)">Inspect</button>
+                </span>
+                <span class="v2-c3-wrap sm">
+                  <button type="button" class="set-insp-btn" data-set-open-insp="diff" title="Slide open Live TOML/KDL Config Diff (closed by default)">Diff</button>
+                </span>
+              </div>
+            </div>
+          </header>
+
+          <div class="set-content" id="setContent"></div>
+        </div>
+
+        <!-- Right Contextual Inspector Drawer (348px, CLOSED BY DEFAULT!) -->
+        <aside class="set-inspector" id="setInspector" aria-label="Live Stage and Config Diff Inspector">
+          <div class="set-insp-inner">
+            <div class="set-insp-head">
+              <div class="seg-group">
+                <button type="button" class="seg-btn active" data-set-insp-tab="stage">Live Stage</button>
+                <button type="button" class="seg-btn" data-set-insp-tab="diff">Config Diff</button>
+              </div>
+              <button type="button" class="set-insp-collapse" id="setInspCollapse" title="Collapse Inspector Drawer">&rarr;|</button>
+            </div>
+            <div class="set-insp-body" id="setInspBody"></div>
+          </div>
+        </aside>
+      </div>
+    </section>
+
+    <!-- ====================================================================
+         PANE 09 (ROUND 3): SIGV-LAUNCHER V2 (660PX EDITORIAL COMMAND DECK)
+         ==================================================================== -->
+    <section class="v2-pane active" data-pane="r3-launcher" aria-label="SIGV Launcher v2">
+      <div class="ctrl-strip v2-surf">
+        <div class="ctrl-group">
+          <span class="ctrl-label">Mode</span>
+          <div class="seg-group">
+            <button type="button" class="seg-btn active" data-lc-mode="apps">Apps (/)</button>
+            <button type="button" class="seg-btn" data-lc-mode="commands">Commands (&gt;)</button>
+            <button type="button" class="seg-btn" data-lc-mode="calc">Calc (=)</button>
+            <button type="button" class="seg-btn" data-lc-mode="files">Files (~)</button>
+          </div>
+        </div>
+
+        <div class="ctrl-group">
+          <span class="ctrl-label">Material</span>
+          <div class="seg-group">
+            <button type="button" class="seg-btn active" data-set-mat="blur">Frosted Blur</button>
+            <button type="button" class="seg-btn" data-set-mat="matte">Matte Solid</button>
+          </div>
+        </div>
+
+        <div class="ctrl-group">
+          <span class="ctrl-label">Speed</span>
+          <div class="seg-group">
+            <button type="button" class="seg-btn active" data-set-slow="1">1.0×</button>
+            <button type="button" class="seg-btn" data-set-slow="2">0.5×</button>
+            <button type="button" class="seg-btn" data-set-slow="4">0.25×</button>
+          </div>
+        </div>
+
+        <div class="ctrl-group">
+          <button type="button" class="action-btn ghost" id="lc2DemoSearchBtn">Test Filter "sigv"</button>
+          <span class="v2-c3-wrap">
+            <button type="button" class="action-btn" id="lc2ToggleBtn">Summon / Dismiss [Mod+D]</button>
+          </span>
+        </div>
+      </div>
+
+      <div class="lc2-stage" id="lc2Stage">
+        <div class="lc2-stage-veil" aria-hidden="true"></div>
+
+        <!-- Execution Feedback Toast -->
+        <div class="lc2-toast" id="lc2Toast">
+          <span class="reg-sq sm"></span>
+          <span id="lc2ToastText">LAUNCHED · ZED</span>
+        </div>
+
+        <!-- 660px v2 Command Deck with +5px Offset 1px Wireframe Echo -->
+        <div class="lc2-outer">
+          <div class="lc2-wire rupture-ornament" aria-hidden="true"></div>
+          <div class="lc2-deck" role="dialog" aria-label="SIGV Command Launcher">
+            <span class="crosshair rupture-ornament" style="top:10px;right:10px;"></span>
+
+            <div class="lc2-top">
+              <div class="lc2-pivbar">
+                <div class="lc2-modes" role="tablist">
+                  <button type="button" class="lc2-mode-btn active" data-lc-mode="apps">Apps</button>
+                  <button type="button" class="lc2-mode-btn" data-lc-mode="commands">Commands</button>
+                  <button type="button" class="lc2-mode-btn" data-lc-mode="calc">Calculator</button>
+                  <button type="button" class="lc2-mode-btn" data-lc-mode="files">Files</button>
+                </div>
+                <div class="lc2-piv-right">
+                  <span class="reg-triad" aria-hidden="true"><i></i><i></i><i></i></span>
+                  <span>TAB · MODE</span>
+                </div>
+              </div>
+
+              <div class="lc2-search-row">
+                <span class="lc2-pfx" id="lc2Pfx">/</span>
+                <input type="text" class="lc2-input" id="lc2Input" placeholder="Search applications, workspaces..." autocomplete="off" spellcheck="false">
+                <div class="lc2-hit-meta" id="lc2HitMeta">
+                  <span class="num">8 MATCHES</span>
+                  <span class="lc2-keycap">ESC</span>
+                </div>
+              </div>
+            </div>
+
+            <div class="lc2-body" id="lc2Body"></div>
+
+            <footer class="lc2-foot">
+              <span>↑↓ SELECT · ↵ OPEN · CTRL+↵ NEW COLUMN · TAB MODE · ESC DISMISS</span>
+              <span id="lc2FootMode">APPS · 0MS TYPING STAGGER</span>
+            </footer>
+          </div>
+        </div>
+
+        <!-- Anchored Form A Floating Rail underneath showing live Start trigger sync -->
+        <div class="fbar-host" id="lc2BarHost" data-edge="bottom"></div>
+      </div>
+    </section>
+
+    <!-- ====================================================================
+         PANE 10 (ROUND 3): V1 -> V2 EXISTING POPOVER VISUAL ALIGNMENT PREVIEW
+         ==================================================================== -->
+    <section class="v2-pane" data-pane="r3-parity" aria-label="v1 to v2 Existing Surface Parity Preview">
+      <div class="sec-bar">
+        <div class="sec-bar-left">
+          <span class="sec-idx">10.A</span>
+          <span class="sec-title">Existing Locked v1.0 Popovers — Lightweight v2 Visual Alignment (Structure Unchanged)</span>
+        </div>
+        <div class="sec-right">
+          <span>FLOATING CLEARANCE 58PX · 4PX CORNER TICKS · 3.2% GRAIN · CONCEPT 03 SNAP</span>
+        </div>
+      </div>
+
+      <div class="parity-stage" id="parityStage">
+        <!-- Aligned sigv-notify (Top-Right, 18px gap + 4px corner brackets) -->
+        <div class="p-surf p-notify">
+          <div class="mono" style="display:flex;justify-content:space-between;font-size:9.5px;color:var(--tx3);margin-bottom:6px;">
+            <span style="display:inline-flex;align-items:center;gap:6px;"><span class="reg-sq sm"></span>SIGV-NOTIFY · JUST NOW</span>
+            <span>×</span>
+          </div>
+          <div style="font-weight:500;font-size:13px;">Config Hot-Reload Applied</div>
+          <div style="font-size:12px;color:var(--tx2);margin-top:2px;">bar.toml switched to Form A · Unified Floating Rail.</div>
+          <div style="position:absolute;left:0;right:0;bottom:0;height:2px;background:var(--hair-soft);"><span style="display:block;width:68%;height:100%;background:var(--v);"></span></div>
+        </div>
+
+        <!-- Aligned sigv-inbox (Bottom-Left above Floating Bar, 60px clearance) -->
+        <div class="p-surf p-inbox">
+          <div class="mono" style="display:flex;justify-content:space-between;font-size:9.5px;color:var(--tx3);margin-bottom:8px;">
+            <span>SIGV-INBOX · V1 LAYOUT + V2 POLISH</span><span>14°C CLEAR</span>
+          </div>
+          <div style="display:flex;align-items:baseline;justify-content:space-between;margin-bottom:10px;">
+            <span style="font-weight:200;font-size:36px;line-height:1;" class="num">22:14</span>
+            <span class="mono" style="font-size:10px;color:var(--tx2);">TUE · 01 DEC</span>
+          </div>
+          <div style="display:grid;grid-template-columns:repeat(7,1fr);gap:3px;text-align:center;font-family:var(--f-mono);font-size:10px;padding:8px 0;border-top:1px solid var(--hair-soft);border-bottom:1px solid var(--hair-soft);">
+            <span>29</span><span>30</span><span style="background:var(--v);color:var(--onv);font-weight:500;">01</span><span>02</span><span>03</span><span>04</span><span>05</span>
+          </div>
+          <div class="mono" style="font-size:10px;color:var(--tx3);margin-top:8px;">2 UNREAD NOTIFICATIONS · ZERO-POLL AT REST</div>
+        </div>
+
+        <!-- Aligned sigv-osd (Center-Bottom above Floating Bar) -->
+        <div class="p-surf p-osd">
+          <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:6px;font-family:var(--f-mono);font-size:10px;">
+            <span>SIGV-OSD // SPEAKERS</span>
+            <span style="font-family:var(--f-sans);font-weight:200;font-size:18px;" class="num">68%</span>
+          </div>
+          <div style="position:relative;height:8px;background:var(--zone-deep);border:1px solid var(--hair-soft);">
+            <div style="width:68%;height:100%;background:var(--vfill);"></div>
+            <div style="position:absolute;top:0;bottom:0;left:68%;width:2px;background:var(--v);"></div>
+          </div>
+        </div>
+
+        <!-- Aligned sigv-control (Bottom-Right above Floating Bar, interactive C3 Bento tiles) -->
+        <div class="p-surf p-control">
+          <div style="display:flex;align-items:baseline;justify-content:space-between;">
+            <span style="font-weight:200;font-size:22px;line-height:1;">Controls</span>
+            <span class="mono" style="font-size:9.5px;color:var(--tx3);">C2 STRUCTURE · C3 CLICK SNAP</span>
+          </div>
+          <div class="p-bento-row">
+            <span class="v2-c3-wrap"><button type="button" class="p-tile on"><span style="font-size:12.5px;font-weight:500;">Atlas 5G</span><span class="mono" style="font-size:9.5px;color:var(--tx2);">1.2 Gbps · WPA3</span></button></span>
+            <span class="v2-c3-wrap"><button type="button" class="p-tile on"><span style="font-size:12.5px;font-weight:500;">Bluetooth</span><span class="mono" style="font-size:9.5px;color:var(--tx2);">2 active</span></button></span>
+          </div>
+          <div style="position:relative;height:34px;border:1px solid var(--hair);background:var(--zone-deep);display:flex;align-items:center;justify-content:space-between;padding:0 10px;">
+            <div style="position:absolute;left:0;top:0;bottom:0;width:68%;background:var(--vfill);"></div>
+            <div style="position:absolute;top:0;bottom:0;left:68%;width:2px;background:var(--v);"></div>
+            <span class="mono" style="position:relative;z-index:1;font-size:10px;">SPEAKERS</span>
+            <span style="position:relative;z-index:1;font-weight:200;font-size:17px;" class="num">68%</span>
+          </div>
+        </div>
+
+        <!-- Anchored Form A Floating Rail underneath all popovers -->
+        <div class="fbar-host" id="parityBarHost" data-edge="bottom"></div>
+      </div>
+
+      <!-- 4-Point v1 -> v2 Alignment Contract Summary -->
+      <div class="g12">
+        <div class="pillar-card v2-surf col-3">
+          <div class="pillar-head"><span class="pillar-title">01 · Floating Clearance</span><span class="pillar-budget">58PX OFFSET</span></div>
+          <p class="pillar-desc">Popovers anchor <code>10px</code> above Floating Bar A/B (<code>10+38+10=58px</code> from screen bottom/top) with <code>14px</code> lateral gap matching Niri.</p>
+        </div>
+        <div class="pillar-card v2-surf col-3">
+          <div class="pillar-head"><span class="pillar-title">02 · 4px Corner Ticks</span><span class="pillar-budget">4 QUADS</span></div>
+          <p class="pillar-desc">Top-left and bottom-right outer corners inherit subtle <code>4×4px</code> <code>1px</code> <code>--v</code> registration brackets uniting v1 popovers with v2 Dashboard &amp; Bar.</p>
+        </div>
+        <div class="pillar-card v2-surf col-3">
+          <div class="pillar-head"><span class="pillar-title">03 · Mineral Grain</span><span class="pillar-budget">3.2% R8 TILE</span></div>
+          <p class="pillar-desc">Every v1 popover samples the exact same cached <code>128×128</code> R8 mineral grain texture in <code>quad.wgsl</code> with zero extra draw calls.</p>
+        </div>
+        <div class="pillar-card v2-surf col-3">
+          <div class="pillar-head"><span class="pillar-title">04 · Concept 03 Snap</span><span class="pillar-budget">5 QUADS</span></div>
+          <p class="pillar-desc">Interactive Bento tiles, OSD actions, and media buttons adopt locked <code>Offset Wireframe Snap</code> (<code>+3px</code> / <code>+2px</code> on 24px icons).</p>
+        </div>
+      </div>
+    </section>
+
+    <!-- Colophon Footer (ref/ bottom Morse perimeter motif) -->
+    <footer class="v2-colophon">
+      <span>SIGV V2 DESIGN LAB · ROUNDS 1–3 COMPLETE · READY FOR FREEZE REVIEW</span>
+      <span class="morse-ticks rupture-ornament" aria-hidden="true">
+        <i class="d1"></i><i class="d2"></i><i class="d1"></i><i class="d2"></i>
+      </span>
+      <span>KEYS: [1–9] TABS · [CTRL+K] SETTINGS SEARCH · [SPACE] WAKE LOCK / CLICKS</span>
+    </footer>
+  </main>
+</div>
+
+<!-- Directly reuse v1.0 live OKLCH Chroma & Non-Linear Motion engines -->
+<script src="../mockups/static/assets/chroma-data.js"></script>
+<script src="../mockups/desktop-sim/assets/chroma-live.js"></script>
+<script src="../mockups/desktop-sim/assets/motion-engine.js"></script>
+<script src="assets/v2-shell.js"></script>
+<script src="assets/v2-round1.js"></script>
+<script src="assets/v2-round2.js"></script>
+<script src="assets/v2-round3.js"></script>
+</body>
+</html>

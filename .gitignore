@@ -1,5 +1,6 @@
-# Local third-party high-res wallpaper test vault (kept locally, not committed)
+# Local third-party high-res wallpaper test vault & visual moodboard refs (not committed)
 /Wallpapers/
+/ref/
 
 # Rust build artifacts
 /target/
