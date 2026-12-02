@@ -56,9 +56,10 @@ use wayland_protocols::wp::viewporter::client::{
 use crate::atlas::TextAndAtlasEngine;
 use crate::gpu::{FrameTransform, GpuContext, GpuError, GpuSurface};
 use crate::layout::{
-    ClickPulse, ComputedScene, Element, SceneInteraction, WidgetId, compute_scene_interactive,
+    ComputedScene, Concept3Snap, Element, SceneInteraction, WidgetId, compute_scene_interactive,
 };
 use crate::text_input::{PendingImeUpdate, PreeditState};
+use crate::tokens::V2Metrics;
 use crate::{LogicalRect, PhysicalRect, SurfaceId};
 use sigv_chroma::Rgba8;
 use sigv_motion::CubicBezier;
@@ -341,13 +342,27 @@ pub trait ShellApp {
     fn on_ime_done(&mut self, pending: PendingImeUpdate) -> bool;
     fn on_tick_or_wake(&mut self) -> bool;
     fn secs_until_next_clock_tick(&self) -> u64;
-    /// Return the active accent color (`sig-vivid` or Album Chroma) for button shutter pulses.
+    /// Return the active accent color (`sig-vivid` or Album Chroma) for button feedback.
     fn press_accent_color(&self, _surface: &SurfaceId) -> Rgba8 {
         Rgba8::rgba(255, 255, 255, 255)
     }
-    /// Scaled click shutter pulse duration in ms (`0.0` when `ZeroMotion` is active).
+    /// Return `(accent, text_primary, on_vivid, is_dark)` for Concept 03 contrast inversion.
+    fn interaction_colors(&self, surface: &SurfaceId) -> (Rgba8, Rgba8, Rgba8, bool) {
+        (
+            self.press_accent_color(surface),
+            Rgba8::rgb(0xf4, 0xf6, 0xfa),
+            Rgba8::rgb(0x10, 0x14, 0x1c),
+            true,
+        )
+    }
+    /// Scaled click duration in ms (`0.0` when `ZeroMotion` is active).
     fn press_pulse_duration_ms(&self) -> f32 {
         180.0
+    }
+    /// Normalized timing multiplier for Concept 03 (`0.0` when `ZeroMotion`, `1.0` default).
+    fn interaction_motion_scale(&self) -> f32 {
+        let dur = self.press_pulse_duration_ms();
+        if dur <= 1.0 { 0.0 } else { dur / 180.0 }
     }
     fn should_exit(&self) -> bool;
 }
@@ -409,9 +424,7 @@ struct OverlaySurface {
     paint_dirty: bool,
     frame_callback_pending: bool,
     last_scene: Option<ComputedScene>,
-    hovered: Option<WidgetId>,
-    pressed: Option<WidgetId>,
-    press_pulse: Option<(WidgetId, Instant, f32)>,
+    c3: Concept3Tracker,
     last_ime_rect: Option<(i32, i32, i32, i32)>,
     last_applied_blur: Option<Vec<(i32, i32, i32, i32)>>,
     last_applied_input: Option<Vec<(i32, i32, i32, i32)>>,
@@ -481,9 +494,7 @@ struct HostState {
     bar_scene: Option<ComputedScene>,
     pointer_pos: (f32, f32),
     active_drag: Option<(SurfaceId, WidgetId, LogicalRect)>,
-    bar_hovered: Option<WidgetId>,
-    bar_pressed: Option<WidgetId>,
-    bar_press_pulse: Option<(WidgetId, Instant, f32)>,
+    bar_c3: Concept3Tracker,
     last_applied_bar_blur: Option<Vec<(i32, i32, i32, i32)>>,
     app: Box<dyn ShellApp>,
 
@@ -508,27 +519,267 @@ impl Drop for HostState {
     }
 }
 
-fn sample_press_pulse(
-    pulse: &mut Option<(WidgetId, Instant, f32)>,
-    dur_ms: f32,
-    now: Instant,
-) -> (Option<(WidgetId, f32, f32, f32)>, bool) {
-    let Some((wid, started, origin_x)) = pulse.as_ref() else {
-        return (None, false);
-    };
-    if dur_ms <= 1.0 {
-        *pulse = None;
-        return (None, true);
+/// Per-surface Zero-Idle state machine for `Concept 03 · Offset Wireframe Snap` (`LANGUAGE_V2.md §5`).
+struct Concept3Tracker {
+    hovered: Option<WidgetId>,
+    hover_started: Instant,
+    hover_animating: bool,
+    pressed: Option<WidgetId>,
+    snap_widget: Option<WidgetId>,
+    snap_from: f32,
+    snap_target: f32,
+    snap_started: Instant,
+    snap_dur_ms: f32,
+    flash_widget: Option<WidgetId>,
+    flash_started: Instant,
+}
+
+impl Default for Concept3Tracker {
+    fn default() -> Self {
+        let now = Instant::now();
+        Self {
+            hovered: None,
+            hover_started: now,
+            hover_animating: false,
+            pressed: None,
+            snap_widget: None,
+            snap_from: 0.0,
+            snap_target: 0.0,
+            snap_started: now,
+            snap_dur_ms: 0.0,
+            flash_widget: None,
+            flash_started: now,
+        }
     }
-    let elapsed = now.saturating_duration_since(*started).as_secs_f32() * 1000.0;
-    if elapsed >= dur_ms {
-        *pulse = None;
-        return (None, true);
+}
+
+struct Concept3Sample {
+    hovered: Option<WidgetId>,
+    hover_t: f32,
+    pressed: Option<WidgetId>,
+    snap_widget: Option<WidgetId>,
+    snap_t: f32,
+    flash_t: f32,
+    held: bool,
+    zero_motion: bool,
+}
+
+impl Concept3Sample {
+    fn as_interaction<'a>(
+        &'a self,
+        colors: (Rgba8, Rgba8, Rgba8, bool),
+    ) -> SceneInteraction<'a> {
+        SceneInteraction {
+            hovered: self.hovered.as_ref(),
+            hover_t: self.hover_t,
+            pressed: self.pressed.as_ref(),
+            snap: self.snap_widget.as_ref().map(|w| Concept3Snap {
+                widget: w,
+                snap_t: self.snap_t,
+                flash_t: self.flash_t,
+                held: self.held,
+            }),
+            accent: colors.0,
+            text_primary: colors.1,
+            on_vivid: colors.2,
+            dark: colors.3,
+            zero_motion: self.zero_motion,
+        }
     }
-    let t = (elapsed / dur_ms).clamp(0.0, 1.0);
-    // SIGV Expo ballistic launch + razor caliper deceleration.
-    let eased = CubicBezier::clamped(0.08, 0.57, 0.27, 1.00).sample(t);
-    (Some((wid.clone(), t, eased, *origin_x)), false)
+}
+
+impl Concept3Tracker {
+    fn eval_snap_now(&self, now: Instant) -> f32 {
+        if self.snap_dur_ms <= 1.0 || (self.snap_from - self.snap_target).abs() < 1e-4 {
+            return self.snap_target;
+        }
+        let elapsed = now
+            .saturating_duration_since(self.snap_started)
+            .as_secs_f32()
+            * 1000.0;
+        if elapsed >= self.snap_dur_ms {
+            return self.snap_target;
+        }
+        let eased = CubicBezier::clamped(0.08, 0.57, 0.27, 1.00)
+            .sample((elapsed / self.snap_dur_ms).clamp(0.0, 1.0));
+        self.snap_from + (self.snap_target - self.snap_from) * eased
+    }
+
+    fn on_hover(&mut self, next: Option<WidgetId>, now: Instant, motion_scale: f32) -> bool {
+        if next == self.hovered {
+            return false;
+        }
+        self.hovered = next;
+        self.hover_started = now;
+        self.hover_animating = self.hovered.is_some() && motion_scale > 0.01;
+        true
+    }
+
+    fn on_press(&mut self, wid: WidgetId, now: Instant, motion_scale: f32) {
+        self.pressed = Some(wid.clone());
+        if motion_scale <= 0.01 {
+            self.snap_widget = Some(wid);
+            self.snap_from = 1.0;
+            self.snap_target = 1.0;
+            self.snap_dur_ms = 0.0;
+            self.flash_widget = None;
+            return;
+        }
+        let cur_snap = if self.snap_widget.as_ref() == Some(&wid) {
+            self.eval_snap_now(now)
+        } else {
+            0.0
+        };
+        self.snap_widget = Some(wid.clone());
+        self.snap_from = cur_snap;
+        self.snap_target = 1.0;
+        self.snap_started = now;
+        self.snap_dur_ms = V2Metrics::C3_PRESS_SNAP_MS * motion_scale;
+        self.flash_widget = Some(wid);
+        self.flash_started = now;
+    }
+
+    fn on_release(&mut self, now: Instant, motion_scale: f32) -> bool {
+        if self.pressed.take().is_none() {
+            return false;
+        }
+        if motion_scale <= 0.01 {
+            self.snap_widget = None;
+            self.flash_widget = None;
+            return true;
+        }
+        if self.snap_widget.is_some() {
+            let cur_snap = self.eval_snap_now(now);
+            self.snap_from = cur_snap;
+            self.snap_target = 0.0;
+            self.snap_started = now;
+            self.snap_dur_ms = V2Metrics::C3_RELEASE_MS * motion_scale;
+        }
+        true
+    }
+
+    fn on_leave(&mut self, now: Instant, motion_scale: f32) -> bool {
+        let c1 = self.hovered.take().is_some();
+        self.hover_animating = false;
+        let c2 = self.on_release(now, motion_scale);
+        c1 || c2
+    }
+
+    /// Sample eased Concept 03 progress and return `(sample, still_animating, just_settled)`.
+    fn sample(&mut self, now: Instant, motion_scale: f32) -> (Concept3Sample, bool, bool) {
+        if motion_scale <= 0.01 {
+            let had_active = self.hover_animating || self.flash_widget.is_some();
+            self.hover_animating = false;
+            self.flash_widget = None;
+            if self.pressed.is_none() {
+                self.snap_widget = None;
+            }
+            let held = self.pressed.is_some();
+            return (
+                Concept3Sample {
+                    hovered: self.hovered.clone(),
+                    hover_t: if self.hovered.is_some() { 1.0 } else { 0.0 },
+                    pressed: self.pressed.clone(),
+                    snap_widget: self.pressed.clone(),
+                    snap_t: if held { 1.0 } else { 0.0 },
+                    flash_t: 0.0,
+                    held,
+                    zero_motion: true,
+                },
+                false,
+                had_active,
+            );
+        }
+
+        let enter = CubicBezier::clamped(0.08, 0.57, 0.27, 1.00);
+        let exit = CubicBezier::clamped(0.53, 0.00, 0.99, 0.36);
+        let mut animating = false;
+        let mut settled = false;
+
+        let hover_t = if self.hover_animating && self.hovered.is_some() {
+            let dur = (V2Metrics::C3_HOVER_MS * motion_scale).max(1.0);
+            let elapsed = now
+                .saturating_duration_since(self.hover_started)
+                .as_secs_f32()
+                * 1000.0;
+            if elapsed >= dur {
+                self.hover_animating = false;
+                settled = true;
+                1.0
+            } else {
+                animating = true;
+                enter.sample((elapsed / dur).clamp(0.0, 1.0))
+            }
+        } else if self.hovered.is_some() {
+            1.0
+        } else {
+            0.0
+        };
+
+        let mut snap_t = 0.0_f32;
+        if self.snap_widget.is_some() {
+            if self.snap_dur_ms <= 1.0 || (self.snap_from - self.snap_target).abs() < 1e-4 {
+                snap_t = self.snap_target;
+                if snap_t <= 0.001 && self.pressed.is_none() {
+                    self.snap_widget = None;
+                }
+            } else {
+                let elapsed = now
+                    .saturating_duration_since(self.snap_started)
+                    .as_secs_f32()
+                    * 1000.0;
+                if elapsed >= self.snap_dur_ms {
+                    snap_t = self.snap_target;
+                    self.snap_from = self.snap_target;
+                    settled = true;
+                    if snap_t <= 0.001 && self.pressed.is_none() {
+                        self.snap_widget = None;
+                    }
+                } else {
+                    animating = true;
+                    let eased = enter.sample((elapsed / self.snap_dur_ms).clamp(0.0, 1.0));
+                    snap_t = self.snap_from + (self.snap_target - self.snap_from) * eased;
+                }
+            }
+        }
+
+        let mut flash_t = 0.0_f32;
+        if self.flash_widget.is_some() {
+            let dur = (V2Metrics::C3_PRESS_FLASH_MS * motion_scale).max(1.0);
+            let elapsed = now
+                .saturating_duration_since(self.flash_started)
+                .as_secs_f32()
+                * 1000.0;
+            if elapsed >= dur {
+                self.flash_widget = None;
+                settled = true;
+            } else {
+                animating = true;
+                flash_t = (1.0 - exit.sample((elapsed / dur).clamp(0.0, 1.0))).clamp(0.0, 1.0);
+            }
+        }
+
+        let effective_snap = self
+            .snap_widget
+            .clone()
+            .or_else(|| self.flash_widget.clone());
+        let held = self.pressed.is_some();
+
+        (
+            Concept3Sample {
+                hovered: self.hovered.clone(),
+                hover_t,
+                pressed: self.pressed.clone(),
+                snap_widget: effective_snap,
+                snap_t,
+                flash_t,
+                held,
+                zero_motion: false,
+            },
+            animating,
+            settled,
+        )
+    }
 }
 
 impl HostState {
@@ -914,9 +1165,7 @@ impl HostState {
                     paint_dirty: true,
                     frame_callback_pending: false,
                     last_scene: None,
-                    hovered: None,
-                    pressed: None,
-                    press_pulse: None,
+                    c3: Concept3Tracker::default(),
                     last_ime_rect: None,
                     last_applied_blur: None,
                     last_applied_input: None,
@@ -963,10 +1212,10 @@ impl HostState {
 
     fn render_bar_if_dirty(&mut self, qh: &QueueHandle<Self>) {
         let now = Instant::now();
-        let pulse_dur = self.app.press_pulse_duration_ms();
-        let (bar_pulse, pulse_settled) = sample_press_pulse(&mut self.bar_press_pulse, pulse_dur, now);
-        let animating = self.app.bar_is_animating() || bar_pulse.is_some();
-        if pulse_settled {
+        let motion_scale = self.app.interaction_motion_scale();
+        let (c3_sample, c3_anim, c3_settled) = self.bar_c3.sample(now, motion_scale);
+        let animating = self.app.bar_is_animating() || c3_anim;
+        if c3_settled {
             self.dirty = true;
         }
         if !self.configured
@@ -992,7 +1241,7 @@ impl HostState {
         }
         self.sync_bar_blur_region();
 
-        let accent = self.app.press_accent_color(&SurfaceId::Bar);
+        let colors = self.app.interaction_colors(&SurfaceId::Bar);
         let root = self
             .app
             .build_bar(self.logical_w as f32, self.logical_h as f32, self.scale);
@@ -1001,21 +1250,11 @@ impl HostState {
             Some(self.logical_w as f32),
             Some(self.logical_h as f32),
             self.scale,
-            SceneInteraction {
-                hovered: self.bar_hovered.as_ref(),
-                pressed: self.bar_pressed.as_ref(),
-                pulse: bar_pulse.as_ref().map(|(w, progress, eased, ox)| ClickPulse {
-                    widget: w,
-                    progress: *progress,
-                    eased: *eased,
-                    origin_x: *ox,
-                }),
-                accent,
-            },
+            c3_sample.as_interaction(colors),
             &mut self.text_engine,
         );
 
-        // Request next frame callback ONLY while bar animation (e.g. 160ms W4 glide) is active!
+        // Request next frame callback ONLY while bar animation (W4 glide or Concept 03) is active!
         if animating {
             let wl_surf = self.bar_layer.wl_surface();
             wl_surf.frame(qh, FrameCallbackData(wl_surf.clone()));
@@ -1041,22 +1280,21 @@ impl HostState {
     }
 
     fn render_overlay_if_dirty(&mut self, id: &SurfaceId, qh: &QueueHandle<Self>, now: Instant) {
-        let pulse_dur = self.app.press_pulse_duration_ms();
-        let (ov_pulse, pulse_settled) = {
+        let motion_scale = self.app.interaction_motion_scale();
+        let (c3_sample, c3_anim, c3_settled) = {
             let Some(ov) = self.overlays.get_mut(id) else {
                 return;
             };
-            sample_press_pulse(&mut ov.press_pulse, pulse_dur, now)
+            ov.c3.sample(now, motion_scale)
         };
         let Some(ov) = self.overlays.get_mut(id) else {
             return;
         };
-        if pulse_settled {
+        if c3_settled {
             ov.layout_dirty = true;
             ov.paint_dirty = true;
         }
-        let pulse_active = ov_pulse.is_some();
-        let animating = ov.spec.animating || pulse_active;
+        let animating = ov.spec.animating || c3_anim;
         if !ov.configured
             || (!ov.layout_dirty && !ov.paint_dirty && !animating)
             || ov.logical_w == 0
@@ -1070,16 +1308,14 @@ impl HostState {
         let logical_h = ov.logical_h;
         let scale = ov.scale;
         let transform = ov.spec.transform;
-        let hovered = ov.hovered.clone();
-        let pressed = ov.pressed.clone();
         let ime_rect = ov.spec.ime_cursor_rect;
         let need_layout = ov.last_scene.is_none()
             || ov.layout_dirty
-            || pulse_active
+            || c3_anim
             || (ov.spec.animating && ov.spec.relayout_while_animating);
 
         let new_scene = if need_layout {
-            let accent = self.app.press_accent_color(id);
+            let colors = self.app.interaction_colors(id);
             let Some(root) = self
                 .app
                 .build_overlay(id, logical_w as f32, logical_h as f32, now)
@@ -1091,17 +1327,7 @@ impl HostState {
                 Some(logical_w as f32),
                 Some(logical_h as f32),
                 scale,
-                SceneInteraction {
-                    hovered: hovered.as_ref(),
-                    pressed: pressed.as_ref(),
-                    pulse: ov_pulse.as_ref().map(|(w, progress, eased, ox)| ClickPulse {
-                        widget: w,
-                        progress: *progress,
-                        eased: *eased,
-                        origin_x: *ox,
-                    }),
-                    accent,
-                },
+                c3_sample.as_interaction(colors),
                 &mut self.text_engine,
             ))
         } else {
@@ -1312,9 +1538,7 @@ pub fn run_wayland_shell<A: ShellApp + 'static>(
         bar_scene: None,
         pointer_pos: (0.0, 0.0),
         active_drag: None,
-        bar_hovered: None,
-        bar_pressed: None,
-        bar_press_pulse: None,
+        bar_c3: Concept3Tracker::default(),
         last_applied_bar_blur: None,
         app: Box::new(app),
     };
@@ -1782,17 +2006,17 @@ impl PointerHandler for HostState {
                         continue;
                     }
                     let hit = hit_for(self, &sid, x, y).map(|(w, _)| w);
+                    let now = Instant::now();
+                    let motion_scale = self.app.interaction_motion_scale();
                     let changed = if sid == SurfaceId::Bar {
-                        if hit != self.bar_hovered {
-                            self.bar_hovered = hit.clone();
+                        if self.bar_c3.on_hover(hit.clone(), now, motion_scale) {
                             self.dirty = true;
                             true
                         } else {
                             false
                         }
                     } else if let Some(ov) = self.overlays.get_mut(&sid) {
-                        if hit != ov.hovered {
-                            ov.hovered = hit.clone();
+                        if ov.c3.on_hover(hit.clone(), now, motion_scale) {
                             ov.layout_dirty = true;
                             ov.paint_dirty = true;
                             true
@@ -1812,19 +2036,17 @@ impl PointerHandler for HostState {
                 }
                 PointerEventKind::Leave { .. } => {
                     self.active_drag = None;
+                    let now = Instant::now();
+                    let motion_scale = self.app.interaction_motion_scale();
                     let changed = if sid == SurfaceId::Bar {
-                        let c1 = self.bar_hovered.take().is_some();
-                        let c2 = self.bar_pressed.take().is_some();
-                        if c1 || c2 {
+                        if self.bar_c3.on_leave(now, motion_scale) {
                             self.dirty = true;
                             true
                         } else {
                             false
                         }
                     } else if let Some(ov) = self.overlays.get_mut(&sid) {
-                        let c1 = ov.hovered.take().is_some();
-                        let c2 = ov.pressed.take().is_some();
-                        if c1 || c2 {
+                        if ov.c3.on_leave(now, motion_scale) {
                             ov.layout_dirty = true;
                             ov.paint_dirty = true;
                             true
@@ -1845,6 +2067,7 @@ impl PointerHandler for HostState {
                 PointerEventKind::Press { button: 0x110, .. } => {
                     if let Some((widget, rect)) = hit_for(self, &sid, x, y) {
                         let now = Instant::now();
+                        let motion_scale = self.app.interaction_motion_scale();
                         let is_slider =
                             matches!(widget, WidgetId::ControlSlider(_) | WidgetId::MediaSeek);
                         if is_slider {
@@ -1860,14 +2083,12 @@ impl PointerHandler for HostState {
                                 needs_sync = true;
                             }
                         } else {
-                            // Immediate 0px tactile mechanical press detent + cursor-origin shutter pulse.
+                            // Locked Concept 03 · Offset Wireframe Snap (80ms snap + 140ms micro-flash).
                             if sid == SurfaceId::Bar {
-                                self.bar_pressed = Some(widget.clone());
-                                self.bar_press_pulse = Some((widget.clone(), now, x));
+                                self.bar_c3.on_press(widget.clone(), now, motion_scale);
                                 self.dirty = true;
                             } else if let Some(ov) = self.overlays.get_mut(&sid) {
-                                ov.pressed = Some(widget.clone());
-                                ov.press_pulse = Some((widget.clone(), now, x));
+                                ov.c3.on_press(widget.clone(), now, motion_scale);
                                 ov.layout_dirty = true;
                                 ov.paint_dirty = true;
                             }
@@ -1884,12 +2105,14 @@ impl PointerHandler for HostState {
                 }
                 PointerEventKind::Release { button: 0x110, .. } => {
                     self.active_drag = None;
-                    if self.bar_pressed.take().is_some() {
+                    let now = Instant::now();
+                    let motion_scale = self.app.interaction_motion_scale();
+                    if self.bar_c3.on_release(now, motion_scale) {
                         self.dirty = true;
                         needs_sync = true;
                     }
                     for ov in self.overlays.values_mut() {
-                        if ov.pressed.take().is_some() {
+                        if ov.c3.on_release(now, motion_scale) {
                             ov.layout_dirty = true;
                             ov.paint_dirty = true;
                             needs_sync = true;

@@ -97,7 +97,7 @@ pub struct CachedGlyph {
     pub top: i32,
 }
 
-/// SIGV locked font roles matching `design/LANGUAGE.md`.
+/// SIGV locked font roles matching `design/LANGUAGE.md` and `design/LANGUAGE_V2.md §4`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum FontRole {
     /// `IBM Plex Sans` Regular 400 (body / UI labels).
@@ -111,6 +111,71 @@ pub enum FontRole {
     Mono,
     /// `Symbols Nerd Font` (monochrome distro marks & technical glyphs).
     Symbols,
+    /// v2 Preset `01` (Locked Default): `Noto Serif Display` Light 300 (Lock/Dashboard/Poster hero).
+    DisplayEditorialSerif,
+    /// v2 Preset `02`: `Source Serif 4 Display` ExtraLight 200.
+    DisplayArchitecturalSerif,
+    /// v2 Preset `03`: `IBM Plex Sans` ExtraLight 200 (v1.0 Leica continuity).
+    DisplaySwissLight,
+    /// v2 Preset `04`: `IBM Plex Sans Condensed` ExtraLight 200.
+    DisplayIndustrialCond,
+    /// v2 Preset `05`: `IBM Plex Mono` ExtraLight 200.
+    DisplayPrecisionMono,
+    /// v2 Preset `06`: `Oxanium` ExtraLight 200.
+    DisplayNeoTech,
+}
+
+/// Curated 6-preset display clock font suite locked in `design/LANGUAGE_V2.md §4`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum DisplayFontPreset {
+    #[default]
+    EditorialSerif,
+    ArchitecturalSerif,
+    SwissExtraLight,
+    IndustrialCondensed,
+    PrecisionMono,
+    GeometricNeoTech,
+}
+
+impl DisplayFontPreset {
+    pub fn parse_id(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "02" | "architectural" | "architectural-serif" | "source-serif" => {
+                Self::ArchitecturalSerif
+            }
+            "03" | "swiss" | "swiss-extralight" | "sans" => Self::SwissExtraLight,
+            "04" | "condensed" | "industrial" | "industrial-condensed" => {
+                Self::IndustrialCondensed
+            }
+            "05" | "mono" | "precision-mono" => Self::PrecisionMono,
+            "06" | "neotech" | "neo-tech" | "oxanium" | "geometric-neotech" => {
+                Self::GeometricNeoTech
+            }
+            _ => Self::EditorialSerif,
+        }
+    }
+
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::EditorialSerif => "01",
+            Self::ArchitecturalSerif => "02",
+            Self::SwissExtraLight => "03",
+            Self::IndustrialCondensed => "04",
+            Self::PrecisionMono => "05",
+            Self::GeometricNeoTech => "06",
+        }
+    }
+
+    pub const fn font_role(self) -> FontRole {
+        match self {
+            Self::EditorialSerif => FontRole::DisplayEditorialSerif,
+            Self::ArchitecturalSerif => FontRole::DisplayArchitecturalSerif,
+            Self::SwissExtraLight => FontRole::DisplaySwissLight,
+            Self::IndustrialCondensed => FontRole::DisplayIndustrialCond,
+            Self::PrecisionMono => FontRole::DisplayPrecisionMono,
+            Self::GeometricNeoTech => FontRole::DisplayNeoTech,
+        }
+    }
 }
 
 impl FontRole {
@@ -119,7 +184,7 @@ impl FontRole {
             Self::SansRegular => Attrs::new()
                 .family(Family::Name("IBM Plex Sans"))
                 .weight(Weight::NORMAL),
-            Self::SansLight => Attrs::new()
+            Self::SansLight | Self::DisplaySwissLight => Attrs::new()
                 .family(Family::Name("IBM Plex Sans"))
                 .weight(Weight::EXTRA_LIGHT),
             Self::SansMedium => Attrs::new()
@@ -131,6 +196,21 @@ impl FontRole {
             Self::Symbols => Attrs::new()
                 .family(Family::Name("Symbols Nerd Font"))
                 .weight(Weight::NORMAL),
+            Self::DisplayEditorialSerif => Attrs::new()
+                .family(Family::Name("Noto Serif Display"))
+                .weight(Weight::LIGHT),
+            Self::DisplayArchitecturalSerif => Attrs::new()
+                .family(Family::Name("Source Serif 4 Display"))
+                .weight(Weight::EXTRA_LIGHT),
+            Self::DisplayIndustrialCond => Attrs::new()
+                .family(Family::Name("IBM Plex Sans Condensed"))
+                .weight(Weight::EXTRA_LIGHT),
+            Self::DisplayPrecisionMono => Attrs::new()
+                .family(Family::Name("IBM Plex Mono"))
+                .weight(Weight::EXTRA_LIGHT),
+            Self::DisplayNeoTech => Attrs::new()
+                .family(Family::Name("Oxanium"))
+                .weight(Weight::EXTRA_LIGHT),
         }
     }
 }

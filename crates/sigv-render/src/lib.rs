@@ -3,8 +3,11 @@
 
 pub mod atlas;
 pub mod gpu;
+pub mod kit;
 pub mod layout;
+pub mod snapshot;
 pub mod text_input;
+pub mod tokens;
 pub mod wallpaper;
 pub mod wayland;
 

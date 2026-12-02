@@ -1259,17 +1259,35 @@ impl ShellApp for DaemonShellApp {
     }
 
     fn press_accent_color(&self, surface: &SurfaceId) -> sigv_chroma::Rgba8 {
+        self.interaction_colors(surface).0
+    }
+
+    fn interaction_colors(
+        &self,
+        surface: &SurfaceId,
+    ) -> (
+        sigv_chroma::Rgba8,
+        sigv_chroma::Rgba8,
+        sigv_chroma::Rgba8,
+        bool,
+    ) {
         let Ok(guard) = self.state.lock() else {
-            return sigv_chroma::Rgba8::rgba(255, 255, 255, 255);
+            return (
+                sigv_chroma::Rgba8::rgba(255, 255, 255, 255),
+                sigv_chroma::Rgba8::rgb(0xf4, 0xf6, 0xfa),
+                sigv_chroma::Rgba8::rgb(0x10, 0x14, 0x1c),
+                true,
+            );
         };
-        if *surface == SurfaceId::Media {
+        let dark = guard.config.theme.polarity == Polarity::Dark;
+        let tok = if *surface == SurfaceId::Media {
             guard
                 .media
                 .album_tokens(guard.config.theme.polarity, &guard.tokens)
-                .sig_vivid
         } else {
-            guard.tokens.sig_vivid
-        }
+            &guard.tokens
+        };
+        (tok.sig_vivid, tok.text_primary, tok.on_vivid, dark)
     }
 
     fn press_pulse_duration_ms(&self) -> f32 {

@@ -1,4 +1,5 @@
-// SIGV 0px Instanced Quad Shader (solid fills, 1px outlines, 2px blades, R8 glyphs, RGBA icons).
+// SIGV 0px Instanced Quad Shader (solid fills, 1px outlines, 2px blades, R8 glyphs,
+// RGBA icons/images, and 128x128 static screen-space R8 mineral film grain).
 // All coordinates are pre-snapped physical pixels (zero rounded-rect SDF required).
 
 struct Globals {
@@ -18,11 +19,17 @@ var mask_atlas: texture_2d<f32>;
 @group(0) @binding(3)
 var color_atlas: texture_2d<f32>;
 
+@group(0) @binding(4)
+var grain_tile: texture_2d<f32>;
+
+@group(0) @binding(5)
+var grain_sampler: sampler;
+
 struct InstanceInput {
     @location(0) rect: vec4<f32>,  // x, y, w, h in physical pixels
     @location(1) uv: vec4<f32>,    // u0, v0, u1, v1
     @location(2) color: vec4<f32>, // sRGB RGBA (non-premultiplied)
-    @location(3) mode: u32,        // 0 = solid, 1 = R8 glyph mask, 2 = RGBA icon/image
+    @location(3) mode: u32,        // 0 = solid, 1 = R8 glyph, 2 = RGBA image, 3 = mineral grain
 };
 
 struct VertexOutput {
@@ -56,17 +63,23 @@ fn vs_main(
 @fragment
 fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     if (in.mode == 0u) {
-        // Solid / alpha quad (output premultiplied linear RGBA)
+        // Solid / alpha quad (output premultiplied RGBA)
         return vec4<f32>(in.color.rgb * in.color.a, in.color.a);
     } else if (in.mode == 1u) {
-        // R8 glyph alpha mask tinted by linear instance color
+        // R8 glyph alpha mask tinted by instance color
         let cov = textureSample(mask_atlas, atlas_sampler, in.uv).r;
         let a = in.color.a * cov;
         return vec4<f32>(in.color.rgb * a, a);
-    } else {
+    } else if (in.mode == 2u) {
         // Full-color RGBA icon / image modulated by instance tint
         let tex = textureSample(color_atlas, atlas_sampler, in.uv);
         let a = tex.a * in.color.a;
         return vec4<f32>(tex.rgb * in.color.rgb * a, a);
+    } else {
+        // Static 128x128 screen-space R8 mineral film grain (LANGUAGE_V2.md §3.2)
+        let grain_uv = in.clip_pos.xy / 128.0;
+        let g = textureSample(grain_tile, grain_sampler, grain_uv).r;
+        let a = g * in.color.a;
+        return vec4<f32>(in.color.rgb * a, a);
     }
 }

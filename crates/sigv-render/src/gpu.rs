@@ -88,6 +88,22 @@ fn rgba_to_srgb_f32(c: Rgba8, opacity: f32) -> [f32; 4] {
     ]
 }
 
+pub const GRAIN_TILE_DIM: u32 = 128;
+
+/// Generate deterministic 128x128 R8 mineral film grain tile (`xorshift32`, `seed = 0x51672026`),
+/// bit-exact with `design/v2-lab/assets/v2-shell.js`.
+fn generate_mineral_grain_r8() -> Vec<u8> {
+    let mut state: u32 = 0x5167_2026;
+    let mut buf = Vec::with_capacity((GRAIN_TILE_DIM * GRAIN_TILE_DIM) as usize);
+    for _ in 0..(GRAIN_TILE_DIM * GRAIN_TILE_DIM) {
+        state ^= state << 13;
+        state ^= state >> 17;
+        state ^= state << 5;
+        buf.push(((state >> 24) & 0xFF) as u8);
+    }
+    buf
+}
+
 /// Shared GPU context, atlas textures, and single 0px Instanced Quad render pipeline.
 pub struct GpuContext {
     instance: wgpu::Instance,
@@ -99,6 +115,7 @@ pub struct GpuContext {
     globals_buffer: wgpu::Buffer,
     mask_texture: wgpu::Texture,
     color_texture: wgpu::Texture,
+    _grain_texture: wgpu::Texture,
     bind_group: wgpu::BindGroup,
 }
 
@@ -144,6 +161,62 @@ impl GpuContext {
             caps.alpha_modes[0]
         };
 
+        let ctx = Self::from_parts(instance, adapter, device, queue, surface_format);
+        let gpu_surface = GpuSurface {
+            surface: wgpu_surface,
+            format: surface_format,
+            alpha_mode,
+            width: 0,
+            height: 0,
+        };
+        Ok((ctx, gpu_surface))
+    }
+
+    /// Initialize a headless offscreen `wgpu` context (`Rgba8Unorm`) for automated PNG visual
+    /// verification without requiring a live Wayland compositor.
+    pub fn new_headless() -> Result<Self, GpuError> {
+        let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
+        desc.backends = wgpu::Backends::VULKAN | wgpu::Backends::GL;
+        let instance = wgpu::Instance::new(desc);
+
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::LowPower,
+            compatible_surface: None,
+            force_fallback_adapter: false,
+            ..Default::default()
+        }))
+        .or_else(|_| {
+            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::LowPower,
+                compatible_surface: None,
+                force_fallback_adapter: true,
+                ..Default::default()
+            }))
+        })
+        .map_err(|_| GpuError::NoAdapter)?;
+
+        let (device, queue) =
+            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+                label: Some("sigv-headless-device"),
+                ..Default::default()
+            }))?;
+
+        Ok(Self::from_parts(
+            instance,
+            adapter,
+            device,
+            queue,
+            wgpu::TextureFormat::Rgba8Unorm,
+        ))
+    }
+
+    fn from_parts(
+        instance: wgpu::Instance,
+        adapter: wgpu::Adapter,
+        device: wgpu::Device,
+        queue: wgpu::Queue,
+        surface_format: wgpu::TextureFormat,
+    ) -> Self {
         let mask_texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("sigv-mask-atlas"),
             size: wgpu::Extent3d {
@@ -174,8 +247,48 @@ impl GpuContext {
             view_formats: &[],
         });
 
+        // Static 128x128 R8 mineral grain tile uploaded once at init (Zero-Idle).
+        let grain_texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("sigv-mineral-grain-r8"),
+            size: wgpu::Extent3d {
+                width: GRAIN_TILE_DIM,
+                height: GRAIN_TILE_DIM,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::R8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let grain_bytes = generate_mineral_grain_r8();
+        queue.write_texture(
+            grain_texture.as_image_copy(),
+            &grain_bytes,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(GRAIN_TILE_DIM),
+                rows_per_image: Some(GRAIN_TILE_DIM),
+            },
+            wgpu::Extent3d {
+                width: GRAIN_TILE_DIM,
+                height: GRAIN_TILE_DIM,
+                depth_or_array_layers: 1,
+            },
+        );
+
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("sigv-atlas-sampler"),
+            mag_filter: wgpu::FilterMode::Nearest,
+            min_filter: wgpu::FilterMode::Nearest,
+            ..Default::default()
+        });
+
+        let grain_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("sigv-grain-sampler"),
+            address_mode_u: wgpu::AddressMode::Repeat,
+            address_mode_v: wgpu::AddressMode::Repeat,
             mag_filter: wgpu::FilterMode::Nearest,
             min_filter: wgpu::FilterMode::Nearest,
             ..Default::default()
@@ -227,6 +340,22 @@ impl GpuContext {
                     },
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 5,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
             ],
         });
 
@@ -253,6 +382,16 @@ impl GpuContext {
                     resource: wgpu::BindingResource::TextureView(
                         &color_texture.create_view(&wgpu::TextureViewDescriptor::default()),
                     ),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: wgpu::BindingResource::TextureView(
+                        &grain_texture.create_view(&wgpu::TextureViewDescriptor::default()),
+                    ),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: wgpu::BindingResource::Sampler(&grain_sampler),
                 },
             ],
         });
@@ -329,7 +468,7 @@ impl GpuContext {
             cache: None,
         });
 
-        let ctx = Self {
+        Self {
             instance,
             adapter,
             device,
@@ -339,16 +478,9 @@ impl GpuContext {
             globals_buffer,
             mask_texture,
             color_texture,
+            _grain_texture: grain_texture,
             bind_group,
-        };
-        let gpu_surface = GpuSurface {
-            surface: wgpu_surface,
-            format: surface_format,
-            alpha_mode,
-            width: 0,
-            height: 0,
-        };
-        Ok((ctx, gpu_surface))
+        }
     }
 
     /// Create an additional lazy `GpuSurface` sharing this `wgpu::Device` & quad pipeline.
@@ -560,6 +692,28 @@ impl GpuContext {
                         },
                     );
                 }
+                PaintCmd::GrainQuad { rect, color } => {
+                    if rect.w <= 0 || rect.h <= 0 || color.a == 0 {
+                        continue;
+                    }
+                    let clip = *clip_stack.last().unwrap_or(&root_scissor);
+                    push_quad(
+                        &mut batches,
+                        clip,
+                        QuadInstance {
+                            rect: [
+                                rect.x as f32 + dx,
+                                rect.y as f32 + dy,
+                                rect.w as f32,
+                                rect.h as f32,
+                            ],
+                            uv: [0.0, 0.0, 1.0, 1.0],
+                            color: rgba_to_srgb_f32(*color, opacity),
+                            mode: 3,
+                            _pad: [0; 3],
+                        },
+                    );
+                }
                 PaintCmd::TextRun {
                     origin_x_px,
                     origin_y_px,
@@ -763,6 +917,347 @@ impl GpuContext {
         self.queue.submit(std::iter::once(encoder.finish()));
         self.queue.present(frame);
         Ok(())
+    }
+
+    /// Render a `PaintCmd` stream into an offscreen `Rgba8Unorm` texture and read back straight
+    /// RGBA8 pixels for automated pixel-accurate visual verification against `design/v2-lab/`.
+    pub fn render_commands_offscreen(
+        &self,
+        phys_w: u32,
+        phys_h: u32,
+        commands: &[PaintCmd],
+        transform: FrameTransform,
+        engine: &mut TextAndAtlasEngine,
+        clear_bg: Rgba8,
+    ) -> Result<Vec<u8>, GpuError> {
+        if phys_w == 0 || phys_h == 0 {
+            return Ok(Vec::new());
+        }
+
+        let full_scissor = PhysicalRect {
+            x: 0,
+            y: 0,
+            w: phys_w as i32,
+            h: phys_h as i32,
+        };
+        let root_scissor = match transform.curtain_clip {
+            Some(c) => intersect_phys(full_scissor, c),
+            None => full_scissor,
+        };
+        let dx = transform.offset_x_px;
+        let dy = transform.offset_y_px;
+        let opacity = transform.opacity;
+
+        let mut clip_stack = vec![root_scissor];
+        let mut batches: Vec<(PhysicalRect, Vec<QuadInstance>)> = vec![(root_scissor, Vec::new())];
+        let push_quad = |batches: &mut Vec<(PhysicalRect, Vec<QuadInstance>)>,
+                         clip: PhysicalRect,
+                         quad: QuadInstance| {
+            if let Some(last) = batches.last_mut()
+                && last.0 == clip
+            {
+                last.1.push(quad);
+            } else {
+                batches.push((clip, vec![quad]));
+            }
+        };
+
+        for cmd in commands {
+            match cmd {
+                PaintCmd::PushClip(c) => {
+                    let shifted = PhysicalRect {
+                        x: c.x + dx.round() as i32,
+                        y: c.y + dy.round() as i32,
+                        w: c.w,
+                        h: c.h,
+                    };
+                    let parent = *clip_stack.last().unwrap_or(&root_scissor);
+                    clip_stack.push(intersect_phys(parent, shifted));
+                }
+                PaintCmd::PopClip => {
+                    if clip_stack.len() > 1 {
+                        clip_stack.pop();
+                    }
+                }
+                PaintCmd::SolidQuad { rect, color } => {
+                    if rect.w <= 0 || rect.h <= 0 || color.a == 0 {
+                        continue;
+                    }
+                    let clip = *clip_stack.last().unwrap_or(&root_scissor);
+                    push_quad(
+                        &mut batches,
+                        clip,
+                        QuadInstance {
+                            rect: [rect.x as f32 + dx, rect.y as f32 + dy, rect.w as f32, rect.h as f32],
+                            uv: [0.0, 0.0, 1.0, 1.0],
+                            color: rgba_to_srgb_f32(*color, opacity),
+                            mode: 0,
+                            _pad: [0; 3],
+                        },
+                    );
+                }
+                PaintCmd::GrainQuad { rect, color } => {
+                    if rect.w <= 0 || rect.h <= 0 || color.a == 0 {
+                        continue;
+                    }
+                    let clip = *clip_stack.last().unwrap_or(&root_scissor);
+                    push_quad(
+                        &mut batches,
+                        clip,
+                        QuadInstance {
+                            rect: [rect.x as f32 + dx, rect.y as f32 + dy, rect.w as f32, rect.h as f32],
+                            uv: [0.0, 0.0, 1.0, 1.0],
+                            color: rgba_to_srgb_f32(*color, opacity),
+                            mode: 3,
+                            _pad: [0; 3],
+                        },
+                    );
+                }
+                PaintCmd::TextRun {
+                    origin_x_px,
+                    origin_y_px,
+                    buffer,
+                    color,
+                } => {
+                    let clip = *clip_stack.last().unwrap_or(&root_scissor);
+                    let tint = rgba_to_srgb_f32(*color, opacity);
+                    for run in buffer.layout_runs() {
+                        let line_y = origin_y_px + run.line_y;
+                        for glyph in run.glyphs {
+                            let physical = glyph.physical((*origin_x_px, line_y), 1.0);
+                            if let Some(cached) = engine.ensure_glyph(physical.cache_key) {
+                                let gx = (physical.x + cached.left) as f32 + dx;
+                                let gy = (physical.y - cached.top) as f32 + dy;
+                                let r = cached.region;
+                                push_quad(
+                                    &mut batches,
+                                    clip,
+                                    QuadInstance {
+                                        rect: [gx, gy, r.width as f32, r.height as f32],
+                                        uv: [r.u0, r.v0, r.u1, r.v1],
+                                        color: if cached.is_color {
+                                            [1.0, 1.0, 1.0, tint[3]]
+                                        } else {
+                                            tint
+                                        },
+                                        mode: if cached.is_color { 2 } else { 1 },
+                                        _pad: [0; 3],
+                                    },
+                                );
+                            }
+                        }
+                    }
+                }
+                PaintCmd::SvgIcon {
+                    rect,
+                    key,
+                    svg,
+                    color,
+                } => {
+                    if rect.w <= 0 || rect.h <= 0 {
+                        continue;
+                    }
+                    let size = rect.w.min(rect.h).max(8) as u32;
+                    if let Some(r) = engine.ensure_svg_icon(key, svg, size) {
+                        let clip = *clip_stack.last().unwrap_or(&root_scissor);
+                        push_quad(
+                            &mut batches,
+                            clip,
+                            QuadInstance {
+                                rect: [rect.x as f32 + dx, rect.y as f32 + dy, rect.w as f32, rect.h as f32],
+                                uv: [r.u0, r.v0, r.u1, r.v1],
+                                color: rgba_to_srgb_f32(*color, opacity),
+                                mode: 2,
+                                _pad: [0; 3],
+                            },
+                        );
+                    }
+                }
+                PaintCmd::RgbaImage {
+                    rect,
+                    key,
+                    width,
+                    height,
+                    rgba,
+                } => {
+                    if rect.w <= 0 || rect.h <= 0 {
+                        continue;
+                    }
+                    if let Some(r) = engine.ensure_rgba_image(key, *width, *height, rgba) {
+                        let clip = *clip_stack.last().unwrap_or(&root_scissor);
+                        push_quad(
+                            &mut batches,
+                            clip,
+                            QuadInstance {
+                                rect: [rect.x as f32 + dx, rect.y as f32 + dy, rect.w as f32, rect.h as f32],
+                                uv: [r.u0, r.v0, r.u1, r.v1],
+                                color: [1.0, 1.0, 1.0, opacity.clamp(0.0, 1.0)],
+                                mode: 2,
+                                _pad: [0; 3],
+                            },
+                        );
+                    }
+                }
+            }
+        }
+
+        self.flush_atlas_uploads(engine);
+
+        let globals = GlobalsUniform {
+            viewport_px: [phys_w as f32, phys_h as f32],
+            _pad: [0.0, 0.0],
+        };
+        self.queue
+            .write_buffer(&self.globals_buffer, 0, bytemuck::bytes_of(&globals));
+
+        let mut flat_instances: Vec<QuadInstance> = Vec::new();
+        let mut draw_ranges: Vec<(PhysicalRect, std::ops::Range<u32>)> = Vec::new();
+        for (clip, mut insts) in batches {
+            if insts.is_empty() {
+                continue;
+            }
+            let start = flat_instances.len() as u32;
+            flat_instances.append(&mut insts);
+            let end = flat_instances.len() as u32;
+            draw_ranges.push((clip, start..end));
+        }
+
+        let instance_buffer = if !flat_instances.is_empty() {
+            let bytes = bytemuck::cast_slice(&flat_instances);
+            let buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("sigv-offscreen-instances"),
+                size: bytes.len() as u64,
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            self.queue.write_buffer(&buf, 0, bytes);
+            Some(buf)
+        } else {
+            None
+        };
+
+        let out_tex = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("sigv-offscreen-target"),
+            size: wgpu::Extent3d {
+                width: phys_w,
+                height: phys_h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: self.surface_format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let view = out_tex.create_view(&wgpu::TextureViewDescriptor::default());
+
+        let unpadded_bpr = phys_w * 4;
+        let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let padded_bpr = unpadded_bpr.div_ceil(align) * align;
+        let readback = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("sigv-offscreen-readback"),
+            size: u64::from(padded_bpr) * u64::from(phys_h),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+
+        let ca = f64::from(clear_bg.a) / 255.0;
+        let clear = wgpu::Color {
+            r: (f64::from(clear_bg.r) / 255.0) * ca,
+            g: (f64::from(clear_bg.g) / 255.0) * ca,
+            b: (f64::from(clear_bg.b) / 255.0) * ca,
+            a: ca,
+        };
+
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("sigv-offscreen-encoder"),
+            });
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("sigv-offscreen-pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(clear),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                occlusion_query_set: None,
+                timestamp_writes: None,
+                multiview_mask: None,
+            });
+            if let Some(ibuf) = &instance_buffer {
+                pass.set_pipeline(&self.pipeline);
+                pass.set_bind_group(0, &self.bind_group, &[]);
+                pass.set_vertex_buffer(0, ibuf.slice(..));
+                for (clip, range) in draw_ranges {
+                    let sx = clip.x.clamp(0, phys_w as i32) as u32;
+                    let sy = clip.y.clamp(0, phys_h as i32) as u32;
+                    let sw = (clip.w.max(0) as u32).min(phys_w.saturating_sub(sx));
+                    let sh = (clip.h.max(0) as u32).min(phys_h.saturating_sub(sy));
+                    if sw == 0 || sh == 0 {
+                        continue;
+                    }
+                    pass.set_scissor_rect(sx, sy, sw, sh);
+                    pass.draw(0..4, range);
+                }
+            }
+        }
+        encoder.copy_texture_to_buffer(
+            out_tex.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &readback,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(padded_bpr),
+                    rows_per_image: Some(phys_h),
+                },
+            },
+            wgpu::Extent3d {
+                width: phys_w,
+                height: phys_h,
+                depth_or_array_layers: 1,
+            },
+        );
+        self.queue.submit(std::iter::once(encoder.finish()));
+
+        let slice = readback.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx.send(res);
+        });
+        let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
+        rx.recv()
+            .map_err(|_| GpuError::SurfaceLost)?
+            .map_err(|_| GpuError::SurfaceLost)?;
+
+        let mapped = slice.get_mapped_range().map_err(|_| GpuError::SurfaceLost)?;
+        let mut rgba = Vec::with_capacity((phys_w * phys_h * 4) as usize);
+        for y in 0..phys_h {
+            let row_start = (y * padded_bpr) as usize;
+            let row = &mapped[row_start..row_start + (unpadded_bpr as usize)];
+            for px in row.as_chunks::<4>().0 {
+                let a = px[3];
+                if a > 0 && a < 255 {
+                    let af = f32::from(a) / 255.0;
+                    rgba.push(((f32::from(px[0]) / af).min(255.0)) as u8);
+                    rgba.push(((f32::from(px[1]) / af).min(255.0)) as u8);
+                    rgba.push(((f32::from(px[2]) / af).min(255.0)) as u8);
+                    rgba.push(a);
+                } else {
+                    rgba.extend_from_slice(px);
+                }
+            }
+        }
+        drop(mapped);
+        readback.unmap();
+        Ok(rgba)
     }
 }
 

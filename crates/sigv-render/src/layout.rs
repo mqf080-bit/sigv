@@ -13,6 +13,8 @@ use sigv_chroma::Rgba8;
 use taffy::prelude::*;
 
 use crate::atlas::{FontRole, TextAndAtlasEngine};
+use crate::kit::{push_offset_wireframe, push_opposite_corner_ticks, push_outline_1px};
+use crate::tokens::V2Metrics;
 use crate::{LogicalRect, PhysicalRect, snap_hairline_px};
 
 /// Stable interactive widget identifier attached to clickable/hoverable elements.
@@ -456,6 +458,11 @@ pub enum PaintCmd {
         rect: PhysicalRect,
         color: Rgba8,
     },
+    /// Static 128x128 screen-space R8 mineral film grain overlay (`LANGUAGE_V2.md §3.2`).
+    GrainQuad {
+        rect: PhysicalRect,
+        color: Rgba8,
+    },
     TextRun {
         origin_x_px: f32,
         origin_y_px: f32,
@@ -547,35 +554,51 @@ struct FlatNode {
     children: Vec<usize>,
 }
 
-/// Active architectural shutter click animation state originating from cursor coordinates.
+/// Active `Concept 03 · Offset Wireframe Snap` state for a pressed/releasing widget (`LANGUAGE_V2.md §5`).
 #[derive(Debug, Clone, Copy)]
-pub struct ClickPulse<'a> {
+pub struct Concept3Snap<'a> {
     pub widget: &'a WidgetId,
-    /// Linear normalized progress `0.0..=1.0` over the click animation duration.
-    pub progress: f32,
-    /// `SIGV Expo`-eased expansion factor `0.0..=1.0` for the 0px horizontal caliper sweep.
-    pub eased: f32,
-    /// Pointer logical X coordinate where the click originated.
-    pub origin_x: f32,
+    /// Eased button face translation into the ghost wireframe socket `0.0..=1.0`
+    /// (`80ms SIGV Expo` on press, `155ms SIGV Expo` return on release).
+    pub snap_t: f32,
+    /// Decaying interior micro-flash intensity `0.0..=1.0` (`140ms SIGV Expo Exit`).
+    pub flash_t: f32,
+    /// True while the pointer is actively held down on this widget.
+    pub held: bool,
 }
 
-/// Live pointer hover, active press detent, and cursor-origin shutter click animation state.
+/// Live pointer hover and locked `Concept 03 · Offset Wireframe Snap` interaction state.
 #[derive(Debug, Clone, Copy)]
 pub struct SceneInteraction<'a> {
     pub hovered: Option<&'a WidgetId>,
+    /// Eased ghost wireframe deployment `0.0..=1.0` for `hovered` (`155ms SIGV Expo Enter`).
+    pub hover_t: f32,
     pub pressed: Option<&'a WidgetId>,
-    pub pulse: Option<ClickPulse<'a>>,
-    /// Active surface accent color (`sig-vivid` or per-track Album Chroma) for shutter blades.
+    pub snap: Option<Concept3Snap<'a>>,
+    /// Active surface accent color (`sig-vivid` or per-track Album Chroma).
     pub accent: Rgba8,
+    /// Primary ink (`--tx`) used for ghost wireframe inversion on Vivid solid buttons.
+    pub text_primary: Rgba8,
+    /// High-contrast ink (`--onv`) used for micro-flash on Vivid solid buttons.
+    pub on_vivid: Rgba8,
+    /// Active polarity (`true` = Dark `0.22` flash alpha, `false` = Light `0.16` flash alpha).
+    pub dark: bool,
+    /// When `true` (`motion_preset = "zero"`), disables displacement and reduces feedback to `1px` border lock.
+    pub zero_motion: bool,
 }
 
 impl Default for SceneInteraction<'_> {
     fn default() -> Self {
         Self {
             hovered: None,
+            hover_t: 1.0,
             pressed: None,
-            pulse: None,
+            snap: None,
             accent: Rgba8::rgba(255, 255, 255, 255),
+            text_primary: Rgba8::rgb(0xf4, 0xf6, 0xfa),
+            on_vivid: Rgba8::rgb(0x10, 0x14, 0x1c),
+            dark: true,
+            zero_motion: false,
         }
     }
 }
@@ -674,11 +697,14 @@ pub fn compute_scene_interactive(
     let mut commands = Vec::with_capacity(nodes.len() * 2);
     let mut hits = Vec::new();
 
+    let root_bounds = (root_layout.size.width, root_layout.size.height);
+
     emit_recursive(
         root_idx,
         0.0,
         0.0,
         None,
+        root_bounds,
         scale,
         interaction,
         &mut tree,
@@ -764,6 +790,7 @@ fn emit_recursive(
     parent_x: f32,
     parent_y: f32,
     parent_clip: Option<LogicalRect>,
+    root_bounds: (f32, f32),
     scale: f32,
     interaction: SceneInteraction<'_>,
     tree: &mut TaffyTree<NodeCtx>,
@@ -779,22 +806,31 @@ fn emit_recursive(
         layout.size.width,
         layout.size.height,
     );
-    let phys = rect.snap_physical(scale);
+    let rest_phys = rect.snap_physical(scale);
 
     let is_hovered = nodes[idx]
         .id
         .as_ref()
         .is_some_and(|wid| interaction.hovered.is_some_and(|h| h == wid));
-    let is_pressed = nodes[idx].id.as_ref().is_some_and(|wid| {
-        supports_press_detent(wid) && interaction.pressed.is_some_and(|p| p == wid)
-    });
-    let active_pulse = nodes[idx].id.as_ref().and_then(|wid| {
-        if !supports_press_detent(wid) {
-            return None;
-        }
-        interaction.pulse.filter(|p| p.widget == wid)
-    });
+    let supports_c3 = nodes[idx]
+        .id
+        .as_ref()
+        .is_some_and(supports_press_detent);
+    let is_pressed = supports_c3
+        && nodes[idx]
+            .id
+            .as_ref()
+            .is_some_and(|wid| interaction.pressed.is_some_and(|p| p == wid));
+    let active_snap = if supports_c3 {
+        nodes[idx]
+            .id
+            .as_ref()
+            .and_then(|wid| interaction.snap.filter(|s| s.widget == wid))
+    } else {
+        None
+    };
 
+    // Hit-test always anchors on the resting rect so rapid click/release never shifts out from under the cursor.
     if let Some(wid) = nodes[idx].id.clone() {
         hits.push(HitRegion {
             id: wid,
@@ -803,10 +839,100 @@ fn emit_recursive(
         });
     }
 
+    // Concept 03 · Offset Wireframe Snap (`LANGUAGE_V2.md §5`):
+    // - Hover (155ms SIGV Expo): 1px ghost wireframe deploys behind face (+3px std / +2px <=28px)
+    // - Press (80ms snap / 140ms micro-flash): solid face + children lock flush into wireframe socket
+    // - Release (155ms SIGV Expo): face glides back to (0, 0) with zero overshoot
+    let raw_offset = if interaction.zero_motion || !supports_c3 {
+        0.0
+    } else if rect.w <= 28.0 && rect.h <= 28.0 {
+        V2Metrics::WIRE_OFFSET_COMPACT_PX
+    } else {
+        V2Metrics::WIRE_OFFSET_STD_PX
+    };
+    let room_right = (root_bounds.0 - (rect.x + rect.w)).max(0.0);
+    let room_bottom = (root_bounds.1 - (rect.y + rect.h)).max(0.0);
+    // Clamp offset inside viewport bounds so flush full-height bar triggers never clip off-swapchain.
+    let offset_x = raw_offset.min(room_right);
+    let offset_y = raw_offset.min(room_bottom);
+
+    let snap_t = active_snap
+        .map(|s| s.snap_t.clamp(0.0, 1.0))
+        .unwrap_or(if is_pressed { 1.0 } else { 0.0 });
+    let flash_t = active_snap.map_or(0.0, |s| s.flash_t.clamp(0.0, 1.0));
+    let held = is_pressed || active_snap.is_some_and(|s| s.held);
+    let hover_t = if supports_c3 && is_hovered {
+        interaction.hover_t.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let wire_t = hover_t.max(snap_t);
+
+    // Vivid Primary Button auto-contrast rule (`LANGUAGE_V2.md §5`):
+    // When solid bg is high-saturation vivid, invert wireframe to `--tx` and micro-flash to `--onv`.
+    let base_bg = nodes[idx].bg;
+    let already_vivid = base_bg.is_some_and(|c| {
+        let max_c = c.r.max(c.g).max(c.b);
+        let min_c = c.r.min(c.g).min(c.b);
+        c.a > 200 && max_c.saturating_sub(min_c) > 55
+    });
+    let wire_base = if already_vivid {
+        interaction.text_primary
+    } else {
+        interaction.accent
+    };
+
+    // Step 1: Deploy 1px ghost wireframe + 5x5px opposite-corner ticks BEHIND the button face.
+    if supports_c3
+        && !interaction.zero_motion
+        && wire_t > 0.01
+        && (offset_x >= 1.0 || offset_y >= 1.0)
+        && rest_phys.w >= 4
+        && rest_phys.h >= 4
+    {
+        let wdx = offset_x * wire_t;
+        let wdy = offset_y * wire_t;
+        push_offset_wireframe(
+            commands,
+            rest_phys,
+            scale,
+            wdx,
+            wdy,
+            wire_base.with_alpha_f32(0.92 * wire_t),
+        );
+        let shifted_wire = PhysicalRect {
+            x: rest_phys.x + (wdx * scale).round() as i32,
+            y: rest_phys.y + (wdy * scale).round() as i32,
+            w: rest_phys.w,
+            h: rest_phys.h,
+        };
+        push_opposite_corner_ticks(
+            commands,
+            shifted_wire,
+            scale,
+            5.0,
+            wire_base.with_alpha_f32(0.76 * wire_t),
+        );
+    }
+
+    // Step 2: Mechanically translate button face & children into the wireframe socket on press.
+    let face_dx = if interaction.zero_motion {
+        0.0
+    } else {
+        offset_x * snap_t
+    };
+    let face_dy = if interaction.zero_motion {
+        0.0
+    } else {
+        offset_y * snap_t
+    };
+    let face_rect = LogicalRect::new(rect.x + face_dx, rect.y + face_dy, rect.w, rect.h);
+    let phys = face_rect.snap_physical(scale);
+
     let active_clip = if nodes[idx].clip {
         let next = match parent_clip {
-            Some(pc) => intersect_logical(pc, rect),
-            None => rect,
+            Some(pc) => intersect_logical(pc, face_rect),
+            None => face_rect,
         };
         commands.push(PaintCmd::PushClip(next.snap_physical(scale)));
         Some(next)
@@ -827,115 +953,6 @@ fn emit_recursive(
         });
     }
 
-    // Precision 0px Architectural Click Animation (Zero rubbery scale, zero circular ripple):
-    // 1) Cursor-origin rectilinear caliper veil sweeping horizontally to button edges
-    // 2) Crisp 2px accent shutter blade racing along the bottom perimeter
-    // 3) Machined 1px perimeter hairline lock flashing around all four corners
-    if (is_pressed || active_pulse.is_some()) && phys.w > 0 && phys.h > 0 {
-        let base_bg = nodes[idx].bg;
-        let already_vivid = base_bg.is_some_and(|c| {
-            let max_c = c.r.max(c.g).max(c.b);
-            let min_c = c.r.min(c.g).min(c.b);
-            c.a > 200 && max_c.saturating_sub(min_c) > 55
-        });
-        let light_mode_hint = nodes[idx]
-            .hover_bg
-            .or(base_bg)
-            .is_some_and(|c| c.r < 128 && c.g < 128 && c.b < 128 && c.a > 0 && c.a < 80);
-
-        let blade_base = if already_vivid {
-            Rgba8::rgba(255, 255, 255, 255)
-        } else {
-            interaction.accent
-        };
-
-        let (progress, eased, origin_x_px) = if let Some(p) = active_pulse {
-            (
-                p.progress.clamp(0.0, 1.0),
-                p.eased.clamp(0.0, 1.0),
-                (p.origin_x * scale).clamp(phys.x as f32, (phys.x + phys.w) as f32),
-            )
-        } else {
-            (0.0, 1.0, phys.x as f32 + (phys.w as f32) * 0.5)
-        };
-
-        let fade = if is_pressed {
-            (1.0 - progress).powf(1.5).max(0.55)
-        } else {
-            (1.0 - progress).powf(1.65)
-        };
-        let max_reach = (origin_x_px - phys.x as f32)
-            .max((phys.x + phys.w) as f32 - origin_x_px)
-            .max(1.0);
-        let sweep_half = max_reach * (0.14 + 0.86 * eased);
-        let sx0 = (origin_x_px - sweep_half).round().max(phys.x as f32) as i32;
-        let sx1 = (origin_x_px + sweep_half)
-            .round()
-            .min((phys.x + phys.w) as f32) as i32;
-        let sw = (sx1 - sx0).max(0);
-
-        // Layer 1: Rectilinear caliper veil expanding from click x.
-        if sw > 0 {
-            let veil_col = if already_vivid {
-                Rgba8::rgba(255, 255, 255, (fade * 52.0).round() as u8)
-            } else if light_mode_hint {
-                blade_base.with_alpha_f32((fade * 0.16).clamp(0.0, 1.0))
-            } else {
-                blade_base.with_alpha_f32((fade * 0.18).clamp(0.0, 1.0))
-            };
-            commands.push(PaintCmd::SolidQuad {
-                rect: PhysicalRect {
-                    x: sx0,
-                    y: phys.y,
-                    w: sw,
-                    h: phys.h,
-                },
-                color: veil_col,
-            });
-
-            // Layer 2: Razor 2px Signal Blade shutter racing outward along bottom edge.
-            let blade_h = snap_hairline_px(2.0, scale).min(phys.h);
-            commands.push(PaintCmd::SolidQuad {
-                rect: PhysicalRect {
-                    x: sx0,
-                    y: phys.y + phys.h - blade_h,
-                    w: sw,
-                    h: blade_h,
-                },
-                color: blade_base.with_alpha_f32((fade * 0.92).clamp(0.0, 1.0)),
-            });
-        }
-
-        // Layer 3: Crisp 1px machined perimeter hairline flash locking the 0px frame.
-        let frame_fade = if is_pressed {
-            0.65
-        } else if progress < 0.78 {
-            (1.0 - progress / 0.78).powf(1.5)
-        } else {
-            0.0
-        };
-        if frame_fade > 0.02 && phys.w >= 4 && phys.h >= 4 {
-            let t = snap_hairline_px(1.0, scale);
-            let fcol = blade_base.with_alpha_f32((frame_fade * 0.44).clamp(0.0, 1.0));
-            commands.push(PaintCmd::SolidQuad {
-                rect: PhysicalRect { x: phys.x, y: phys.y, w: phys.w, h: t },
-                color: fcol,
-            });
-            commands.push(PaintCmd::SolidQuad {
-                rect: PhysicalRect { x: phys.x, y: phys.y + phys.h - t, w: phys.w, h: t },
-                color: fcol,
-            });
-            commands.push(PaintCmd::SolidQuad {
-                rect: PhysicalRect { x: phys.x, y: phys.y, w: t, h: phys.h },
-                color: fcol,
-            });
-            commands.push(PaintCmd::SolidQuad {
-                rect: PhysicalRect { x: phys.x + phys.w - t, y: phys.y, w: t, h: phys.h },
-                color: fcol,
-            });
-        }
-    }
-
     if let Some((key, width, height, rgba)) = &nodes[idx].bg_image
         && phys.w > 0
         && phys.h > 0
@@ -950,7 +967,7 @@ fn emit_recursive(
     }
 
     if let Some(draw_fn) = &nodes[idx].bg_canvas {
-        draw_fn(rect, scale, commands);
+        draw_fn(face_rect, scale, commands);
     }
 
     // Crisp physical hairline borders
@@ -1006,6 +1023,12 @@ fn emit_recursive(
         }
     }
 
+    // Press border lock in `--v` (or `--tx` on Vivid buttons); also handles ZeroMotion feedback.
+    if supports_c3 && (held || snap_t > 0.12) && phys.w >= 4 && phys.h >= 4 {
+        let lock_alpha = if held { 0.92 } else { (snap_t * 0.92).clamp(0.0, 0.92) };
+        push_outline_1px(commands, phys, scale, wire_base.with_alpha_f32(lock_alpha));
+    }
+
     match &nodes[idx].kind {
         ElementKind::Container => {}
         ElementKind::Text { color, .. } => {
@@ -1043,23 +1066,18 @@ fn emit_recursive(
             });
         }
         ElementKind::Canvas(draw_fn) => {
-            draw_fn(rect, scale, commands);
+            draw_fn(face_rect, scale, commands);
         }
     }
 
-    // Layer 4: Subtle 1px mechanical key detent while held or during initial impact peak (~54ms).
-    let detent_dy = if is_pressed || active_pulse.is_some_and(|p| p.progress < 0.30) {
-        1.0
-    } else {
-        0.0
-    };
     let child_list = nodes[idx].children.clone();
     for c_idx in child_list {
         emit_recursive(
             c_idx,
-            rect.x,
-            rect.y + detent_dy,
+            face_rect.x,
+            face_rect.y,
             active_clip,
+            root_bounds,
             scale,
             interaction,
             tree,
@@ -1067,6 +1085,20 @@ fn emit_recursive(
             commands,
             hits,
         );
+    }
+
+    // Step 3: Crisp interior press micro-flash quad decaying over 140ms SIGV Expo Exit.
+    if supports_c3 && !interaction.zero_motion && flash_t > 0.01 && phys.w > 0 && phys.h > 0 {
+        let flash_col = if already_vivid {
+            interaction.on_vivid.with_alpha_f32(0.28 * flash_t)
+        } else {
+            let peak = if interaction.dark { 0.22 } else { 0.16 };
+            interaction.accent.with_alpha_f32(peak * flash_t)
+        };
+        commands.push(PaintCmd::SolidQuad {
+            rect: phys,
+            color: flash_col,
+        });
     }
 
     if nodes[idx].clip {
