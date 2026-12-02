@@ -10,6 +10,7 @@
 
 mod bar;
 mod control;
+mod dashboard;
 mod inbox;
 mod launcher;
 mod media;
@@ -54,6 +55,7 @@ use sigv_render::wayland::{
     BarGeometry, OverlaySpec, ReadyWallpaper, RenderTelemetry, ShellApp, ShellInteraction,
     ShellKeyEvent, WakeSignal, run_wayland_shell,
 };
+use sigv_sys::PlaybackStatus;
 use sigv_sys::bus::{SysCommand, SystemBusClient, spawn_system_bus};
 use sigv_sys::notifications::{
     IncomingNotification, NotificationBusEvent, NotifyUrgency, spawn_notification_daemon,
@@ -61,8 +63,11 @@ use sigv_sys::notifications::{
 
 use crate::bar::W4MotionState;
 use crate::control::ControlController;
+use crate::dashboard::{DashboardContext, DashboardController};
 use crate::inbox::InboxController;
-use crate::launcher::{LauncherAction, LauncherController, spawn_detached_exec};
+use crate::launcher::{
+    LauncherAction, LauncherController, copy_to_wayland_clipboard, spawn_detached_exec,
+};
 use crate::media::MediaController;
 use crate::notify::NotifyController;
 use crate::osd::{OsdController, OsdKind};
@@ -130,6 +135,7 @@ struct DaemonState {
     osd: OsdController,
     notify: NotifyController,
     launcher: LauncherController,
+    dashboard: DashboardController,
     control: ControlController,
     media: MediaController,
     tray: TrayController,
@@ -270,6 +276,11 @@ impl DaemonState {
         );
         sync_one(
             &mut self.mapped_surfaces,
+            SurfaceId::Dashboard,
+            self.dashboard.is_mapped(),
+        );
+        sync_one(
+            &mut self.mapped_surfaces,
             SurfaceId::Control,
             self.control.is_mapped(),
         );
@@ -305,7 +316,7 @@ impl DaemonState {
 
     /// Broadcast automatic visibility/occlusion sleep transitions to connected Python helpers.
     fn sync_helper_visibility(&mut self) {
-        let inbox_vis = self.inbox.is_open_or_entering();
+        let inbox_vis = self.inbox.is_open_or_entering() || self.dashboard.is_open_or_entering();
         if inbox_vis != self.last_inbox_visible {
             self.last_inbox_visible = inbox_vis;
             let inbox_helpers: Vec<String> = self
@@ -348,6 +359,9 @@ impl DaemonState {
         if keep != Some(&SurfaceId::Launcher) && self.launcher.is_open_or_entering() {
             self.launcher.close(motion, now);
         }
+        if keep != Some(&SurfaceId::Dashboard) && self.dashboard.is_open_or_entering() {
+            self.dashboard.close(motion, now);
+        }
         if keep != Some(&SurfaceId::Control) && self.control.is_open_or_entering() {
             self.control.close(motion, now);
         }
@@ -376,6 +390,12 @@ impl DaemonState {
             count += 1;
         }
         if self.launcher.is_animating(motion, now) {
+            count += 1;
+        }
+        if self
+            .dashboard
+            .is_animating(sys.media.status == PlaybackStatus::Playing, motion, now)
+        {
             count += 1;
         }
         if self.control.is_animating(motion, now) {
@@ -470,8 +490,21 @@ impl DaemonState {
     fn execute_launcher_action(&mut self, action: LauncherAction) {
         match action {
             LauncherAction::SpawnDesktop(exec) => spawn_detached_exec(&exec),
+            LauncherAction::FocusWindow(id) => {
+                let _ = self.compositor.focus_window(id);
+            }
             LauncherAction::NiriRawAction(val) => {
                 let _ = self.compositor.send_raw_action(&val);
+            }
+            LauncherAction::ToggleDashboard => {
+                let _ = self.toggle_surface("dashboard");
+            }
+            LauncherAction::ToggleBarForm => {
+                self.config.bar.form = match self.config.bar.form {
+                    BarForm::Rail => BarForm::TriIsland,
+                    BarForm::TriIsland => BarForm::Rail,
+                };
+                let _ = self.config.save_to_dir(&self.config_dir);
             }
             LauncherAction::TogglePolarity => {
                 self.config.theme.polarity = match self.config.theme.polarity {
@@ -503,6 +536,7 @@ impl DaemonState {
                     self.sync_theme_and_wallpaper();
                 }
             }
+            LauncherAction::CopyClipboard(value) => copy_to_wayland_clipboard(&value),
             LauncherAction::None => {}
         }
     }
@@ -540,12 +574,29 @@ impl DaemonState {
                 if !self.launcher.is_open_or_entering() {
                     self.close_other_panels(Some(&SurfaceId::Launcher), motion, now);
                 }
-                self.launcher.toggle(motion, now);
+                let comp = self.compositor.snapshot();
+                self.launcher.toggle(&comp, motion, now);
                 self.sync_mapped_flags();
                 return Ok(if self.launcher.is_open_or_entering() {
                     "mapped sigv-launcher".into()
                 } else {
                     "unmapped sigv-launcher".into()
+                });
+            }
+            SurfaceId::Dashboard => {
+                if !self.dashboard.is_open_or_entering() {
+                    self.close_other_panels(Some(&SurfaceId::Dashboard), motion, now);
+                    self.control.sample_telemetry_now(now);
+                    let sys = self.sys_bus.snapshot();
+                    self.media.sync_album_art(&sys.media);
+                }
+                self.dashboard.toggle(motion, now);
+                self.sync_mapped_flags();
+                self.sync_helper_visibility();
+                return Ok(if self.dashboard.is_open_or_entering() {
+                    "mapped sigv-dashboard".into()
+                } else {
+                    "unmapped sigv-dashboard".into()
                 });
             }
             SurfaceId::Control => {
@@ -743,13 +794,26 @@ impl ShellApp for DaemonShellApp {
             && guard.wallpaper_viewport_phys != Some((phys_w, phys_h))
         {
             guard.wallpaper_viewport_phys = Some((phys_w, phys_h));
+            // Invalidate any stale in-flight wallpaper decode job from a transient pre-configure
+            // fractional scale event so an older dimension never overwrites the settled viewport.
+            guard.wallpaper_gen.fetch_add(1, Ordering::SeqCst);
             guard.sync_theme_and_wallpaper();
         }
     }
 
-    fn on_output_logical_size(&mut self, _logical_w: u32, logical_h: u32) {
+    fn on_output_logical_size(&mut self, logical_w: u32, logical_h: u32) {
         if let Ok(mut guard) = self.state.lock() {
             guard.inbox.set_output_logical_height(logical_h);
+            guard.launcher.set_output_logical_size(logical_w, logical_h);
+        }
+    }
+
+    fn on_surface_scale(&mut self, surface: &SurfaceId, scale: f32) {
+        if matches!(surface, SurfaceId::Bar | SurfaceId::Launcher)
+            && let Ok(mut guard) = self.state.lock()
+        {
+            let comp = guard.compositor.snapshot();
+            guard.launcher.set_scale(scale, &comp);
         }
     }
 
@@ -806,6 +870,16 @@ impl ShellApp for DaemonShellApp {
         changed |= guard.osd.tick(motion, now);
         changed |= guard.notify.tick(motion, now);
         changed |= guard.launcher.tick(motion, now);
+        changed |= guard.dashboard.tick(motion, now);
+        if guard.dashboard.is_open() {
+            guard.media.advance_shared_fft(&sys.media, now);
+            if !guard.control.is_open_or_entering()
+                && guard.control.telemetry_deadline_ms(now) <= 55
+            {
+                guard.control.sample_telemetry_now(now);
+                changed = true;
+            }
+        }
         changed |= guard.control.tick(motion, now);
         changed |= guard.media.tick(&sys.media, motion, now);
         changed |= guard.tray.tick(motion, now);
@@ -830,6 +904,14 @@ impl ShellApp for DaemonShellApp {
             out.push(spec);
         }
         if let Some(spec) = guard.launcher.overlay_spec(&guard.config, motion, now) {
+            out.push(spec);
+        }
+        if let Some(spec) = guard.dashboard.overlay_spec(
+            &guard.config,
+            sys.media.status == PlaybackStatus::Playing,
+            motion,
+            now,
+        ) {
             out.push(spec);
         }
         if let Some(spec) = guard.control.overlay_spec(&guard.config, motion, now) {
@@ -884,9 +966,37 @@ impl ShellApp for DaemonShellApp {
             SurfaceId::Launcher => Some(guard.launcher.build_element(
                 &guard.config,
                 &guard.tokens,
+                motion,
                 logical_w,
                 logical_h,
+                now,
             )),
+            SurfaceId::Dashboard => {
+                let comp = guard.compositor.snapshot();
+                let album_tokens = guard
+                    .media
+                    .album_tokens(guard.config.theme.polarity, &guard.tokens);
+                let (fft_levels, fft_peaks) = guard.media.fft_levels_and_peaks(&sys.media, now);
+                let agenda = guard.inbox.today_agenda();
+                let ctx = DashboardContext {
+                    config: &guard.config,
+                    tokens: &guard.tokens,
+                    album_tokens,
+                    album_art: guard.media.album_art_rgba(),
+                    fft_levels,
+                    fft_peaks,
+                    seek_frac: guard.media.seek_fraction(&sys.media),
+                    comp: &comp,
+                    sys: &sys,
+                    telemetry: guard.control.telemetry(),
+                    weather: guard.inbox.weather_data(),
+                    agenda: &agenda,
+                    dnd_enabled: guard.control.dnd_enabled,
+                    performance_mode: guard.control.performance_mode,
+                    unread_count: guard.notify.active_count() + guard.inbox.history_count(),
+                };
+                Some(guard.dashboard.build_element(&ctx, logical_w, logical_h))
+            }
             SurfaceId::Control => Some(guard.control.build_element(
                 &guard.config,
                 &guard.tokens,
@@ -934,6 +1044,10 @@ impl ShellApp for DaemonShellApp {
             guard.osd.next_deadline_ms(now),
             guard.notify.next_deadline_ms(now),
             guard.control.next_deadline_ms(now),
+            guard
+                .dashboard
+                .is_open()
+                .then(|| guard.control.telemetry_deadline_ms(now)),
         ];
         candidates.into_iter().flatten().min()
     }
@@ -955,6 +1069,9 @@ impl ShellApp for DaemonShellApp {
                         _ => None,
                     };
                     return guard.notify.set_hovered_card(hovered_id, now);
+                }
+                if surface == SurfaceId::Dashboard {
+                    return guard.dashboard.set_hovered_widget(widget.as_ref());
                 }
                 false
             }
@@ -1150,11 +1267,69 @@ impl ShellApp for DaemonShellApp {
                     guard.sync_mapped_flags();
                     changed
                 }
-                WidgetId::LauncherTab(tab_idx) => guard.launcher.set_tab(tab_idx),
-                WidgetId::LauncherItem(idx) => {
-                    let action = guard.launcher.activate_index(idx, motion, now);
+                WidgetId::LauncherTab(tab_idx) => {
+                    let comp = guard.compositor.snapshot();
+                    guard.launcher.set_tab(tab_idx, &comp, motion, now)
+                }
+                WidgetId::LauncherPin(idx) => {
+                    let action = guard.launcher.activate_pin(idx, motion, now);
                     guard.execute_launcher_action(action);
                     guard.sync_mapped_flags();
+                    true
+                }
+                WidgetId::LauncherCalcCopy => {
+                    let action = guard.launcher.activate_calc_copy();
+                    guard.execute_launcher_action(action);
+                    true
+                }
+                WidgetId::LauncherItem(idx) => {
+                    let action = guard.launcher.activate_index(idx, false, motion, now);
+                    guard.execute_launcher_action(action);
+                    guard.sync_mapped_flags();
+                    true
+                }
+                WidgetId::DashboardDismiss => {
+                    guard.dashboard.close(motion, now);
+                    guard.sync_mapped_flags();
+                    guard.sync_helper_visibility();
+                    true
+                }
+                WidgetId::DashboardModule(_) => false,
+                WidgetId::DashboardWorkspace(idx) => {
+                    let _ = guard.compositor.focus_workspace(idx);
+                    let snap = guard.compositor.snapshot();
+                    let slots = guard.config.bar.vernier_slots;
+                    guard
+                        .w4_motion
+                        .observe_workspaces(&snap.workspaces, slots, motion, now);
+                    guard.dashboard.close(motion, now);
+                    guard.sync_mapped_flags();
+                    guard.sync_helper_visibility();
+                    true
+                }
+                WidgetId::DashboardToggle(tid) => match tid {
+                    0 => {
+                        let cur = guard.sys_bus.snapshot().network.wifi_enabled;
+                        guard.sys_bus.send(SysCommand::SetWifiEnabled(!cur));
+                        true
+                    }
+                    1 => {
+                        guard.execute_launcher_action(LauncherAction::TogglePolarity);
+                        true
+                    }
+                    2 => {
+                        guard.control.dnd_enabled = !guard.control.dnd_enabled;
+                        true
+                    }
+                    3 => {
+                        guard.control.performance_mode = !guard.control.performance_mode;
+                        true
+                    }
+                    _ => false,
+                },
+                WidgetId::DashboardOpenCalendar => {
+                    guard.dashboard.close(motion, now);
+                    let _ = guard.toggle_surface("inbox");
                     true
                 }
                 _ => false,
@@ -1221,32 +1396,50 @@ impl ShellApp for DaemonShellApp {
                 target: _,
                 delta_y,
             } => guard.inbox.scroll_feed(delta_y, motion, now),
+            ShellInteraction::Scroll {
+                surface: SurfaceId::Launcher,
+                target: _,
+                delta_y,
+            } => guard.launcher.scroll_list(delta_y),
             _ => false,
         }
     }
 
     fn on_key(&mut self, surface: &SurfaceId, event: ShellKeyEvent) -> bool {
-        if *surface != SurfaceId::Launcher {
-            return false;
-        }
         let now = Instant::now();
         let Ok(mut guard) = self.state.lock() else {
             return false;
         };
         let motion = guard.motion_spec();
-        let (changed, action) = guard.launcher.on_key(event, motion, now);
-        if let Some(act) = action {
-            guard.execute_launcher_action(act);
+        match surface {
+            SurfaceId::Launcher => {
+                let comp = guard.compositor.snapshot();
+                let (changed, action) = guard.launcher.on_key(event, &comp, motion, now);
+                if let Some(act) = action {
+                    guard.execute_launcher_action(act);
+                }
+                guard.sync_mapped_flags();
+                changed
+            }
+            SurfaceId::Dashboard => {
+                let (changed, toggle_play) = guard.dashboard.on_key(event, motion, now);
+                if toggle_play {
+                    guard.sys_bus.send(SysCommand::MediaPlayPause);
+                }
+                guard.sync_mapped_flags();
+                guard.sync_helper_visibility();
+                changed
+            }
+            _ => false,
         }
-        guard.sync_mapped_flags();
-        changed
     }
 
     fn on_ime_done(&mut self, pending: PendingImeUpdate) -> bool {
         let Ok(mut guard) = self.state.lock() else {
             return false;
         };
-        guard.launcher.on_ime_done(pending)
+        let comp = guard.compositor.snapshot();
+        guard.launcher.on_ime_done(pending, &comp)
     }
 
     fn on_tick_or_wake(&mut self) -> bool {
@@ -1941,6 +2134,7 @@ fn main() {
         osd: OsdController::default(),
         notify: NotifyController::default(),
         launcher: LauncherController::default(),
+        dashboard: DashboardController::default(),
         control: ControlController::default(),
         media: MediaController::default(),
         tray: TrayController::default(),
@@ -2166,6 +2360,7 @@ mod v2_phase1_snapshots {
         let comp = CompositorSnapshot {
             backend_name: "niri".into(),
             workspaces: sample_workspaces(),
+            windows: Vec::new(),
             focused_window_app_id: Some("zed".into()),
             focused_window_title: Some("crates/sigv-daemon/src/bar.rs".into()),
         };
@@ -2339,7 +2534,7 @@ mod v2_phase1_snapshots {
                 .gap(18.0)
                 .children([
                     ctrl.build_element(&cfg, tok, &sys_play, 396.0, 496.0),
-                    media.build_element(&cfg, alb, &sys_play.media, 388.0, 468.0, settled),
+                    media.build_element(&cfg, alb, &sys_play.media, 388.0, 624.0, settled),
                     right_stack,
                 ]);
 
@@ -2368,6 +2563,706 @@ mod v2_phase1_snapshots {
                 .expect("render popovers png");
             assert_eq!((pw, ph), (1890, 1020));
             assert!(out_path.exists());
+        }
+    }
+}
+
+#[cfg(test)]
+mod v2_phase2_snapshots {
+    use std::path::PathBuf;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    use sigv_chroma::{ChromaPolarity, ChromaScheme, Rgba8, static_preset};
+    use sigv_config::{Material, Polarity, SigvConfig};
+    use sigv_ipc::{CompositorBackend, MockCompositorBackend};
+    use sigv_motion::MotionSpec;
+    use sigv_render::atlas::FontRole;
+    use sigv_render::gpu::GpuError;
+    use sigv_render::layout::{Concept3Snap, SceneInteraction, WidgetId, col, row, text};
+    use sigv_render::snapshot::{OffscreenRenderer, SnapshotError};
+    use sigv_sys::proc_metrics::TelemetrySnapshot;
+    use sigv_sys::{PlaybackStatus, SystemSnapshot};
+
+    use crate::dashboard::{DashboardContext, DashboardController};
+    use crate::inbox::{AgendaEvent, WeatherData};
+    use crate::launcher::{LauncherController, LauncherMode};
+
+    fn synthetic_album_art(w: u32, h: u32) -> Arc<Vec<u8>> {
+        let mut buf = Vec::with_capacity((w * h * 4) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                let fx = x as f32 / w as f32;
+                let fy = y as f32 / h as f32;
+                let diag = ((fx * 0.75 + fy * 0.55) * std::f32::consts::TAU).sin() * 0.5 + 0.5;
+                let r = (24.0 + fx * 155.0 + diag * 38.0).clamp(0.0, 255.0) as u8;
+                let g = (32.0 + fy * 112.0 + (1.0 - diag) * 44.0).clamp(0.0, 255.0) as u8;
+                let b = (62.0 + (1.0 - fx) * 145.0 + diag * 32.0).clamp(0.0, 255.0) as u8;
+                buf.extend_from_slice(&[r, g, b, 255]);
+            }
+        }
+        Arc::new(buf)
+    }
+
+    #[test]
+    fn renders_v2_phase2_launcher_and_dashboard_pngs() {
+        let mut renderer = match OffscreenRenderer::new() {
+            Ok(r) => r,
+            Err(SnapshotError::Gpu(GpuError::NoAdapter)) => {
+                eprintln!("[sigv-daemon] skipping Phase 2 PNG snapshot test (no GPU adapter)");
+                return;
+            }
+            Err(err) => panic!("unexpected OffscreenRenderer init error: {err}"),
+        };
+
+        let preset = static_preset(ChromaScheme::Obsidian);
+        let alb_preset = static_preset(ChromaScheme::Industrial);
+        let comp = MockCompositorBackend::default().snapshot();
+        let motion = MotionSpec::default();
+        let now = Instant::now();
+        let settled = now + Duration::from_millis(300);
+
+        // 1. Launcher v2 2x2 Showcase (Apps Empty, Apps Filtered, Commands, Calculator)
+        let mut lc_empty = LauncherController::default();
+        lc_empty.set_scale(1.25, &comp);
+        lc_empty.open(&comp, motion, now);
+        lc_empty.tick(motion, settled);
+
+        let mut lc_filter = LauncherController::default();
+        lc_filter.set_scale(1.25, &comp);
+        lc_filter.open(&comp, motion, now);
+        lc_filter.set_test_state(LauncherMode::Apps, "zed", &comp);
+
+        let mut lc_cmds = LauncherController::default();
+        lc_cmds.open(&comp, motion, now);
+        lc_cmds.set_test_state(LauncherMode::Commands, "", &comp);
+        lc_cmds.select_test_index(6);
+
+        let mut lc_calc_demo = LauncherController::default();
+        lc_calc_demo.open(&comp, motion, now);
+        lc_calc_demo.set_test_state(LauncherMode::Calculator, "", &comp);
+
+        let mut lc_calc_active = LauncherController::default();
+        lc_calc_active.open(&comp, motion, now);
+        lc_calc_active.set_test_state(LauncherMode::Calculator, "1920 / 16 * 9", &comp);
+
+        for (pol, cpol, bg, out_name) in [
+            (
+                Polarity::Dark,
+                ChromaPolarity::Dark,
+                Rgba8::rgb(14, 18, 25),
+                "sigv-v2-phase2-launcher-dark.png",
+            ),
+            (
+                Polarity::Light,
+                ChromaPolarity::Light,
+                Rgba8::rgb(218, 224, 232),
+                "sigv-v2-phase2-launcher-light.png",
+            ),
+        ] {
+            let mut cfg = SigvConfig::default();
+            cfg.theme.polarity = pol;
+            cfg.theme.material = Material::Matte;
+            let tok = preset.for_polarity(cpol);
+            let lbl = tok.text_muted;
+            let lc_calc = if pol == Polarity::Dark {
+                &lc_calc_demo
+            } else {
+                &lc_calc_active
+            };
+
+            let sheet = col()
+                .w(1396.0)
+                .h(956.0)
+                .p(20.0)
+                .gap(20.0)
+                .children([
+                    row().gap(24.0).children([
+                        col().gap(6.0).children([
+                            text(
+                                "01 // APPS (/) EMPTY STATE · 4-COL PINS + CAPPED 3 NIRI ROWS + +5PX ECHO",
+                                FontRole::Mono,
+                                10.0,
+                                lbl,
+                            ),
+                            lc_empty.build_element(&cfg, tok, motion, 666.0, 436.0, settled),
+                        ]),
+                        col().gap(6.0).children([
+                            text(
+                                "02 // APPS (/) FILTERED 'ZED' · 0MS STAGGER + FLUSH 2PX SIGNAL BLADE",
+                                FontRole::Mono,
+                                10.0,
+                                lbl,
+                            ),
+                            lc_filter.build_element(&cfg, tok, motion, 666.0, 436.0, settled),
+                        ]),
+                    ]),
+                    row().gap(24.0).children([
+                        col().gap(6.0).children([
+                            text(
+                                "03 // COMMANDS (>) · NIRI IPC & SIGV V2 ACTIONS + KEYCAPS",
+                                FontRole::Mono,
+                                10.0,
+                                lbl,
+                            ),
+                            lc_cmds.build_element(&cfg, tok, motion, 666.0, 436.0, settled),
+                        ]),
+                        col().gap(6.0).children([
+                            text(
+                                "04 // CALCULATOR (=) · 16X16 DOT GRID + 56PX EDITORIAL SERIF",
+                                FontRole::Mono,
+                                10.0,
+                                lbl,
+                            ),
+                            lc_calc.build_element(&cfg, tok, motion, 666.0, 436.0, settled),
+                        ]),
+                    ]),
+                ]);
+
+            let hov_wid = if pol == Polarity::Dark {
+                WidgetId::LauncherTab(1)
+            } else {
+                WidgetId::LauncherPin(1)
+            };
+            let press_copy = WidgetId::LauncherCalcCopy;
+            let inter = SceneInteraction {
+                hovered: Some(&hov_wid),
+                hover_t: 1.0,
+                pressed: Some(&press_copy),
+                snap: Some(Concept3Snap {
+                    widget: &press_copy,
+                    snap_t: 0.75,
+                    flash_t: 0.55,
+                    held: true,
+                }),
+                accent: tok.sig_vivid,
+                text_primary: tok.text_primary,
+                on_vivid: tok.on_vivid,
+                dark: pol == Polarity::Dark,
+                zero_motion: false,
+            };
+
+            let out_path = PathBuf::from("/tmp").join(out_name);
+            let (pw, ph) = renderer
+                .render_element_to_png(sheet, 1396, 956, 1.25, bg, inter, &out_path)
+                .expect("render launcher v2 png");
+            assert!(pw > 1000 && ph > 800);
+            assert!(out_path.exists());
+        }
+
+        // 2. Spatial Dashboard Showcase (Dark 1440x860, Light 1440x860, Compact 1280x800)
+        let mut sys = SystemSnapshot::default();
+        sys.network.wifi_enabled = true;
+        sys.network.label = "Atlas 5G".into();
+        sys.battery.percentage = 88.0;
+        sys.media.title = "AerAir — Boundless".into();
+        sys.media.artist = "Motion Study".into();
+        sys.media.album = "2026".into();
+        sys.media.status = PlaybackStatus::Playing;
+        sys.media.length_us = 228_000_000;
+        sys.media.position_us = 134_000_000;
+
+        let telemetry = TelemetrySnapshot {
+            cpu_pct: 22.0,
+            cpu_history: vec![
+                14.0, 18.0, 22.0, 19.0, 26.0, 31.0, 24.0, 18.0, 16.0, 20.0, 28.0, 35.0, 29.0,
+                22.0, 18.0, 15.0, 19.0, 24.0, 21.0, 17.0, 16.0, 19.0, 24.0, 22.0,
+            ],
+            mem_used_gb: 7.1,
+            mem_cached_gb: 3.4,
+            mem_total_gb: 16.0,
+            mem_used_pct: 44.4,
+            mem_cached_pct: 21.2,
+            load_avg_1m: 0.48,
+        };
+
+        let mut fft_levels = [0.0_f32; 32];
+        let mut fft_peaks = [0.0_f32; 32];
+        for i in 0..32 {
+            let env = (1.0 - (i as f32) / 35.0).powf(0.65);
+            let wave = 0.55 + 0.45 * ((i as f32) * 0.62 + 1.1).sin();
+            fft_levels[i] = (env * wave * 0.92).clamp(0.12, 0.94);
+            fft_peaks[i] = (fft_levels[i] + 0.08).min(0.96);
+        }
+
+        let agenda = vec![
+            AgendaEvent {
+                id: "1".into(),
+                date: String::new(),
+                time: "09:30".into(),
+                title: "Niri IPC Vernier Audit".into(),
+                accent: "muted".into(),
+            },
+            AgendaEvent {
+                id: "2".into(),
+                date: String::new(),
+                time: "14:00".into(),
+                title: "SIGV v2 Macro Surface Review".into(),
+                accent: "vivid".into(),
+            },
+            AgendaEvent {
+                id: "3".into(),
+                date: String::new(),
+                time: "19:00".into(),
+                title: "wgpu Quad Pipeline Profiling".into(),
+                accent: "muted".into(),
+            },
+        ];
+
+        let art = synthetic_album_art(160, 160);
+        let mut dash = DashboardController::default();
+        dash.open(motion, now);
+        dash.tick(motion, settled);
+        dash.set_hovered_module(Some(1));
+
+        for (pol, cpol, mat, w, h, bg, out_name) in [
+            (
+                Polarity::Dark,
+                ChromaPolarity::Dark,
+                Material::Blur,
+                1440_u32,
+                860_u32,
+                Rgba8::rgb(26, 36, 52),
+                "sigv-v2-phase2-dashboard-dark.png",
+            ),
+            (
+                Polarity::Light,
+                ChromaPolarity::Light,
+                Material::Matte,
+                1440_u32,
+                860_u32,
+                Rgba8::rgb(220, 226, 234),
+                "sigv-v2-phase2-dashboard-light.png",
+            ),
+            (
+                Polarity::Dark,
+                ChromaPolarity::Dark,
+                Material::Matte,
+                1280_u32,
+                800_u32,
+                Rgba8::rgb(14, 18, 25),
+                "sigv-v2-phase2-dashboard-1280.png",
+            ),
+        ] {
+            let mut cfg = SigvConfig::default();
+            cfg.theme.polarity = pol;
+            cfg.theme.material = mat;
+            let tok = preset.for_polarity(cpol);
+            let alb = alb_preset.for_polarity(cpol);
+
+            let ctx = DashboardContext {
+                config: &cfg,
+                tokens: tok,
+                album_tokens: alb,
+                album_art: Some(("test-dash-art".into(), 160, 160, Arc::clone(&art))),
+                fft_levels,
+                fft_peaks,
+                seek_frac: 0.62,
+                comp: &comp,
+                sys: &sys,
+                telemetry: &telemetry,
+                weather: WeatherData::default(),
+                agenda: &agenda,
+                dnd_enabled: false,
+                performance_mode: false,
+                unread_count: 2,
+            };
+
+            let el = dash.build_element(&ctx, w as f32, h as f32);
+            let hov_ws = WidgetId::DashboardWorkspace(2);
+            let press_play = WidgetId::MediaTransport(1);
+            let inter = SceneInteraction {
+                hovered: Some(&hov_ws),
+                hover_t: 1.0,
+                pressed: Some(&press_play),
+                snap: Some(Concept3Snap {
+                    widget: &press_play,
+                    snap_t: 0.80,
+                    flash_t: 0.55,
+                    held: true,
+                }),
+                accent: tok.sig_vivid,
+                text_primary: tok.text_primary,
+                on_vivid: tok.on_vivid,
+                dark: pol == Polarity::Dark,
+                zero_motion: false,
+            };
+
+            let out_path = PathBuf::from("/tmp").join(out_name);
+            let (pw, ph) = renderer
+                .render_element_to_png(el, w, h, 1.25, bg, inter, &out_path)
+                .expect("render dashboard png");
+            assert!(pw >= w && ph >= h);
+            assert!(out_path.exists());
+        }
+    }
+
+    #[test]
+    fn fractional_scale_120_and_125_audit_renders_and_validates_all_surfaces() {
+        use std::collections::BTreeSet;
+
+        use sigv_config::BarForm;
+        use sigv_render::atlas::TextAndAtlasEngine;
+        use sigv_render::layout::{PaintCmd, compute_scene};
+        use sigv_sys::TrayItem;
+        use sigv_sys::notifications::{IncomingNotification, NotifyUrgency};
+
+        use crate::bar::{W4MotionState, build_sigv_bar};
+        use crate::control::ControlController;
+        use crate::inbox::InboxController;
+        use crate::media::MediaController;
+        use crate::notify::NotifyController;
+        use crate::osd::{OsdController, OsdKind};
+        use crate::tray::TrayController;
+
+        // 1. Verify ShapeCacheKey isolates colliding `font_size * scale` pairs (10@1.2 == 12@1.0, 12@1.25 == 15@1.0).
+        let mut text_engine = TextAndAtlasEngine::new();
+        let (w_12_at_10, _, _) = text_engine.shape_text("SIGV // DASHBOARD", FontRole::Mono, 12.0, 15.0, None, 1.0);
+        let (w_10_at_12, _, _) = text_engine.shape_text("SIGV // DASHBOARD", FontRole::Mono, 10.0, 12.5, None, 1.2);
+        assert!(
+            w_10_at_12 < w_12_at_10,
+            "10pt@1.2 logical width ({w_10_at_12}) must be smaller than 12pt@1.0 ({w_12_at_10})"
+        );
+        let (w_15_at_10, _, _) = text_engine.shape_text("COMMANDS", FontRole::Mono, 15.0, 18.0, None, 1.0);
+        let (w_12_at_125, _, _) = text_engine.shape_text("COMMANDS", FontRole::Mono, 12.0, 14.4, None, 1.25);
+        assert!(
+            w_12_at_125 < w_15_at_10,
+            "12pt@1.25 logical width ({w_12_at_125}) must be smaller than 15pt@1.0 ({w_15_at_10})"
+        );
+
+        let mut renderer = match OffscreenRenderer::new() {
+            Ok(r) => r,
+            Err(SnapshotError::Gpu(GpuError::NoAdapter)) => {
+                eprintln!("[sigv-daemon] skipping 1.2/1.25 scale PNG audit (no GPU adapter)");
+                return;
+            }
+            Err(err) => panic!("unexpected OffscreenRenderer init error: {err}"),
+        };
+
+        let preset = static_preset(ChromaScheme::Obsidian);
+        let alb_preset = static_preset(ChromaScheme::Industrial);
+        let tok = preset.for_polarity(ChromaPolarity::Dark);
+        let alb = alb_preset.for_polarity(ChromaPolarity::Dark);
+        let comp = MockCompositorBackend::default().snapshot();
+        let motion = MotionSpec::default();
+        let now = Instant::now();
+        let settled = now + Duration::from_millis(300);
+
+        let mut sys = SystemSnapshot::default();
+        sys.network.wifi_enabled = true;
+        sys.network.label = "SIGV-5G · 866M".into();
+        sys.bluetooth.powered = true;
+        sys.bluetooth.alias = "WH-1000XM5".into();
+        sys.battery.percentage = 84.0;
+        sys.media.title = "Aruarian Dance".into();
+        sys.media.artist = "Nujabes".into();
+        sys.media.album = "Samurai Champloo Music Record: Departure".into();
+        sys.media.status = PlaybackStatus::Playing;
+        sys.media.length_us = 250_000_000;
+        sys.media.position_us = 42_000_000;
+        let mock_cover = PathBuf::from("/tmp/sigv-mock-album-0.png");
+        if mock_cover.exists() {
+            sys.media.art_url = Some(format!("file://{}", mock_cover.display()));
+        }
+        sys.tray_items = vec![
+            TrayItem { id: "fcitx5".into(), label: "Fcitx5".into(), active: true },
+            TrayItem { id: "nm".into(), label: "Network".into(), active: true },
+            TrayItem { id: "clash".into(), label: "Proxy".into(), active: true },
+            TrayItem { id: "bt".into(), label: "BT".into(), active: false },
+        ];
+
+        let mut media = MediaController::default();
+        media.sync_album_art(&sys.media);
+        media.open(motion, now);
+        media.tick(&sys.media, motion, settled);
+
+        let mut ctrl = ControlController::default();
+        ctrl.open(motion, now);
+        ctrl.tick(motion, settled);
+
+        let mut inbox = InboxController::default();
+        inbox.open(motion, now);
+        inbox.archive_notification(IncomingNotification {
+            id: 1,
+            app_name: "Niri".into(),
+            summary: "Fractional Scale Check".into(),
+            body: "Verified under 1.2x (144/120) and 1.25x (150/120)".into(),
+            urgency: NotifyUrgency::Normal,
+            actions: Vec::new(),
+            expire_timeout_ms: -1,
+        });
+        inbox.tick(motion, settled);
+
+        let mut osd = OsdController::default();
+        osd.show(OsdKind::Volume, 68, false, 1400, motion, now);
+        osd.tick(motion, settled);
+
+        let mut tray = TrayController::default();
+        tray.open(motion, now);
+        tray.tick(motion, settled);
+
+        let mut notify = NotifyController::default();
+        notify.push(
+            IncomingNotification {
+                id: 2,
+                app_name: "SIGV".into(),
+                summary: "1.2x / 1.25x Fractional Audit".into(),
+                body: "Edge-snapping & 1px hairlines verified".into(),
+                urgency: NotifyUrgency::Normal,
+                actions: vec![("open".into(), "Open".into())],
+                expire_timeout_ms: 5000,
+            },
+            5000,
+            3,
+            now,
+        );
+        notify.tick(motion, settled);
+
+        let mut lc_empty = LauncherController::default();
+        lc_empty.open(&comp, motion, now);
+        lc_empty.tick(motion, settled);
+        let mut lc_cmds = LauncherController::default();
+        lc_cmds.open(&comp, motion, now);
+        lc_cmds.set_test_state(LauncherMode::Commands, "", &comp);
+        lc_cmds.select_test_index(6);
+        let mut lc_calc_demo = LauncherController::default();
+        lc_calc_demo.open(&comp, motion, now);
+        lc_calc_demo.set_test_state(LauncherMode::Calculator, "", &comp);
+        let mut lc_calc_act = LauncherController::default();
+        lc_calc_act.open(&comp, motion, now);
+        lc_calc_act.set_test_state(LauncherMode::Calculator, "1920 / 16 * 9", &comp);
+
+        let telemetry = TelemetrySnapshot {
+            cpu_pct: 18.0,
+            cpu_history: vec![
+                12.0, 15.0, 18.0, 22.0, 28.0, 24.0, 19.0, 16.0, 14.0, 21.0, 26.0, 31.0, 25.0,
+                18.0, 14.0, 16.0, 20.0, 22.0, 19.0, 15.0, 17.0, 21.0, 24.0, 18.0,
+            ],
+            mem_used_gb: 11.4,
+            mem_cached_gb: 8.2,
+            mem_total_gb: 31.1,
+            mem_used_pct: 36.7,
+            mem_cached_pct: 26.4,
+            load_avg_1m: 0.92,
+        };
+        let agenda = vec![
+            AgendaEvent {
+                id: "1".into(),
+                date: String::new(),
+                time: "14:00".into(),
+                title: "Fractional Scaling Review".into(),
+                accent: "vivid".into(),
+            },
+            AgendaEvent {
+                id: "2".into(),
+                date: String::new(),
+                time: "17:30".into(),
+                title: "Phase 3 Widget & Lock Prep".into(),
+                accent: "muted".into(),
+            },
+        ];
+        let mut fft_levels = [0.0_f32; 32];
+        let mut fft_peaks = [0.0_f32; 32];
+        for i in 0..32 {
+            fft_levels[i] = (0.18 + 0.65 * ((i as f32) * 0.45 + 0.4).sin().abs()).min(0.92);
+            fft_peaks[i] = (fft_levels[i] + 0.08).min(0.96);
+        }
+        let mut dash = DashboardController::default();
+        dash.open(motion, now);
+        dash.tick(motion, settled);
+        dash.set_hovered_module(Some(1));
+        let w4 = W4MotionState::default();
+        let bg = Rgba8::rgb(14, 18, 25);
+
+        for (tag, frac_120, screen_w, screen_h) in [
+            ("120", 144_u32, 1600_u32, 900_u32),  // 1920x1080 @ 1.2x
+            ("125", 150_u32, 1536_u32, 864_u32),  // 1920x1080 @ 1.25x
+        ] {
+            let scale = frac_120 as f32 / 120.0;
+            let mut cfg = SigvConfig::default();
+            cfg.theme.polarity = Polarity::Dark;
+            cfg.theme.material = Material::Matte;
+
+            // Geometric invariant A: sigv-media album cover is strictly 1:1 square in physical pixels.
+            let media_el = media.build_element(&cfg, tok, &sys.media, 388.0, 624.0, settled);
+            let media_scene = compute_scene(media_el, Some(388.0), Some(624.0), scale, None, &mut text_engine);
+            let cover_rects: Vec<_> = media_scene
+                .commands
+                .iter()
+                .filter_map(|c| match c {
+                    PaintCmd::RgbaImage { rect, key, .. } if key.starts_with("album:") => Some(*rect),
+                    _ => None,
+                })
+                .collect();
+            for r in &cover_rects {
+                assert_eq!(
+                    r.w, r.h,
+                    "sigv-media cover must be strictly square at scale {scale}: got {}x{}",
+                    r.w, r.h
+                );
+            }
+
+            // Geometric invariant B: sigv-launcher +5px ghost wireframe stays inside physical swapchain,
+            // and app icons rasterize natively at exact 1:1 target physical pixels (`26` @ 1.2x, `28` @ 1.25x).
+            lc_empty.set_scale(scale, &comp);
+            let expected_icon_px = (22.0 * scale).round() as u32;
+            let lc_el = lc_empty.build_element(&cfg, tok, motion, 666.0, 436.0, settled);
+            let lc_scene = compute_scene(lc_el, Some(666.0), Some(436.0), scale, None, &mut text_engine);
+            let lc_pw = (666.0 * scale).round() as i32;
+            let lc_ph = (436.0 * scale).round() as i32;
+            for cmd in &lc_scene.commands {
+                match cmd {
+                    PaintCmd::SolidQuad { rect, .. } => {
+                        assert!(
+                            rect.x >= 0 && rect.y >= 0 && rect.x + rect.w <= lc_pw && rect.y + rect.h <= lc_ph,
+                            "launcher quad out of bounds at scale {scale}: {:?} vs {}x{}",
+                            rect,
+                            lc_pw,
+                            lc_ph
+                        );
+                    }
+                    PaintCmd::RgbaImage { width, height, key, .. } if key.starts_with("app-icon:") => {
+                        assert_eq!(
+                            (*width, *height),
+                            (expected_icon_px, expected_icon_px),
+                            "launcher app icon must rasterize at exact physical {expected_icon_px}px for scale {scale}"
+                        );
+                    }
+                    _ => {}
+                }
+            }
+
+            let inter = SceneInteraction {
+                hovered: None,
+                hover_t: 0.0,
+                pressed: None,
+                snap: None,
+                accent: tok.sig_vivid,
+                text_primary: tok.text_primary,
+                on_vivid: tok.on_vivid,
+                dark: true,
+                zero_motion: false,
+            };
+
+            // Snapshot 1: Floating Bars (Form A + Form B Pure + Form B Bridge) at exact 1080p logical width
+            let bar_w = (screen_w - 28) as f32;
+            let mut cfg_b = cfg.clone();
+            cfg_b.bar.form = BarForm::TriIsland;
+            let mut cfg_b_br = cfg_b.clone();
+            cfg_b_br.bar.tri_bridge = true;
+            let mut mapped_ctrl = BTreeSet::new();
+            mapped_ctrl.insert("sigv-control".to_string());
+            let bars_sheet = col()
+                .w(bar_w + 32.0)
+                .h(190.0)
+                .p(16.0)
+                .gap(16.0)
+                .children([
+                    build_sigv_bar(&cfg, tok, alb, &comp, &sys, 68, false, &mapped_ctrl, &w4, motion, 2, bar_w, 38.0, settled),
+                    build_sigv_bar(&cfg_b, tok, alb, &comp, &sys, 68, false, &BTreeSet::new(), &w4, motion, 2, bar_w, 38.0, settled),
+                    build_sigv_bar(&cfg_b_br, tok, alb, &comp, &sys, 68, false, &BTreeSet::new(), &w4, motion, 0, bar_w, 38.0, settled),
+                ]);
+            renderer
+                .render_element_to_png(
+                    bars_sheet,
+                    screen_w - 28 + 32,
+                    190,
+                    scale,
+                    bg,
+                    inter,
+                    &PathBuf::from(format!("/tmp/sigv-scale-{tag}-bars.png")),
+                )
+                .expect("render scale bars");
+
+            // Snapshot 2: Launcher 2x2 (Apps Empty, Commands Scrolled, Calc Demo Gray, Calc Active Vivid)
+            let launcher_sheet = col()
+                .w(1380.0)
+                .h(920.0)
+                .p(16.0)
+                .gap(16.0)
+                .children([
+                    row().gap(16.0).children([
+                        lc_empty.build_element(&cfg, tok, motion, 666.0, 436.0, settled),
+                        lc_cmds.build_element(&cfg, tok, motion, 666.0, 436.0, settled),
+                    ]),
+                    row().gap(16.0).children([
+                        lc_calc_demo.build_element(&cfg, tok, motion, 666.0, 436.0, settled),
+                        lc_calc_act.build_element(&cfg, tok, motion, 666.0, 436.0, settled),
+                    ]),
+                ]);
+            renderer
+                .render_element_to_png(
+                    launcher_sheet,
+                    1380,
+                    920,
+                    scale,
+                    bg,
+                    inter,
+                    &PathBuf::from(format!("/tmp/sigv-scale-{tag}-launcher.png")),
+                )
+                .expect("render scale launcher");
+
+            // Snapshot 3: Full-Screen Spatial Dashboard at exact 1920x1080 physical (1600x900@1.2 / 1536x864@1.25)
+            let dash_ctx = DashboardContext {
+                config: &cfg,
+                tokens: tok,
+                album_tokens: media.album_tokens(Polarity::Dark, alb),
+                album_art: media
+                    .album_art_rgba()
+                    .or_else(|| Some(("syn-sq".into(), 160, 160, synthetic_album_art(160, 160)))),
+                fft_levels,
+                fft_peaks,
+                seek_frac: 0.42,
+                comp: &comp,
+                sys: &sys,
+                telemetry: &telemetry,
+                weather: WeatherData::default(),
+                agenda: &agenda,
+                dnd_enabled: false,
+                performance_mode: false,
+                unread_count: 2,
+            };
+            let (dpw, dph) = renderer
+                .render_element_to_png(
+                    dash.build_element(&dash_ctx, screen_w as f32, screen_h as f32),
+                    screen_w,
+                    screen_h,
+                    scale,
+                    bg,
+                    inter,
+                    &PathBuf::from(format!("/tmp/sigv-scale-{tag}-dashboard.png")),
+                )
+                .expect("render scale dashboard");
+            assert_eq!((dpw, dph), (1920, 1080));
+
+            // Snapshot 4: All 6 Popovers (with real 388x388 square sigv-media cover)
+            let right_stack = col().w(392.0).gap(14.0).children([
+                osd.build_element(&cfg, tok, motion, 296.0, 48.0, settled),
+                tray.build_element(&cfg, tok, &sys.tray_items, 200.0, 46.0),
+                notify.build_element(&cfg, tok, motion, 344.0, 108.0, settled),
+                inbox.build_element(&cfg, tok, motion, 392.0, 420.0, settled),
+            ]);
+            let pop_sheet = row()
+                .w(1252.0)
+                .h(688.0)
+                .p(16.0)
+                .gap(16.0)
+                .children([
+                    ctrl.build_element(&cfg, tok, &sys, 396.0, 496.0),
+                    media.build_element(&cfg, tok, &sys.media, 388.0, 624.0, settled),
+                    right_stack,
+                ]);
+            renderer
+                .render_element_to_png(
+                    pop_sheet,
+                    1252,
+                    688,
+                    scale,
+                    bg,
+                    inter,
+                    &PathBuf::from(format!("/tmp/sigv-scale-{tag}-popovers.png")),
+                )
+                .expect("render scale popovers");
         }
     }
 }

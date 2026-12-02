@@ -3,6 +3,7 @@
 
 pub mod atlas;
 pub mod gpu;
+pub mod icons;
 pub mod kit;
 pub mod layout;
 pub mod snapshot;
@@ -141,7 +142,7 @@ mod tests {
 
     #[test]
     fn edge_snapping_eliminates_hairline_gaps_at_fractional_scales() {
-        for scale in [1.0_f32, 1.25, 1.5, 1.75, 2.0] {
+        for scale in [1.0_f32, 1.2, 1.25, 1.5, 1.75, 2.0] {
             let left = LogicalRect::new(10.0, 0.0, 33.33, 38.0).snap_physical(scale);
             let right = LogicalRect::new(43.33, 0.0, 33.33, 38.0).snap_physical(scale);
             assert_eq!(left.x + left.w, right.x, "gap detected at scale {scale}");

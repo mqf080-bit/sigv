@@ -1,39 +1,54 @@
-//! `sigv-launcher` — 640px Two-Line Command Deck (`SURFACES.md §1.6`).
+//! `sigv-launcher` v2.0 — 660px Editorial Command Deck (`SURFACES_V2.md §6`).
 //!
 //! Features:
-//! - 4 Pivot modes (`Apps`, `Commands`, `Calculator`, `Files`) via `Tab` or `>` / `=` prefix
-//! - Native Fcitx5 Chinese IME (`zwp_text_input_v3` preedit underline + caret cursor rect)
-//! - Non-blinking static `2px sig-vivid` Signal Blade caret (strict Zero-Idle!)
-//! - `.desktop` scanner indexing English + `Name[zh_CN]` + `Exec` + `Keywords`
-//! - Safe recursive-descent arithmetic calculator (zero shell eval)
+//! - 660px architectural command deck inside a 666px surface with `+5px, +5px` `1px --v-48`
+//!   passive ghost wireframe echo, exact `660px` blur/input rects, `5x5px` diagonal corner
+//!   brackets, `3.2%/2.72%` mineral film grain, and top-right `7px +` crosshair
+//! - 4 Pivot modes (`Apps /`, `Commands >`, `Calculator =`, `Files ~`) via `Tab` (with 160ms
+//!   Signal Blade underline glide) or prefix auto-switch
+//! - Empty `Apps (/)` state: 4-col hairline Pinned Quick Launch (`Concept 03` snap) + capped 3
+//!   active Niri rows (`WS XX · RUNNING`, zero half-row clipping)
+//! - `Calculator (=)`: `16x16px` blueprint dot grid + monumental `56px` `Editorial Serif` result
+//!   in `--v` + `HEX` / `BIN` + `↵ COPY` (`wl-copy`)
+//! - 100% preservation of native Fcitx5 Chinese IME (`zwp_text_input_v3` preedit underline +
+//!   caret cursor rect), static non-blinking `2px` Signal Blade caret, and `.desktop` indexing
 
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::sync::Arc;
 use std::time::Instant;
 
-use sigv_chroma::{ChromaMaterial, ChromaScheme, PolarityTokens, Rgba8};
-use sigv_config::{Material, Polarity, SigvConfig};
+use sigv_chroma::PolarityTokens;
+use sigv_config::{Material, SigvConfig};
+use sigv_ipc::CompositorSnapshot;
 use sigv_motion::MotionSpec;
-use sigv_render::SurfaceId;
-use sigv_render::atlas::FontRole;
+use sigv_render::atlas::{DisplayFontPreset, FontRole};
+use sigv_render::icons::{DesktopIconCache, RasterIcon};
+use sigv_render::kit::{
+    apply_surface_chrome, crosshair_7px, push_dot_grid_16, push_offset_wireframe, reg_triad,
+};
 use sigv_render::layout::{
-    Element, WidgetId, blade_h, blade_v, col, row, spacer, square, svg_icon, text,
+    Element, PaintCmd, WidgetId, blade_h, blade_v, col, rgba_image, row, spacer, square, text,
+    text_lh,
 };
 use sigv_render::text_input::{PendingImeUpdate, TextInputState};
+use sigv_render::tokens::{V2Metrics, V2Tokens};
 use sigv_render::wayland::{
     CurtainEdge, LogicalMotionTransform, OverlayAnchor, OverlayLayer, OverlaySpec, ShellKeyEvent,
 };
+use sigv_render::{PhysicalRect, SurfaceId, snap_hairline_px};
 
-const LAUNCHER_W: u32 = 640;
-/// Fixed launcher height across all 4 tabs so the top pivot/input header stays locked on screen
-/// and switching tabs or typing never triggers a Wayland/wgpu swapchain resize.
-const LAUNCHER_H: u32 = 468;
-
-const ICON_SEARCH_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="#ffffff" stroke-width="1.5" stroke-linecap="square" stroke-linejoin="miter">
-  <rect x="2.5" y="2.5" width="8.5" height="8.5"/>
-  <line x1="11" y1="11" x2="14" y2="14"/>
-</svg>"##;
+const LAUNCHER_DECK_W: u32 = 660;
+/// Fixed deck height across all 4 modes so switching tabs or typing never triggers a Wayland
+/// swapchain resize: `98px` header + `298px` body (exact fit for pins + 3 rows or 5 rows) + `34px` footer.
+const LAUNCHER_DECK_H: u32 = 430;
+/// Extra logical margin on right & bottom holding the `+5px, +5px` `1px` ghost wireframe echo.
+const WIRE_PAD: u32 = 6;
+const PIVOT_GLIDE_MS: f32 = 160.0;
+const CALC_DEMO_EXPR: &str = "1920 / 16 * 9";
+const LAUNCHER_ICON_LOGICAL_PX: f32 = 22.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LauncherMode {
@@ -57,41 +72,89 @@ impl LauncherMode {
 
     fn label(self) -> &'static str {
         match self {
-            Self::Apps => "Apps",
-            Self::Commands => "Commands",
-            Self::Calculator => "Calculator",
-            Self::Files => "Files",
+            Self::Apps => "APPS",
+            Self::Commands => "COMMANDS",
+            Self::Calculator => "CALCULATOR",
+            Self::Files => "FILES",
+        }
+    }
+
+    fn prefix(self) -> &'static str {
+        match self {
+            Self::Apps => "/",
+            Self::Commands => ">",
+            Self::Calculator => "=",
+            Self::Files => "~",
+        }
+    }
+
+    fn placeholder(self) -> &'static str {
+        match self {
+            Self::Apps => "Search applications, workspaces...",
+            Self::Commands => "Run Niri IPC or SIGV command...",
+            Self::Calculator => "e.g. 1920 / 16 * 9",
+            Self::Files => "Jump to config or project path...",
+        }
+    }
+
+    fn tab_width_px(self) -> f32 {
+        match self {
+            Self::Apps => 48.0,
+            Self::Commands => 74.0,
+            Self::Calculator => 86.0,
+            Self::Files => 54.0,
         }
     }
 }
 
 #[derive(Debug, Clone)]
 pub struct DesktopApp {
+    pub desktop_id: String,
     pub name: String,
     pub zh_name: Option<String>,
     pub comment: String,
     pub exec: String,
+    pub icon: Option<String>,
+    pub wm_class: Option<String>,
     pub keywords: String,
 }
 
 #[derive(Debug, Clone)]
 pub enum LauncherAction {
     SpawnDesktop(String),
+    FocusWindow(u64),
     NiriRawAction(serde_json::Value),
+    ToggleDashboard,
+    ToggleBarForm,
     TogglePolarity,
     ToggleMaterial,
     SetBarEdge(String),
     ReloadConfig,
+    CopyClipboard(String),
     None,
+}
+
+#[derive(Debug, Clone)]
+struct LauncherPin {
+    glyph: String,
+    icon: Option<RasterIcon>,
+    name: String,
+    ws_tag: Option<String>,
+    action: LauncherAction,
 }
 
 #[derive(Debug, Clone)]
 struct LauncherEntry {
     badge: String,
+    icon: Option<RasterIcon>,
+    icon_candidates: Vec<String>,
+    icon_resolved: bool,
     title: String,
     subtitle: String,
-    hint: String,
+    ws_tag: Option<String>,
+    keycap: Option<String>,
     action: LauncherAction,
+    ctrl_action: Option<LauncherAction>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -106,24 +169,49 @@ pub struct LauncherController {
     phase: LauncherPhase,
     phase_started: Instant,
     mode: LauncherMode,
+    pivot_from: f32,
+    pivot_to: f32,
+    pivot_started: Instant,
+    pivot_animating: bool,
     input: TextInputState,
     selected: usize,
+    scroll_offset: usize,
+    wheel_accum: f64,
     apps_loaded: bool,
     apps: Vec<DesktopApp>,
+    icon_cache: DesktopIconCache,
+    cached_pins: Vec<LauncherPin>,
     cached_entries: Vec<LauncherEntry>,
+    output_logical_w: u32,
+    output_logical_h: u32,
+    scale: f32,
+    last_copied: Option<String>,
 }
 
 impl Default for LauncherController {
     fn default() -> Self {
+        let now = Instant::now();
         Self {
             phase: LauncherPhase::Closed,
-            phase_started: Instant::now(),
+            phase_started: now,
             mode: LauncherMode::Apps,
+            pivot_from: 0.0,
+            pivot_to: 0.0,
+            pivot_started: now,
+            pivot_animating: false,
             input: TextInputState::new(),
             selected: 0,
+            scroll_offset: 0,
+            wheel_accum: 0.0,
             apps_loaded: false,
             apps: Vec::new(),
+            icon_cache: DesktopIconCache::new(),
+            cached_pins: Vec::new(),
             cached_entries: Vec::new(),
+            output_logical_w: 1920,
+            output_logical_h: 1080,
+            scale: 1.0,
+            last_copied: None,
         }
     }
 }
@@ -137,23 +225,63 @@ impl LauncherController {
         matches!(self.phase, LauncherPhase::Open | LauncherPhase::Entering)
     }
 
-    pub fn toggle(&mut self, motion: MotionSpec, now: Instant) {
-        if self.is_open_or_entering() {
-            self.close(motion, now);
-        } else {
-            self.open(motion, now);
+    pub fn set_output_logical_size(&mut self, w: u32, h: u32) {
+        if w >= 640 && h >= 480 {
+            self.output_logical_w = w;
+            self.output_logical_h = h;
         }
     }
 
-    pub fn open(&mut self, motion: MotionSpec, now: Instant) {
+    fn icon_raster_px(&self) -> u32 {
+        ((LAUNCHER_ICON_LOGICAL_PX * self.scale).round() as u32).clamp(16, 96)
+    }
+
+    /// Update the Wayland fractional scale factor and re-rasterize visible app icons at exact
+    /// 1:1 physical pixels (`22px` @ 1.0x, `26px` @ 1.2x, `28px` @ 1.25x, `33px` @ 1.5x).
+    pub fn set_scale(&mut self, scale: f32, comp: &CompositorSnapshot) -> bool {
+        let clamped = scale.clamp(0.5, 4.0);
+        let prev_px = self.icon_raster_px();
+        self.scale = clamped;
+        let next_px = self.icon_raster_px();
+        if next_px == prev_px {
+            return false;
+        }
+        if !self.cached_pins.is_empty() {
+            self.cached_pins = build_pinned_launch(&self.apps, comp, &mut self.icon_cache, next_px);
+        }
+        for entry in &mut self.cached_entries {
+            if !entry.icon_candidates.is_empty() {
+                entry.icon = None;
+                entry.icon_resolved = false;
+            }
+        }
+        self.ensure_visible_icons();
+        true
+    }
+
+    pub fn toggle(&mut self, comp: &CompositorSnapshot, motion: MotionSpec, now: Instant) {
+        if self.is_open_or_entering() {
+            self.close(motion, now);
+        } else {
+            self.open(comp, motion, now);
+        }
+    }
+
+    pub fn open(&mut self, comp: &CompositorSnapshot, motion: MotionSpec, now: Instant) {
         if !self.apps_loaded {
             self.apps = scan_desktop_entries();
             self.apps_loaded = true;
         }
         self.input.clear();
         self.mode = LauncherMode::Apps;
+        self.pivot_from = 0.0;
+        self.pivot_to = 0.0;
+        self.pivot_animating = false;
         self.selected = 0;
-        self.refresh_entries();
+        self.scroll_offset = 0;
+        self.wheel_accum = 0.0;
+        self.last_copied = None;
+        self.refresh_entries(comp);
         self.phase = if motion.enter_ms == 0 {
             LauncherPhase::Open
         } else {
@@ -166,6 +294,7 @@ impl LauncherController {
         if self.phase == LauncherPhase::Closed {
             return;
         }
+        self.pivot_animating = false;
         self.phase = if motion.exit_ms == 0 {
             LauncherPhase::Closed
         } else {
@@ -175,7 +304,7 @@ impl LauncherController {
     }
 
     pub fn is_animating(&self, motion: MotionSpec, now: Instant) -> bool {
-        match self.phase {
+        let phase_anim = match self.phase {
             LauncherPhase::Entering => {
                 let dur = motion.scaled_ms(motion.enter_ms);
                 now.saturating_duration_since(self.phase_started).as_secs_f32() * 1000.0 < dur
@@ -185,28 +314,46 @@ impl LauncherController {
                 now.saturating_duration_since(self.phase_started).as_secs_f32() * 1000.0 < dur
             }
             _ => false,
-        }
+        };
+        let pivot_anim = self.pivot_animating && {
+            let dur = motion.scaled_ms(PIVOT_GLIDE_MS as u32);
+            dur > 0.0
+                && now.saturating_duration_since(self.pivot_started).as_secs_f32() * 1000.0 < dur
+        };
+        phase_anim || pivot_anim
     }
 
     pub fn tick(&mut self, motion: MotionSpec, now: Instant) -> bool {
+        let mut changed = false;
         match self.phase {
             LauncherPhase::Entering => {
                 let dur = motion.scaled_ms(motion.enter_ms);
                 if now.saturating_duration_since(self.phase_started).as_secs_f32() * 1000.0 >= dur {
                     self.phase = LauncherPhase::Open;
-                    return true;
+                    changed = true;
                 }
             }
             LauncherPhase::Exiting => {
                 let dur = motion.scaled_ms(motion.exit_ms);
                 if now.saturating_duration_since(self.phase_started).as_secs_f32() * 1000.0 >= dur {
                     self.phase = LauncherPhase::Closed;
-                    return true;
+                    self.pivot_animating = false;
+                    changed = true;
                 }
             }
             _ => {}
         }
-        false
+        if self.pivot_animating {
+            let dur = motion.scaled_ms(PIVOT_GLIDE_MS as u32);
+            if dur <= 0.0
+                || now.saturating_duration_since(self.pivot_started).as_secs_f32() * 1000.0 >= dur
+            {
+                self.pivot_from = self.pivot_to;
+                self.pivot_animating = false;
+                changed = true;
+            }
+        }
+        changed
     }
 
     fn effective_mode(&self) -> LauncherMode {
@@ -215,6 +362,8 @@ impl LauncherController {
             LauncherMode::Commands
         } else if q.starts_with('=') {
             LauncherMode::Calculator
+        } else if q.starts_with('~') {
+            LauncherMode::Files
         } else {
             self.mode
         }
@@ -224,55 +373,254 @@ impl LauncherController {
         let q = self.input.text();
         q.strip_prefix('>')
             .or_else(|| q.strip_prefix('='))
+            .or_else(|| q.strip_prefix('~'))
+            .or_else(|| q.strip_prefix('/'))
             .unwrap_or(q)
             .trim()
     }
 
-    fn compute_entries(&self) -> Vec<LauncherEntry> {
+    fn pivot_position(&self, motion: MotionSpec, now: Instant) -> f32 {
+        let target = self.effective_mode() as u8 as f32;
+        if !self.pivot_animating {
+            return target;
+        }
+        let dur = motion.scaled_ms(PIVOT_GLIDE_MS as u32);
+        if dur <= 0.0 {
+            return self.pivot_to;
+        }
+        let t = (now.saturating_duration_since(self.pivot_started).as_secs_f32() * 1000.0 / dur)
+            .clamp(0.0, 1.0);
+        let eased = motion.enter_curve.sample(t);
+        self.pivot_from + (self.pivot_to - self.pivot_from) * eased
+    }
+
+    fn start_pivot_glide(&mut self, next: LauncherMode, motion: MotionSpec, now: Instant) {
+        let cur = self.pivot_position(motion, now);
+        let target = next as u8 as f32;
+        self.mode = next;
+        if (cur - target).abs() < 0.01 || motion.enter_ms == 0 {
+            self.pivot_from = target;
+            self.pivot_to = target;
+            self.pivot_animating = false;
+        } else {
+            self.pivot_from = cur;
+            self.pivot_to = target;
+            self.pivot_started = now;
+            self.pivot_animating = true;
+        }
+    }
+
+    fn visible_rows(&self) -> usize {
+        if self.effective_mode() == LauncherMode::Apps && self.effective_query().is_empty() {
+            3
+        } else {
+            5
+        }
+    }
+
+    fn ensure_visible_icons(&mut self) {
+        let total = self.cached_entries.len();
+        if total == 0 {
+            return;
+        }
+        let icon_px = self.icon_raster_px();
+        let vis = self.visible_rows();
+        let start = self.scroll_offset.min(total.saturating_sub(1));
+        let end = (start + vis).min(total);
+        for entry in &mut self.cached_entries[start..end] {
+            if !entry.icon_resolved {
+                if !entry.icon_candidates.is_empty() {
+                    let refs: Vec<&str> = entry.icon_candidates.iter().map(String::as_str).collect();
+                    entry.icon = self.icon_cache.resolve_any(&refs, icon_px);
+                }
+                entry.icon_resolved = true;
+            }
+        }
+    }
+
+    fn sync_scroll_to_selection(&mut self) {
+        let total = self.cached_entries.len();
+        if total == 0 {
+            self.selected = 0;
+            self.scroll_offset = 0;
+            return;
+        }
+        let vis = self.visible_rows();
+        if self.selected >= total {
+            self.selected = total - 1;
+        }
+        let max_scroll = total.saturating_sub(vis);
+        if self.selected < self.scroll_offset {
+            self.scroll_offset = self.selected;
+        } else if self.selected >= self.scroll_offset + vis {
+            self.scroll_offset = self.selected + 1 - vis;
+        }
+        self.scroll_offset = self.scroll_offset.min(max_scroll);
+        self.ensure_visible_icons();
+    }
+
+    /// Scroll the launcher result viewport with mouse wheel or touchpad vertical delta.
+    pub fn scroll_list(&mut self, delta_y: f64) -> bool {
+        if !self.is_open_or_entering() || self.effective_mode() == LauncherMode::Calculator {
+            return false;
+        }
+        let total = self.cached_entries.len();
+        let vis = self.visible_rows();
+        let max_scroll = total.saturating_sub(vis);
+        if max_scroll == 0 || delta_y == 0.0 {
+            return false;
+        }
+        let steps: isize = if delta_y.abs() <= 3.0 {
+            self.wheel_accum = 0.0;
+            if delta_y > 0.0 { 1 } else { -1 }
+        } else {
+            self.wheel_accum += delta_y;
+            let s = (self.wheel_accum / 20.0).trunc() as isize;
+            if s != 0 {
+                self.wheel_accum -= (s as f64) * 20.0;
+            }
+            s
+        };
+        if steps == 0 {
+            return false;
+        }
+        let next_off = (self.scroll_offset as isize + steps).clamp(0, max_scroll as isize) as usize;
+        if next_off == self.scroll_offset {
+            return false;
+        }
+        self.scroll_offset = next_off;
+        let vis_last = (self.scroll_offset + vis).min(total).saturating_sub(1);
+        if self.selected < self.scroll_offset {
+            self.selected = self.scroll_offset;
+        } else if self.selected > vis_last {
+            self.selected = vis_last;
+        }
+        self.ensure_visible_icons();
+        true
+    }
+
+    pub fn refresh_entries(&mut self, comp: &CompositorSnapshot) {
+        let icon_px = self.icon_raster_px();
+        self.cached_pins = build_pinned_launch(&self.apps, comp, &mut self.icon_cache, icon_px);
+        self.cached_entries = self.compute_entries(comp);
+        self.sync_scroll_to_selection();
+    }
+
+    fn compute_entries(&self, comp: &CompositorSnapshot) -> Vec<LauncherEntry> {
         let mode = self.effective_mode();
-        let query = self.effective_query();
+        let query = self.effective_query().to_string();
 
         match mode {
             LauncherMode::Apps => {
-                if query.is_empty() {
-                    return default_pinned_bento(&self.apps);
-                }
                 let q_low = query.to_ascii_lowercase();
-                let mut scored: Vec<(i32, &DesktopApp)> = self
+                if query.is_empty() {
+                    // Empty Apps state (`SURFACES_V2.md §6`): 3 clean visible rows below the
+                    // pinned bar, backed by all running Niri windows followed by all installed
+                    // desktop apps so Up/Down/PgUp/PgDn and wheel scroll smoothly through all items.
+                    let mut out: Vec<LauncherEntry> = Vec::with_capacity(comp.windows.len() + self.apps.len());
+                    for w in &comp.windows {
+                        let matched = find_app_for_window(&self.apps, &w.app_id);
+                        let app_label = matched
+                            .map(|a| a.name.clone())
+                            .unwrap_or_else(|| display_app_id(&w.app_id));
+                        let sub = if w.title.is_empty() {
+                            w.app_id.clone()
+                        } else {
+                            w.title.clone()
+                        };
+                        let ws_tag = w
+                            .workspace_idx
+                            .map(|idx| format!("WS {idx:02} · RUNNING"))
+                            .or_else(|| Some("RUNNING".into()));
+                        let spawn_fallback = matched.map(|a| a.exec.clone());
+                        out.push(LauncherEntry {
+                            badge: app_monogram(&app_label),
+                            icon: None,
+                            icon_candidates: window_icon_candidates(matched, &w.app_id),
+                            icon_resolved: false,
+                            title: app_label,
+                            subtitle: sub,
+                            ws_tag,
+                            keycap: None,
+                            action: LauncherAction::FocusWindow(w.id),
+                            ctrl_action: spawn_fallback.map(LauncherAction::SpawnDesktop),
+                        });
+                    }
+
+                    for app in &self.apps {
+                        if out.iter().any(|e| e.title.eq_ignore_ascii_case(&app.name)) {
+                            continue;
+                        }
+                        out.push(desktop_app_to_entry(app, None));
+                    }
+                    return out;
+                }
+
+                // Live typing: prioritize matching running Niri windows, then all scored `.desktop` apps
+                let mut out = Vec::new();
+                for w in &comp.windows {
+                    let matched = find_app_for_window(&self.apps, &w.app_id);
+                    let app_label = matched
+                        .map(|a| a.name.clone())
+                        .unwrap_or_else(|| display_app_id(&w.app_id));
+                    if app_label.to_ascii_lowercase().contains(&q_low)
+                        || w.app_id.to_ascii_lowercase().contains(&q_low)
+                        || w.title.to_ascii_lowercase().contains(&q_low)
+                    {
+                        let ws_tag = w
+                            .workspace_idx
+                            .map(|idx| format!("WS {idx:02} · RUNNING"))
+                            .or_else(|| Some("RUNNING".into()));
+                        let spawn_fallback = matched.map(|a| a.exec.clone());
+                        out.push(LauncherEntry {
+                            badge: app_monogram(&app_label),
+                            icon: None,
+                            icon_candidates: window_icon_candidates(matched, &w.app_id),
+                            icon_resolved: false,
+                            title: app_label,
+                            subtitle: if w.title.is_empty() {
+                                w.app_id.clone()
+                            } else {
+                                w.title.clone()
+                            },
+                            ws_tag,
+                            keycap: None,
+                            action: LauncherAction::FocusWindow(w.id),
+                            ctrl_action: spawn_fallback.map(LauncherAction::SpawnDesktop),
+                        });
+                    }
+                }
+
+                let mut scored: Vec<(i32, usize)> = self
                     .apps
                     .iter()
-                    .filter_map(|app| {
-                        let score = score_app(app, &q_low, query);
-                        (score > 0).then_some((score, app))
+                    .enumerate()
+                    .filter_map(|(i, app)| {
+                        let score = score_app(app, &q_low, &query);
+                        (score > 0).then_some((score, i))
                     })
                     .collect();
-                scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.name.cmp(&b.1.name)));
-                scored
-                    .into_iter()
-                    .take(6)
-                    .map(|(_, app)| {
-                        let title = match &app.zh_name {
-                            Some(zh) if zh != &app.name => format!("{} ({})", app.name, zh),
-                            _ => app.name.clone(),
-                        };
-                        LauncherEntry {
-                            badge: app_monogram(&app.name),
-                            title,
-                            subtitle: if app.comment.is_empty() {
-                                app.exec.clone()
-                            } else {
-                                app.comment.clone()
-                            },
-                            hint: "↵ Open".into(),
-                            action: LauncherAction::SpawnDesktop(app.exec.clone()),
-                        }
-                    })
-                    .collect()
+                scored.sort_by(|a, b| {
+                    b.0.cmp(&a.0)
+                        .then_with(|| self.apps[a.1].name.cmp(&self.apps[b.1].name))
+                });
+
+                for (_, idx) in scored {
+                    let app = &self.apps[idx];
+                    if out
+                        .iter()
+                        .any(|e| e.title.eq_ignore_ascii_case(&app.name) && e.ws_tag.is_some())
+                    {
+                        continue;
+                    }
+                    out.push(desktop_app_to_entry(app, None));
+                }
+                out
             }
             LauncherMode::Commands => {
                 let all = builtin_commands();
                 if query.is_empty() {
-                    return all.into_iter().take(6).collect();
+                    return all;
                 }
                 let q_low = query.to_ascii_lowercase();
                 all.into_iter()
@@ -280,110 +628,145 @@ impl LauncherController {
                         c.title.to_ascii_lowercase().contains(&q_low)
                             || c.subtitle.to_ascii_lowercase().contains(&q_low)
                     })
-                    .take(6)
                     .collect()
             }
-            LauncherMode::Calculator => {
-                if query.is_empty() {
-                    return vec![LauncherEntry {
-                        badge: "=".into(),
-                        title: "Type an expression (e.g. (1920 * 1.25) / 2)".into(),
-                        subtitle: "Supports + - * / % ^ parentheses, pi, e".into(),
-                        hint: "CALC".into(),
-                        action: LauncherAction::None,
-                    }];
-                }
-                match eval_math(query) {
-                    Ok(val) => {
-                        let formatted = format_number(val);
-                        let hex_note = if val.fract().abs() < 1e-9 && val >= 0.0 && val <= u64::MAX as f64 {
-                            format!("HEX 0x{:X} · EXACT", val as u64)
-                        } else {
-                            "IEEE-754 F64".into()
-                        };
-                        vec![LauncherEntry {
-                            badge: "=".into(),
-                            title: formatted,
-                            subtitle: format!("{query}  ·  {hex_note}"),
-                            hint: "RESULT".into(),
-                            action: LauncherAction::None,
-                        }]
-                    }
-                    Err(msg) => vec![LauncherEntry {
-                        badge: "!".into(),
-                        title: msg,
-                        subtitle: query.to_string(),
-                        hint: "SYNTAX".into(),
-                        action: LauncherAction::None,
-                    }],
-                }
-            }
+            LauncherMode::Calculator => Vec::new(),
             LauncherMode::Files => {
+                let mut entries = curated_config_files();
                 let home = std::env::var("HOME").unwrap_or_else(|_| "/home".into());
-                let mut entries = Vec::new();
                 if let Ok(rd) = fs::read_dir(&home) {
-                    let q_low = query.to_ascii_lowercase();
                     let mut paths: Vec<PathBuf> = rd
                         .flatten()
                         .map(|e| e.path())
                         .filter(|p| {
                             let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
                             !name.starts_with('.')
-                                && (q_low.is_empty() || name.to_ascii_lowercase().contains(&q_low))
                         })
                         .collect();
                     paths.sort();
-                    for p in paths.into_iter().take(6) {
-                        let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("").to_string();
+                    for p in paths {
+                        let name = p
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("")
+                            .to_string();
                         let is_dir = p.is_dir();
+                        let meta_tag = if is_dir {
+                            "DIR".into()
+                        } else {
+                            format_file_size(p.metadata().ok().map(|m| m.len()).unwrap_or(0))
+                        };
+                        let icon_candidates = if is_dir {
+                            vec!["folder".into(), "inode-directory".into()]
+                        } else {
+                            vec!["text-x-generic".into(), "application-x-generic".into()]
+                        };
                         entries.push(LauncherEntry {
-                            badge: if is_dir { "DR".into() } else { "FL".into() },
+                            badge: "~".into(),
+                            icon: None,
+                            icon_candidates,
+                            icon_resolved: false,
                             title: name,
                             subtitle: p.display().to_string(),
-                            hint: "xdg-open".into(),
+                            ws_tag: None,
+                            keycap: Some(meta_tag),
                             action: LauncherAction::SpawnDesktop(format!(
                                 "xdg-open \"{}\"",
                                 p.display()
                             )),
+                            ctrl_action: None,
                         });
                     }
                 }
+                let q_low = query.to_ascii_lowercase();
                 entries
+                    .into_iter()
+                    .filter(|e| {
+                        q_low.is_empty()
+                            || e.title.to_ascii_lowercase().contains(&q_low)
+                            || e.subtitle.to_ascii_lowercase().contains(&q_low)
+                    })
+                    .collect()
             }
         }
     }
 
-    fn refresh_entries(&mut self) {
-        self.cached_entries = self.compute_entries();
-        if self.cached_entries.is_empty() {
-            self.selected = 0;
-        } else if self.selected >= self.cached_entries.len() {
-            self.selected = self.cached_entries.len() - 1;
-        }
-    }
-
-    pub fn on_ime_done(&mut self, pending: PendingImeUpdate) -> bool {
+    pub fn on_ime_done(&mut self, pending: PendingImeUpdate, comp: &CompositorSnapshot) -> bool {
         if !self.is_open_or_entering() {
             return false;
         }
         let changed = self.input.apply_ime_done(pending);
         if changed {
             self.selected = 0;
-            self.refresh_entries();
+            self.scroll_offset = 0;
+            self.wheel_accum = 0.0;
+            self.refresh_entries(comp);
         }
         changed
     }
 
-    pub fn set_tab(&mut self, idx: u8) -> bool {
-        self.mode = LauncherMode::from_idx(idx);
+    pub fn set_tab(
+        &mut self,
+        idx: u8,
+        comp: &CompositorSnapshot,
+        motion: MotionSpec,
+        now: Instant,
+    ) -> bool {
+        let next = LauncherMode::from_idx(idx);
+        // Strip explicit mode prefixes when user manually switches tabs
+        let raw = self.input.text().to_string();
+        if raw.starts_with('>') || raw.starts_with('=') || raw.starts_with('~') {
+            self.input.clear();
+        }
+        self.start_pivot_glide(next, motion, now);
         self.selected = 0;
-        self.refresh_entries();
+        self.scroll_offset = 0;
+        self.wheel_accum = 0.0;
+        self.last_copied = None;
+        self.refresh_entries(comp);
         true
     }
 
-    pub fn activate_index(&mut self, idx: usize, motion: MotionSpec, now: Instant) -> LauncherAction {
+    pub fn activate_pin(&mut self, idx: usize, motion: MotionSpec, now: Instant) -> LauncherAction {
+        if let Some(pin) = self.cached_pins.get(idx) {
+            let act = pin.action.clone();
+            if !matches!(act, LauncherAction::None) {
+                self.close(motion, now);
+            }
+            act
+        } else {
+            LauncherAction::None
+        }
+    }
+
+    pub fn activate_calc_copy(&mut self) -> LauncherAction {
+        let expr = self.effective_query();
+        let eval_src = if expr.is_empty() { CALC_DEMO_EXPR } else { expr };
+        if let Ok(val) = eval_math(eval_src) {
+            let formatted = format_number(val);
+            self.last_copied = Some(formatted.clone());
+            LauncherAction::CopyClipboard(formatted)
+        } else {
+            LauncherAction::None
+        }
+    }
+
+    pub fn activate_index(
+        &mut self,
+        idx: usize,
+        ctrl: bool,
+        motion: MotionSpec,
+        now: Instant,
+    ) -> LauncherAction {
+        if self.effective_mode() == LauncherMode::Calculator {
+            return self.activate_calc_copy();
+        }
         if let Some(entry) = self.cached_entries.get(idx) {
-            let action = entry.action.clone();
+            let action = if ctrl {
+                entry.ctrl_action.clone().unwrap_or_else(|| entry.action.clone())
+            } else {
+                entry.action.clone()
+            };
             if !matches!(action, LauncherAction::None) {
                 self.close(motion, now);
             }
@@ -398,6 +781,7 @@ impl LauncherController {
     pub fn on_key(
         &mut self,
         event: ShellKeyEvent,
+        comp: &CompositorSnapshot,
         motion: MotionSpec,
         now: Instant,
     ) -> (bool, Option<LauncherAction>) {
@@ -405,11 +789,10 @@ impl LauncherController {
             return (false, None);
         }
 
-        // Protect active Fcitx5 preedit from accidental Launcher navigation/launch!
+        // Protect active Fcitx5 preedit from accidental Launcher navigation/launch.
         let preedit_active = self.input.has_active_preedit();
         let sym = event.keysym.raw();
 
-        // Keysym constants from xkbcommon
         const KEY_ESC: u32 = 0xff1b;
         const KEY_RETURN: u32 = 0xff0d;
         const KEY_KP_ENTER: u32 = 0xff8d;
@@ -420,6 +803,8 @@ impl LauncherController {
         const KEY_UP: u32 = 0xff52;
         const KEY_RIGHT: u32 = 0xff53;
         const KEY_DOWN: u32 = 0xff54;
+        const KEY_PAGE_UP: u32 = 0xff55;
+        const KEY_PAGE_DOWN: u32 = 0xff56;
         const KEY_HOME: u32 = 0xff50;
         const KEY_END: u32 = 0xff57;
 
@@ -432,14 +817,13 @@ impl LauncherController {
                 return (false, None);
             }
             KEY_RETURN | KEY_KP_ENTER if !preedit_active => {
-                let act = self.activate_index(self.selected, motion, now);
+                let act = self.activate_index(self.selected, event.ctrl, motion, now);
                 return (true, Some(act));
             }
             KEY_TAB if !preedit_active => {
-                let next = ((self.mode as u8) + if event.shift { 3 } else { 1 }) % 4;
-                self.mode = LauncherMode::from_idx(next);
-                self.selected = 0;
-                self.refresh_entries();
+                let cur_idx = self.effective_mode() as u8;
+                let next = (cur_idx + if event.shift { 3 } else { 1 }) % 4;
+                self.set_tab(next, comp, motion, now);
                 return (true, None);
             }
             KEY_UP if !preedit_active => {
@@ -450,6 +834,7 @@ impl LauncherController {
                     } else {
                         self.selected - 1
                     };
+                    self.sync_scroll_to_selection();
                     return (true, None);
                 }
             }
@@ -457,7 +842,26 @@ impl LauncherController {
                 let len = self.cached_entries.len();
                 if len > 0 {
                     self.selected = (self.selected + 1) % len;
+                    self.sync_scroll_to_selection();
                     return (true, None);
+                }
+            }
+            KEY_PAGE_UP if !preedit_active => {
+                let len = self.cached_entries.len();
+                if len > 0 {
+                    let prev = self.selected;
+                    self.selected = self.selected.saturating_sub(self.visible_rows());
+                    self.sync_scroll_to_selection();
+                    return (self.selected != prev, None);
+                }
+            }
+            KEY_PAGE_DOWN if !preedit_active => {
+                let len = self.cached_entries.len();
+                if len > 0 {
+                    let prev = self.selected;
+                    self.selected = (self.selected + self.visible_rows()).min(len - 1);
+                    self.sync_scroll_to_selection();
+                    return (self.selected != prev, None);
                 }
             }
             KEY_BACKSPACE if !preedit_active => {
@@ -468,7 +872,10 @@ impl LauncherController {
                 };
                 if changed {
                     self.selected = 0;
-                    self.refresh_entries();
+                    self.scroll_offset = 0;
+                    self.wheel_accum = 0.0;
+                    self.last_copied = None;
+                    self.refresh_entries(comp);
                 }
                 return (changed, None);
             }
@@ -476,24 +883,68 @@ impl LauncherController {
                 let changed = self.input.delete_forward();
                 if changed {
                     self.selected = 0;
-                    self.refresh_entries();
+                    self.scroll_offset = 0;
+                    self.wheel_accum = 0.0;
+                    self.last_copied = None;
+                    self.refresh_entries(comp);
                 }
                 return (changed, None);
             }
             KEY_LEFT if !preedit_active => return (self.input.move_left(), None),
             KEY_RIGHT if !preedit_active => return (self.input.move_right(), None),
-            KEY_HOME if !preedit_active => return (self.input.move_home(), None),
-            KEY_END if !preedit_active => return (self.input.move_end(), None),
+            KEY_HOME if !preedit_active => {
+                if self.input.text().is_empty() && !self.cached_entries.is_empty() {
+                    let prev = self.selected;
+                    self.selected = 0;
+                    self.sync_scroll_to_selection();
+                    return (self.selected != prev, None);
+                }
+                return (self.input.move_home(), None);
+            }
+            KEY_END if !preedit_active => {
+                if self.input.text().is_empty() && !self.cached_entries.is_empty() {
+                    let prev = self.selected;
+                    self.selected = self.cached_entries.len() - 1;
+                    self.sync_scroll_to_selection();
+                    return (self.selected != prev, None);
+                }
+                return (self.input.move_end(), None);
+            }
             _ => {}
         }
 
         if event.ctrl && !preedit_active {
             match event.utf8.as_deref() {
+                Some("n") | Some("N") | Some("\u{0e}") => {
+                    let len = self.cached_entries.len();
+                    if len > 0 {
+                        self.selected = (self.selected + 1) % len;
+                        self.sync_scroll_to_selection();
+                        return (true, None);
+                    }
+                    return (false, None);
+                }
+                Some("p") | Some("P") | Some("\u{10}") => {
+                    let len = self.cached_entries.len();
+                    if len > 0 {
+                        self.selected = if self.selected == 0 {
+                            len - 1
+                        } else {
+                            self.selected - 1
+                        };
+                        self.sync_scroll_to_selection();
+                        return (true, None);
+                    }
+                    return (false, None);
+                }
                 Some("u") | Some("U") | Some("\u{15}") => {
                     let c = self.input.clear_to_start();
                     if c {
                         self.selected = 0;
-                        self.refresh_entries();
+                        self.scroll_offset = 0;
+                        self.wheel_accum = 0.0;
+                        self.last_copied = None;
+                        self.refresh_entries(comp);
                     }
                     return (c, None);
                 }
@@ -501,7 +952,10 @@ impl LauncherController {
                     let c = self.input.delete_word_backward();
                     if c {
                         self.selected = 0;
-                        self.refresh_entries();
+                        self.scroll_offset = 0;
+                        self.wheel_accum = 0.0;
+                        self.last_copied = None;
+                        self.refresh_entries(comp);
                     }
                     return (c, None);
                 }
@@ -509,7 +963,6 @@ impl LauncherController {
             }
         }
 
-        // Normal printable UTF-8 character input (falls back to keysym char if xkb_compose yields None)
         let candidate_utf8 = event
             .utf8
             .filter(|s| !s.is_empty() && !s.chars().all(char::is_control))
@@ -521,9 +974,17 @@ impl LauncherController {
                     .map(|c| c.to_string())
             });
         if !event.ctrl && !event.alt && !preedit_active && let Some(utf8) = candidate_utf8 {
+            let prev_mode = self.effective_mode();
             self.input.insert_text(&utf8);
+            let next_mode = self.effective_mode();
+            if next_mode != prev_mode {
+                self.start_pivot_glide(next_mode, motion, now);
+            }
             self.selected = 0;
-            self.refresh_entries();
+            self.scroll_offset = 0;
+            self.wheel_accum = 0.0;
+            self.last_copied = None;
+            self.refresh_entries(comp);
             return (true, None);
         }
 
@@ -546,7 +1007,8 @@ impl LauncherController {
                 if dur <= 0.0 {
                     1.0
                 } else {
-                    let t = (now.saturating_duration_since(self.phase_started).as_secs_f32() * 1000.0 / dur)
+                    let t = (now.saturating_duration_since(self.phase_started).as_secs_f32() * 1000.0
+                        / dur)
                         .clamp(0.0, 1.0);
                     motion.enter_curve.sample(t)
                 }
@@ -557,7 +1019,8 @@ impl LauncherController {
                 if dur <= 0.0 {
                     0.0
                 } else {
-                    let t = (now.saturating_duration_since(self.phase_started).as_secs_f32() * 1000.0 / dur)
+                    let t = (now.saturating_duration_since(self.phase_started).as_secs_f32() * 1000.0
+                        / dur)
                         .clamp(0.0, 1.0);
                     1.0 - motion.exit_curve.sample(t)
                 }
@@ -565,275 +1028,798 @@ impl LauncherController {
             LauncherPhase::Closed => 0.0,
         };
 
-        // Approximate logical caret X for Fcitx5 candidate popup positioning right below input text
-        let disp = self.input.display_string();
-        let approx_text_w = (disp.chars().count() as i32 * 13).min(520);
-        let ime_rect = (48 + approx_text_w, 52, 2, 26);
+        let deck_w = LAUNCHER_DECK_W.min(self.output_logical_w.saturating_sub(32).max(360));
+        let deck_h = LAUNCHER_DECK_H;
+        let top_pct = if self.output_logical_w <= 1360 {
+            0.075
+        } else {
+            0.105
+        };
+        let top_margin = ((self.output_logical_h as f32) * top_pct)
+            .round()
+            .clamp(44.0, 220.0) as i32;
 
-        let shift_px = (motion.shift_px * 0.65).round();
+        // Logical caret rect right beneath input text for Fcitx5 candidate popup positioning.
+        let disp = self.input.display_string();
+        let approx_text_w = (disp.chars().count() as i32 * 13).min((deck_w as i32) - 180);
+        let ime_rect = (66 + approx_text_w, 54, 2, 28);
+
+        let shift_px = motion.shift_px.min(14.0);
+        let is_pivot_anim = self.pivot_animating;
         Some(OverlaySpec {
             id: SurfaceId::Launcher,
             layer: OverlayLayer::Overlay,
             anchor: OverlayAnchor::TopCenter,
-            margin: (148, 0, 0, 0),
-            width: LAUNCHER_W,
-            height: LAUNCHER_H,
+            margin: (top_margin, 0, 0, 0),
+            width: deck_w + WIRE_PAD,
+            height: deck_h + WIRE_PAD,
             keyboard_exclusive: self.is_open_or_entering(),
             blur_enabled: config.theme.material == Material::Blur,
-            blur_rects: Vec::new(),
-            input_rects: Vec::new(),
+            // Exact 660px body blur & input rects so the +5px ghost wireframe strip stays crisp & click-through.
+            blur_rects: vec![(0, 0, deck_w as i32, deck_h as i32)],
+            input_rects: vec![(0, 0, deck_w as i32, deck_h as i32)],
             animating: self.is_animating(motion, now),
-            relayout_while_animating: false,
+            relayout_while_animating: is_pivot_anim,
+            // Smooth slide-fade reveal with zero persistent clip-path (`LANGUAGE_V2.md Law 6`).
             transform: LogicalMotionTransform {
                 offset_x: 0.0,
-                offset_y: -shift_px * (1.0 - progress),
-                curtain_edge: CurtainEdge::Top,
-                clip_open: progress,
-                opacity: 1.0,
+                offset_y: shift_px * (1.0 - progress),
+                curtain_edge: CurtainEdge::None,
+                clip_open: 1.0,
+                opacity: progress,
             },
             ime_cursor_rect: Some(ime_rect),
         })
+    }
+
+    #[cfg(test)]
+    pub fn set_test_state(&mut self, mode: LauncherMode, query: &str, comp: &CompositorSnapshot) {
+        self.apps_loaded = true;
+        self.mode = mode;
+        self.pivot_from = mode as u8 as f32;
+        self.pivot_to = self.pivot_from;
+        self.pivot_animating = false;
+        self.input.clear();
+        if !query.is_empty() {
+            self.input.insert_text(query);
+        }
+        self.selected = 0;
+        self.scroll_offset = 0;
+        self.wheel_accum = 0.0;
+        self.refresh_entries(comp);
+    }
+
+    #[cfg(test)]
+    pub fn select_test_index(&mut self, idx: usize) {
+        self.selected = idx;
+        self.sync_scroll_to_selection();
     }
 
     pub fn build_element(
         &self,
         config: &SigvConfig,
         tokens: &PolarityTokens,
+        motion: MotionSpec,
         logical_w: f32,
         logical_h: f32,
+        now: Instant,
     ) -> Element {
-        let dark = config.theme.polarity == Polarity::Dark;
-        let material = match config.theme.material {
-            Material::Blur => ChromaMaterial::Blur,
-            Material::Matte => ChromaMaterial::Matte,
-        };
-        let palette = tokens.to_palette(ChromaScheme::Vivid, material);
-        let tint = if dark {
-            tokens.sig_soft.with_alpha_f32(0.095)
-        } else {
-            tokens.sig_soft.with_alpha_f32(0.66)
-        };
-        let elev_sub = if dark {
-            Rgba8::rgba(255, 255, 255, 12)
-        } else {
-            Rgba8::rgba(12, 16, 24, 12)
-        };
-        let zone_deep = if dark {
-            Rgba8::rgba(0, 0, 0, 72)
-        } else {
-            Rgba8::rgba(12, 16, 24, 16)
-        };
-        let hair_soft = if dark {
-            Rgba8::rgba(255, 255, 255, 18)
-        } else {
-            Rgba8::rgba(12, 16, 22, 22)
-        };
+        let v2 = V2Tokens::from_polarity(
+            tokens,
+            config.theme.polarity,
+            config.theme.material,
+            config.theme.grain_opacity,
+        );
 
+        let deck_w = (logical_w - WIRE_PAD as f32).max(320.0);
+        let deck_h = (logical_h - WIRE_PAD as f32).max(260.0);
         let active_mode = self.effective_mode();
+        let query = self.effective_query();
         let entries = &self.cached_entries;
 
-        // 1. Top Mode Pivot Bar (Apps / Commands / Calculator / Files)
-        let mut pivot = row()
-            .full_w()
+        // 1. Header Top Zone: Pivot Mode Rail + Wide Editorial Search Row (`98px` total)
+        let pivot_pos = self.pivot_position(motion, now);
+        let blade_col = v2.sig_vivid;
+        let tab_gap = 8.0_f32;
+        let tab_origins: [f32; 4] = [
+            0.0,
+            LauncherMode::Apps.tab_width_px() + tab_gap,
+            LauncherMode::Apps.tab_width_px() + LauncherMode::Commands.tab_width_px() + tab_gap * 2.0,
+            LauncherMode::Apps.tab_width_px()
+                + LauncherMode::Commands.tab_width_px()
+                + LauncherMode::Calculator.tab_width_px()
+                + tab_gap * 3.0,
+        ];
+        let tab_widths: [f32; 4] = [
+            LauncherMode::Apps.tab_width_px(),
+            LauncherMode::Commands.tab_width_px(),
+            LauncherMode::Calculator.tab_width_px(),
+            LauncherMode::Files.tab_width_px(),
+        ];
+
+        let mut mode_strip = row()
             .h(38.0)
-            .px(16.0)
-            .gap(18.0)
+            .gap(tab_gap)
             .align_stretch()
-            .border_bottom(1.0, hair_soft);
+            .bg_canvas(Arc::new(move |rect, scale, cmds| {
+                // Smooth 160ms SIGV Expo gliding 2px Signal Blade pivot underline
+                let idx_lo = (pivot_pos.floor() as usize).min(3);
+                let idx_hi = (pivot_pos.ceil() as usize).min(3);
+                let frac = (pivot_pos - idx_lo as f32).clamp(0.0, 1.0);
+                let bx = tab_origins[idx_lo] + (tab_origins[idx_hi] - tab_origins[idx_lo]) * frac;
+                let bw = tab_widths[idx_lo] + (tab_widths[idx_hi] - tab_widths[idx_lo]) * frac;
+                let phys = rect.snap_physical(scale);
+                let bh = snap_hairline_px(2.0, scale);
+                let px0 = ((rect.x + bx) * scale).round() as i32;
+                let px1 = ((rect.x + bx + bw) * scale).round() as i32;
+                if px1 > px0 && bh > 0 {
+                    cmds.push(PaintCmd::SolidQuad {
+                        rect: PhysicalRect {
+                            x: px0,
+                            y: phys.y + phys.h - bh,
+                            w: px1 - px0,
+                            h: bh,
+                        },
+                        color: blade_col,
+                    });
+                }
+            }));
 
         for m in LauncherMode::ALL {
             let is_cur = m == active_mode;
-            let mut tab = row()
+            let tab = row()
+                .w(m.tab_width_px())
                 .h(38.0)
-                .px(4.0)
                 .align_center()
-                .hover_bg(elev_sub)
+                .justify_center()
+                .hover_bg(v2.elev_sub)
                 .id(WidgetId::LauncherTab(m as u8))
-                .child(text(
-                    m.label(),
-                    if is_cur { FontRole::SansMedium } else { FontRole::SansRegular },
-                    12.0,
-                    if is_cur { tokens.text_primary } else { tokens.text_muted },
-                ));
-            if is_cur {
-                tab = tab.border_bottom(2.0, tokens.sig_vivid);
-            }
-            pivot = pivot.child(tab);
+                .child(
+                    text(
+                        m.label(),
+                        FontRole::Mono,
+                        10.5,
+                        if is_cur { v2.text_primary } else { v2.text_muted },
+                    )
+                    .shrink(0.0),
+                );
+            mode_strip = mode_strip.child(tab);
         }
-        pivot = pivot.child(spacer()).child(
-            row().align_center().child(text(
-                "TAB",
-                FontRole::Mono,
-                10.0,
-                tokens.text_muted,
-            )),
-        );
 
-        // 2. Wide Input Row with Preedit underline + Static 2px Signal Blade Caret (Zero-Idle!)
+        let piv_bar = row()
+            .full_w()
+            .h(38.0)
+            .px(24.0)
+            .align_center()
+            .border_bottom(1.0, v2.hair_soft)
+            .children([
+                mode_strip,
+                spacer(),
+                row().align_center().gap(10.0).shrink(0.0).children([
+                    reg_triad(v2.sig_vivid),
+                    text("TAB · MODE", FontRole::Mono, 9.5, v2.text_muted).shrink(0.0),
+                    crosshair_7px(v2.sig_vivid.with_alpha_f32(0.65)),
+                ]),
+            ]);
+
+        // Search Row (`60px`): Prefix box + wide ExtraLight input w/ IME preedit + hit count + ESC cap
+        let pfx_box = row()
+            .w(28.0)
+            .h(28.0)
+            .align_center()
+            .justify_center()
+            .bg(v2.tint)
+            .border_all(1.0, v2.v_48)
+            .shrink(0.0)
+            .child(text(active_mode.prefix(), FontRole::Mono, 13.5, v2.sig_vivid).shrink(0.0));
+
         let (before, preedit_opt, after) = self.input.display_parts();
         let is_empty = before.is_empty() && preedit_opt.is_none() && after.is_empty();
 
         let mut text_line = row().align_center().grow(1.0).clip();
         if is_empty {
             text_line = text_line.children([
-                blade_v(22.0, tokens.sig_vivid),
-                row().w(6.0),
+                blade_v(24.0, v2.sig_vivid),
+                row().w(6.0).shrink(0.0),
                 text(
-                    "Search apps, > commands, = calculate…",
+                    active_mode.placeholder(),
                     FontRole::SansLight,
                     20.0,
-                    tokens.text_muted,
-                ),
+                    v2.text_muted,
+                )
+                .shrink(0.0),
             ]);
         } else {
             if !before.is_empty() {
-                text_line = text_line.child(text(
-                    before,
-                    FontRole::SansLight,
-                    21.0,
-                    tokens.text_primary,
-                ));
-            }
-            if let Some(pre) = preedit_opt {
-                // Fcitx5 uncommitted Pinyin preedit underlined with 1px sig-secondary
                 text_line = text_line.child(
-                    col()
-                        .child(text(pre, FontRole::SansRegular, 21.0, tokens.sig_secondary))
-                        .child(blade_h(16.0, tokens.sig_secondary)),
+                    text(before, FontRole::SansLight, 24.0, v2.text_primary).shrink(0.0),
                 );
             }
-            // Static non-blinking 2px Signal Blade caret
-            text_line = text_line.child(blade_v(22.0, tokens.sig_vivid));
+            if let Some(pre) = preedit_opt {
+                // Fcitx5 uncommitted Pinyin preedit underlined with 2px sig-secondary
+                text_line = text_line.child(
+                    col()
+                        .shrink(0.0)
+                        .child(
+                            text(pre, FontRole::SansRegular, 24.0, v2.sig_secondary).shrink(0.0),
+                        )
+                        .child(blade_h(18.0, v2.sig_secondary)),
+                );
+            }
+            // Static non-blinking 2px Signal Blade caret (Zero-Idle!)
+            text_line = text_line.child(blade_v(24.0, v2.sig_vivid));
             if !after.is_empty() {
-                text_line = text_line.child(text(
-                    after,
-                    FontRole::SansLight,
-                    21.0,
-                    tokens.text_primary,
-                ));
+                text_line = text_line.child(
+                    text(after, FontRole::SansLight, 24.0, v2.text_primary).shrink(0.0),
+                );
             }
         }
 
-        let input_row = row()
+        let hit_label = if active_mode == LauncherMode::Calculator {
+            "PRECISION CALC".to_string()
+        } else if entries.len() == 1 {
+            "1 MATCH".to_string()
+        } else {
+            format!("{} MATCHES", entries.len())
+        };
+        let esc_cap = row()
+            .px(6.0)
+            .py(2.0)
+            .bg(v2.zone_deep)
+            .border_all(1.0, v2.border_hairline)
+            .shrink(0.0)
+            .child(text("ESC", FontRole::Mono, 9.5, v2.text_secondary).shrink(0.0));
+
+        let search_row = row()
             .full_w()
-            .h(58.0)
-            .px(18.0)
+            .h(60.0)
+            .px(24.0)
             .align_center()
             .gap(14.0)
-            .border_bottom(1.0, hair_soft)
             .children([
-                svg_icon("launcher-search", ICON_SEARCH_SVG, 16.0, tokens.sig_vivid),
+                pfx_box,
                 text_line,
+                row().align_center().gap(8.0).shrink(0.0).children([
+                    text(hit_label, FontRole::Mono, 10.0, v2.text_muted).shrink(0.0),
+                    esc_cap,
+                ]),
             ]);
 
-        // 3. Results Body (two-line 54px rows with flush-left 2px Signal Blade on selection)
-        let mut body = col().full_w().py(6.0).grow(1.0);
-        if entries.is_empty() {
+        let header = col()
+            .full_w()
+            .h(98.0)
+            .shrink(0.0)
+            .bg(v2.zone_hi)
+            .border_bottom(1.0, v2.hair_soft)
+            .children([piv_bar, search_row]);
+
+        // 2. Body Area (`298px` exact fit across all 4 modes; zero half-row clipping)
+        let body = if active_mode == LauncherMode::Calculator {
+            self.build_calculator_body(query, config, &v2)
+        } else {
+            self.build_list_body(active_mode, query, entries, &v2)
+        };
+
+        // 3. Architectural Footer Bar (`34px`)
+        let foot_right = if active_mode == LauncherMode::Calculator {
+            if let Some(copied) = &self.last_copied {
+                format!("COPIED · {copied}")
+            } else {
+                "CALC".to_string()
+            }
+        } else {
+            active_mode.label().to_string()
+        };
+
+        let footer = row()
+            .full_w()
+            .h(34.0)
+            .px(24.0)
+            .shrink(0.0)
+            .align_center()
+            .gap(8.0)
+            .bg(v2.zone_deep)
+            .border_top(1.0, v2.hair_soft)
+            .children([
+                square(4.0, v2.sig_vivid),
+                text(
+                    "↑↓ SELECT · ↵ OPEN · CTRL+↵ COLUMN · TAB MODE · ESC",
+                    FontRole::Mono,
+                    9.5,
+                    v2.text_muted,
+                )
+                .shrink(0.0),
+                spacer(),
+                text(
+                    foot_right,
+                    FontRole::Mono,
+                    9.5,
+                    if self.last_copied.is_some() {
+                        v2.sig_vivid
+                    } else {
+                        v2.text_secondary
+                    },
+                )
+                .shrink(0.0),
+            ]);
+
+        // Deck container (`660x430`): surface chrome + 5x5px diagonal corner brackets + mineral grain
+        let deck = apply_surface_chrome(
+            col()
+                .w(deck_w)
+                .h(deck_h)
+                .shrink(0.0)
+                .surface_region()
+                .children([header, body, footer]),
+            &v2,
+            V2Metrics::LAUNCHER_TICK_PX,
+            config.theme.outline_1px,
+        );
+
+        // Outer `666x436` transparent wrapper paints the passive `+5px, +5px` `1px --v-48` wireframe echo.
+        let wire_col = v2.v_48;
+        let wire_off = V2Metrics::WIRE_OFFSET_LAUNCHER_PX;
+        let dw = deck_w;
+        let dh = deck_h;
+        col()
+            .w(logical_w)
+            .h(logical_h)
+            .align_start()
+            .bg_canvas(Arc::new(move |rect, scale, cmds| {
+                let deck_phys = sigv_render::LogicalRect::new(rect.x, rect.y, dw, dh)
+                    .snap_physical(scale);
+                push_offset_wireframe(cmds, deck_phys, scale, wire_off, wire_off, wire_col);
+            }))
+            .child(deck)
+    }
+
+    fn build_calculator_body(&self, query: &str, config: &SigvConfig, v2: &V2Tokens) -> Element {
+        let is_demo = query.is_empty();
+        let expr = if is_demo {
+            CALC_DEMO_EXPR
+        } else {
+            query
+        };
+        let eval_res = eval_math(expr);
+        let (result_text, hex_str, bin_str, is_err) = match eval_res {
+            Ok(val) => {
+                let formatted = format_number(val);
+                let int_ok = val.is_finite() && val.abs() <= (u64::MAX as f64);
+                let int_val = val.trunc() as i64;
+                let hex = if int_ok {
+                    format!("0x{:X}", int_val as u64)
+                } else {
+                    "—".into()
+                };
+                let bin = if int_ok && (0..65_536).contains(&int_val) {
+                    format!("0b{:b}", int_val as u32)
+                } else {
+                    "—".into()
+                };
+                (formatted, hex, bin, false)
+            }
+            Err(msg) => (msg, "—".into(), "—".into(), true),
+        };
+
+        let display_role = DisplayFontPreset::parse_id(&config.theme.display_font).font_role();
+        let dot_col = v2.dot_grid;
+        let result_col = if is_demo {
+            v2.text_muted
+        } else {
+            v2.sig_vivid
+        };
+        let base_val_col = if is_demo {
+            v2.text_muted
+        } else {
+            v2.text_primary
+        };
+
+        let copy_btn = row()
+            .px(10.0)
+            .py(6.0)
+            .bg(if self.last_copied.is_some() {
+                v2.sig_vivid
+            } else if is_demo {
+                v2.zone_hi
+            } else {
+                v2.tint
+            })
+            .hover_bg(v2.sig_vivid)
+            .border_all(
+                1.0,
+                if is_demo && self.last_copied.is_none() {
+                    v2.border_hairline
+                } else {
+                    v2.v_48
+                },
+            )
+            .align_center()
+            .justify_center()
+            .shrink(0.0)
+            .id(WidgetId::LauncherCalcCopy)
+            .child(
+                text(
+                    if self.last_copied.is_some() {
+                        "COPIED TO CLIPBOARD"
+                    } else {
+                        "↵ COPY TO CLIPBOARD"
+                    },
+                    FontRole::Mono,
+                    10.0,
+                    if self.last_copied.is_some() {
+                        v2.on_vivid
+                    } else if is_demo {
+                        v2.text_muted
+                    } else {
+                        v2.text_primary
+                    },
+                )
+                .shrink(0.0),
+            );
+
+        let meta_row = row()
+            .full_w()
+            .pt(14.0)
+            .border_top(1.0, v2.hair_soft)
+            .align_center()
+            .gap(16.0)
+            .children([
+                col().grow(1.0).gap(3.0).children([
+                    text("HEXADECIMAL", FontRole::Mono, 9.0, v2.text_muted),
+                    text(hex_str, FontRole::Mono, 11.5, base_val_col),
+                ]),
+                col().grow(1.0).gap(3.0).children([
+                    text("BINARY", FontRole::Mono, 9.0, v2.text_muted),
+                    text(bin_str, FontRole::Mono, 11.5, base_val_col),
+                ]),
+                copy_btn,
+            ]);
+
+        let calc_panel = col()
+            .full_w()
+            .grow(1.0)
+            .px(24.0)
+            .py(22.0)
+            .justify_between()
+            .bg(v2.zone_deep)
+            .border_all(1.0, v2.border_hairline)
+            .bg_canvas(Arc::new(move |rect, scale, cmds| {
+                push_dot_grid_16(cmds, rect, scale, dot_col);
+            }))
+            .children([
+                col().gap(8.0).children([
+                    text(format!("{expr} ="), FontRole::Mono, 11.0, v2.text_muted),
+                    if is_err {
+                        text(result_text, FontRole::Mono, 18.0, v2.sig_tertiary)
+                    } else {
+                        text_lh(result_text, display_role, 56.0, 56.0, result_col)
+                    },
+                ]),
+                meta_row,
+            ]);
+
+        col()
+            .full_w()
+            .h(298.0)
+            .shrink(0.0)
+            .px(24.0)
+            .py(14.0)
+            .child(calc_panel)
+    }
+
+    fn build_list_body(
+        &self,
+        active_mode: LauncherMode,
+        query: &str,
+        entries: &[LauncherEntry],
+        v2: &V2Tokens,
+    ) -> Element {
+        let mut body = col().full_w().h(298.0).shrink(0.0).clip();
+        let show_pins = active_mode == LauncherMode::Apps && query.is_empty();
+
+        let max_rows = if show_pins { 3 } else { 5 };
+        let total = entries.len();
+        let max_scroll = total.saturating_sub(max_rows);
+        let scroll_off = self.scroll_offset.min(max_scroll);
+        let end_idx = (scroll_off + max_rows).min(total);
+        let sel_clamped = self.selected.min(total.saturating_sub(1));
+        let scroll_counter = (total > max_rows).then(|| format!("{:02} / {:02}", sel_clamped + 1, total));
+
+        if show_pins {
+            // Section 1: 4-Col Hairline Pinned Quick Launch
             body = body.child(
                 row()
                     .full_w()
-                    .h(72.0)
+                    .h(30.0)
+                    .px(24.0)
+                    .pt(6.0)
                     .align_center()
-                    .justify_center()
-                    .child(text(
-                        "No matching entries",
-                        FontRole::Mono,
-                        12.0,
-                        tokens.text_muted,
-                    )),
-            );
-        } else {
-            let sel_clamped = self.selected.min(entries.len() - 1);
-            for (idx, item) in entries.iter().enumerate() {
-                let is_sel = idx == sel_clamped;
-                let mut item_row = row()
-                    .full_w()
-                    .h(54.0)
-                    .px(16.0)
-                    .align_center()
-                    .gap(12.0)
-                    .hover_bg(elev_sub)
-                    .id(WidgetId::LauncherItem(idx));
-                if is_sel {
-                    item_row = item_row.bg(tint).border_left(2.0, tokens.sig_vivid);
-                }
-
-                let badge_box = row()
-                    .w(34.0)
-                    .h(34.0)
-                    .align_center()
-                    .justify_center()
-                    .bg(if is_sel { tokens.sig_vivid } else { elev_sub })
                     .shrink(0.0)
-                    .child(text(
-                        &item.badge,
+                    .child(
+                        text("PINNED", FontRole::Mono, 9.5, v2.text_muted).shrink(0.0),
+                    ),
+            );
+
+            let mut pin_row = row().full_w().h(76.0).px(24.0).pb(10.0).gap(8.0).shrink(0.0);
+            for (idx, pin) in self.cached_pins.iter().take(4).enumerate() {
+                let is_first = idx == 0;
+                let pin_mark = if let Some(ic) = &pin.icon {
+                    rgba_image(ic.key.clone(), ic.size, ic.size, Arc::clone(&ic.rgba))
+                        .w(22.0)
+                        .h(22.0)
+                        .shrink(0.0)
+                } else {
+                    text(
+                        &pin.glyph,
                         FontRole::Mono,
                         11.0,
-                        if is_sel {
-                            tokens.on_vivid
+                        if is_first {
+                            v2.sig_vivid
                         } else {
-                            tokens.text_secondary
+                            v2.text_secondary
                         },
-                    ));
-
-                let meta_col = col().grow(1.0).gap(2.0).clip().children([
-                    text(&item.title, FontRole::SansMedium, 13.0, tokens.text_primary),
-                    text(&item.subtitle, FontRole::SansRegular, 11.0, tokens.text_muted),
+                    )
+                    .shrink(0.0)
+                };
+                let top = row().full_w().align_center().children([
+                    pin_mark,
+                    spacer(),
+                    if is_first {
+                        square(4.0, v2.sig_vivid)
+                    } else if let Some(ws) = &pin.ws_tag {
+                        text(ws, FontRole::Mono, 9.0, v2.text_muted).shrink(0.0)
+                    } else {
+                        row().w(1.0).h(1.0)
+                    },
                 ]);
-
-                let hint_el = text(
-                    &item.hint,
-                    FontRole::Mono,
-                    10.5,
-                    if is_sel { tokens.sig_vivid } else { tokens.text_muted },
-                );
-
-                item_row = item_row.children([badge_box, meta_col, hint_el]);
-                body = body.child(item_row);
+                let tile = col()
+                    .grow(1.0)
+                    .basis(0.0)
+                    .h(66.0)
+                    .px(12.0)
+                    .py(10.0)
+                    .justify_between()
+                    .bg(if is_first { v2.tint } else { v2.zone_hi })
+                    .hover_bg(v2.tint)
+                    .border_all(1.0, if is_first { v2.sig_vivid } else { v2.border_hairline })
+                    .id(WidgetId::LauncherPin(idx))
+                    .children([
+                        top,
+                        text(&pin.name, FontRole::SansMedium, 12.5, v2.text_primary).shrink(0.0),
+                    ]);
+                pin_row = pin_row.child(tile);
             }
+            body = body.child(pin_row);
+
+            let visible_slice = &entries[scroll_off..end_idx];
+            let running_vis = visible_slice.iter().filter(|e| e.ws_tag.is_some()).count();
+            let sec_title = if running_vis > 0 && running_vis == visible_slice.len() {
+                "RUNNING WINDOWS"
+            } else if running_vis > 0 {
+                "RUNNING & APPLICATIONS"
+            } else {
+                "APPLICATIONS"
+            };
+            let mut sec_hdr = row()
+                .full_w()
+                .h(30.0)
+                .px(24.0)
+                .align_center()
+                .shrink(0.0)
+                .child(text(sec_title, FontRole::Mono, 9.5, v2.text_muted).shrink(0.0));
+            if let Some(cnt) = &scroll_counter {
+                sec_hdr = sec_hdr
+                    .child(spacer())
+                    .child(text(cnt, FontRole::Mono, 9.5, v2.text_muted).shrink(0.0));
+            }
+            body = body.child(sec_hdr);
+        } else {
+            let sec_left = match active_mode {
+                LauncherMode::Apps => format!("APPLICATIONS · \"{}\"", query.to_uppercase()),
+                LauncherMode::Commands => "COMMANDS".to_string(),
+                LauncherMode::Files => "FILES".to_string(),
+                LauncherMode::Calculator => String::new(),
+            };
+            let mut sec_hdr = row()
+                .full_w()
+                .h(28.0)
+                .px(24.0)
+                .align_center()
+                .shrink(0.0)
+                .child(text(sec_left, FontRole::Mono, 9.5, v2.text_muted).shrink(0.0));
+            if let Some(cnt) = &scroll_counter {
+                sec_hdr = sec_hdr
+                    .child(spacer())
+                    .child(text(cnt, FontRole::Mono, 9.5, v2.text_muted).shrink(0.0));
+            }
+            body = body.child(sec_hdr);
         }
 
-        // 4. Bottom Shortcut Footer
-        let footer = row()
-            .full_w()
-            .h(32.0)
-            .px(16.0)
-            .align_center()
-            .gap(10.0)
-            .bg(zone_deep)
-            .border_top(1.0, hair_soft)
-            .children([
-                square(4.0, tokens.sig_vivid),
+        if entries.is_empty() {
+            return body.child(
+                row()
+                    .full_w()
+                    .grow(1.0)
+                    .align_center()
+                    .justify_center()
+                    .child(text(
+                        format!("NO MATCHES FOR \"{}\"", query.to_uppercase()),
+                        FontRole::Mono,
+                        11.0,
+                        v2.text_muted,
+                    )),
+            );
+        }
+
+        let mut list_box = col().full_w().h(max_rows as f32 * 54.0).shrink(0.0);
+        if total > max_rows {
+            let track_col = v2.hair_soft;
+            let thumb_col = v2.v_48;
+            list_box = list_box.bg_canvas(Arc::new(move |rect, scale, cmds| {
+                let phys = rect.snap_physical(scale);
+                let track_w = snap_hairline_px(2.0, scale).max(1);
+                let pad_r = snap_hairline_px(4.0, scale);
+                let pad_v = snap_hairline_px(4.0, scale);
+                let track_h = (phys.h - pad_v * 2).max(1);
+                let tx = phys.x + phys.w - track_w - pad_r;
+                let ty = phys.y + pad_v;
+                cmds.push(PaintCmd::SolidQuad {
+                    rect: PhysicalRect {
+                        x: tx,
+                        y: ty,
+                        w: track_w,
+                        h: track_h,
+                    },
+                    color: track_col,
+                });
+                let min_thumb = snap_hairline_px(18.0, scale).min(track_h);
+                let thumb_h = ((track_h as f32 * (max_rows as f32 / total as f32)).round() as i32)
+                    .clamp(min_thumb, track_h);
+                let travel = (track_h - thumb_h).max(0);
+                let frac = if max_scroll > 0 {
+                    scroll_off as f32 / max_scroll as f32
+                } else {
+                    0.0
+                };
+                let thumb_y = ty + ((travel as f32) * frac).round() as i32;
+                cmds.push(PaintCmd::SolidQuad {
+                    rect: PhysicalRect {
+                        x: tx,
+                        y: thumb_y,
+                        w: track_w,
+                        h: thumb_h,
+                    },
+                    color: thumb_col,
+                });
+            }));
+        }
+
+        for (vis_idx, item) in entries[scroll_off..end_idx].iter().enumerate() {
+            let abs_idx = scroll_off + vis_idx;
+            let is_sel = abs_idx == sel_clamped;
+            let mut item_row = row()
+                .full_w()
+                .h(54.0)
+                .px(24.0)
+                .shrink(0.0)
+                .align_center()
+                .gap(13.0)
+                .border_top(1.0, v2.hair_soft)
+                .hover_bg(if is_sel { v2.tint } else { v2.elev_sub })
+                .id(WidgetId::LauncherItem(abs_idx));
+            if is_sel {
+                let blade_col = v2.sig_vivid;
+                item_row = item_row.bg(v2.tint).bg_canvas(Arc::new(move |rect, scale, cmds| {
+                    let phys = rect.snap_physical(scale);
+                    let bw = snap_hairline_px(2.0, scale).min(phys.w);
+                    if bw > 0 && phys.h > 0 {
+                        cmds.push(PaintCmd::SolidQuad {
+                            rect: PhysicalRect {
+                                x: phys.x,
+                                y: phys.y,
+                                w: bw,
+                                h: phys.h,
+                            },
+                            color: blade_col,
+                        });
+                    }
+                }));
+            }
+
+            let glyph_content = if let Some(ic) = &item.icon {
+                rgba_image(ic.key.clone(), ic.size, ic.size, Arc::clone(&ic.rgba))
+                    .w(22.0)
+                    .h(22.0)
+                    .shrink(0.0)
+            } else {
                 text(
-                    "↑↓ Select · ↵ Open · Tab Mode · Esc Close",
+                    &item.badge,
                     FontRole::Mono,
-                    10.5,
-                    tokens.text_muted,
-                ),
-                spacer(),
+                    11.0,
+                    if is_sel {
+                        v2.sig_vivid
+                    } else {
+                        v2.text_secondary
+                    },
+                )
+                .shrink(0.0)
+            };
+            let glyph_box = row()
+                .w(30.0)
+                .h(30.0)
+                .align_center()
+                .justify_center()
+                .bg(v2.zone_deep)
+                .border_all(1.0, if is_sel { v2.sig_vivid } else { v2.border_hairline })
+                .shrink(0.0)
+                .child(glyph_content);
+
+            let meta_col = col().grow(1.0).gap(2.0).clip().children([
                 text(
-                    format!("{} MATCHES", entries.len()),
+                    truncate_chars(&item.title, 44),
+                    FontRole::SansMedium,
+                    13.5,
+                    v2.text_primary,
+                )
+                .shrink(0.0),
+                text(
+                    truncate_chars(&item.subtitle, 56),
                     FontRole::Mono,
                     10.0,
-                    tokens.text_secondary,
-                ),
+                    v2.text_muted,
+                )
+                .shrink(0.0),
             ]);
 
-        let mut root = col()
-            .w(logical_w)
-            .h(logical_h)
-            .bg(palette.surface_base)
-            .children([pivot, input_row, body, footer]);
-        if config.theme.outline_1px {
-            root = root.border_all(1.0, tokens.outline);
+            let mut right_badges = row().align_center().gap(8.0).shrink(0.0);
+            if let Some(ws) = &item.ws_tag {
+                right_badges = right_badges.child(
+                    row()
+                        .px(6.0)
+                        .py(2.0)
+                        .border_all(1.0, v2.v_48)
+                        .shrink(0.0)
+                        .child(text(ws, FontRole::Mono, 9.5, v2.sig_vivid).shrink(0.0)),
+                );
+            }
+            if let Some(kc) = &item.keycap {
+                right_badges = right_badges.child(
+                    row()
+                        .px(6.0)
+                        .py(2.0)
+                        .bg(v2.zone_deep)
+                        .border_all(1.0, v2.border_hairline)
+                        .shrink(0.0)
+                        .child(text(kc, FontRole::Mono, 9.5, v2.text_secondary).shrink(0.0)),
+                );
+            }
+            if is_sel {
+                let action_cap = if item.ws_tag.is_some() {
+                    "↵ Focus"
+                } else {
+                    "↵ Open"
+                };
+                right_badges = right_badges.child(
+                    row()
+                        .px(6.0)
+                        .py(2.0)
+                        .bg(v2.zone_deep)
+                        .border_all(1.0, v2.border_hairline)
+                        .shrink(0.0)
+                        .child(text(action_cap, FontRole::Mono, 9.5, v2.text_primary).shrink(0.0)),
+                );
+            }
+
+            item_row = item_row.children([glyph_box, meta_col, right_badges]);
+            list_box = list_box.child(item_row);
         }
-        root
+
+        body.child(list_box)
     }
 }
 
 /// Spawn a desktop application command detached from `sigv-daemon`.
 pub fn spawn_detached_exec(raw_exec: &str) {
-    // Strip standard freedesktop field codes (%u, %U, %f, %F, %i, %c, %k)
     let cleaned: Vec<&str> = raw_exec
         .split_whitespace()
         .filter(|tok| !matches!(*tok, "%u" | "%U" | "%f" | "%F" | "%i" | "%c" | "%k"))
@@ -848,12 +1834,155 @@ pub fn spawn_detached_exec(raw_exec: &str) {
         .spawn();
 }
 
-/* ---------------------------------------------------------------- Desktop Scanner */
+/// Copy a text result to the Wayland clipboard using `wl-copy` without blocking.
+pub fn copy_to_wayland_clipboard(value: &str) {
+    if let Ok(mut child) = Command::new("wl-copy")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    {
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(value.as_bytes());
+        }
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+    }
+}
+
+/* ---------------------------------------------------------------- Desktop Scanner & Curated Lists */
+
+fn truncate_chars(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        s.to_string()
+    } else {
+        let mut out: String = s.chars().take(max.saturating_sub(1)).collect();
+        out.push('…');
+        out
+    }
+}
+
+fn display_app_id(raw: &str) -> String {
+    let base = raw.rsplit('.').next().unwrap_or(raw).trim();
+    if base.is_empty() {
+        return "Window".into();
+    }
+    let mut chars = base.chars();
+    match chars.next() {
+        Some(first) => format!("{}{}", first.to_uppercase(), chars.as_str()),
+        None => "Window".into(),
+    }
+}
+
+fn find_app_for_window<'a>(apps: &'a [DesktopApp], app_id: &str) -> Option<&'a DesktopApp> {
+    let low = app_id.trim().to_ascii_lowercase();
+    if low.is_empty() {
+        return None;
+    }
+    let tail = low.rsplit('.').next().unwrap_or(&low);
+    apps.iter()
+        .find(|a| {
+            a.desktop_id.eq_ignore_ascii_case(&low)
+                || a.desktop_id.eq_ignore_ascii_case(tail)
+                || a.wm_class
+                    .as_deref()
+                    .is_some_and(|w| w.eq_ignore_ascii_case(&low) || w.eq_ignore_ascii_case(tail))
+        })
+        .or_else(|| {
+            apps.iter().find(|a| {
+                a.name.to_ascii_lowercase().contains(tail)
+                    || exec_binary_stem(&a.exec)
+                        .is_some_and(|bin| bin.eq_ignore_ascii_case(tail))
+            })
+        })
+}
+
+fn exec_binary_stem(raw_exec: &str) -> Option<&str> {
+    let first = raw_exec.split_whitespace().next()?;
+    let trimmed = first.trim_matches('"');
+    Path::new(trimmed).file_name().and_then(|s| s.to_str())
+}
+
+fn app_icon_candidates(app: &DesktopApp) -> Vec<String> {
+    let mut cands = Vec::with_capacity(4);
+    if let Some(ic) = app.icon.as_deref() {
+        cands.push(ic.to_string());
+    }
+    if !app.desktop_id.is_empty() {
+        cands.push(app.desktop_id.clone());
+    }
+    if let Some(bin) = exec_binary_stem(&app.exec) {
+        cands.push(bin.to_string());
+    }
+    cands
+}
+
+fn window_icon_candidates(matched: Option<&DesktopApp>, app_id: &str) -> Vec<String> {
+    let mut cands = matched.map(app_icon_candidates).unwrap_or_default();
+    if !app_id.is_empty() {
+        cands.push(app_id.to_string());
+        let tail = app_id.rsplit('.').next().unwrap_or(app_id);
+        if tail != app_id {
+            cands.push(tail.to_string());
+        }
+    }
+    cands
+}
+
+fn resolve_app_icon(
+    cache: &mut DesktopIconCache,
+    app: &DesktopApp,
+    size_px: u32,
+) -> Option<RasterIcon> {
+    let cands = app_icon_candidates(app);
+    let refs: Vec<&str> = cands.iter().map(String::as_str).collect();
+    cache.resolve_any(&refs, size_px)
+}
+
+fn resolve_window_icon(
+    cache: &mut DesktopIconCache,
+    matched: Option<&DesktopApp>,
+    app_id: &str,
+    size_px: u32,
+) -> Option<RasterIcon> {
+    let cands = window_icon_candidates(matched, app_id);
+    let refs: Vec<&str> = cands.iter().map(String::as_str).collect();
+    cache.resolve_any(&refs, size_px)
+}
+
+fn desktop_app_to_entry(app: &DesktopApp, ws_tag: Option<String>) -> LauncherEntry {
+    let title = match &app.zh_name {
+        Some(zh) if zh != &app.name => format!("{} ({})", app.name, zh),
+        _ => app.name.clone(),
+    };
+    LauncherEntry {
+        badge: app_monogram(&app.name),
+        icon: None,
+        icon_candidates: app_icon_candidates(app),
+        icon_resolved: false,
+        title,
+        subtitle: if app.comment.is_empty() {
+            app.exec.clone()
+        } else {
+            app.comment.clone()
+        },
+        ws_tag,
+        keycap: None,
+        action: LauncherAction::SpawnDesktop(app.exec.clone()),
+        ctrl_action: Some(LauncherAction::SpawnDesktop(app.exec.clone())),
+    }
+}
 
 fn scan_desktop_entries() -> Vec<DesktopApp> {
-    let mut dirs = vec![PathBuf::from("/usr/share/applications")];
+    let mut dirs = vec![
+        PathBuf::from("/usr/share/applications"),
+        PathBuf::from("/var/lib/flatpak/exports/share/applications"),
+    ];
     if let Ok(home) = std::env::var("HOME") {
-        dirs.push(PathBuf::from(home).join(".local/share/applications"));
+        let h = PathBuf::from(home);
+        dirs.push(h.join(".local/share/applications"));
+        dirs.push(h.join(".local/share/flatpak/exports/share/applications"));
     }
 
     let mut out = Vec::new();
@@ -878,11 +2007,18 @@ fn scan_desktop_entries() -> Vec<DesktopApp> {
 
 fn parse_desktop_file(path: &Path) -> Option<DesktopApp> {
     let raw = fs::read_to_string(path).ok()?;
+    let desktop_id = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_string();
     let mut in_main = false;
     let mut name = String::new();
     let mut zh_name = None;
     let mut comment = String::new();
     let mut exec = String::new();
+    let mut icon = None;
+    let mut wm_class = None;
     let mut keywords = String::new();
     let mut no_display = false;
     let mut is_app = false;
@@ -913,6 +2049,8 @@ fn parse_desktop_file(path: &Path) -> Option<DesktopApp> {
             "Name[zh_CN]" | "Name[zh]" => zh_name = Some(v.to_string()),
             "Comment" => comment = v.to_string(),
             "Exec" => exec = v.to_string(),
+            "Icon" if !v.trim().is_empty() => icon = Some(v.trim().to_string()),
+            "StartupWMClass" if !v.trim().is_empty() => wm_class = Some(v.trim().to_string()),
             "Keywords" | "Keywords[zh_CN]" => {
                 keywords.push(' ');
                 keywords.push_str(v);
@@ -925,10 +2063,13 @@ fn parse_desktop_file(path: &Path) -> Option<DesktopApp> {
         return None;
     }
     Some(DesktopApp {
+        desktop_id,
         name,
         zh_name,
         comment,
         exec,
+        icon,
+        wm_class,
         keywords,
     })
 }
@@ -968,101 +2109,264 @@ fn app_monogram(name: &str) -> String {
     format!("{first}{second}").to_uppercase()
 }
 
-fn default_pinned_bento(apps: &[DesktopApp]) -> Vec<LauncherEntry> {
-    let preferred = ["kitty", "alacritty", "konsole", "firefox", "chromium", "dolphin"];
-    let mut picks = Vec::new();
-    for needle in preferred {
+fn build_pinned_launch(
+    apps: &[DesktopApp],
+    comp: &CompositorSnapshot,
+    icon_cache: &mut DesktopIconCache,
+    icon_px: u32,
+) -> Vec<LauncherPin> {
+    let preferred: &[(&str, &str, &str)] = &[
+        ("zed", "Zed", "ZD"),
+        ("foot", "Foot", "FT"),
+        ("kitty", "Kitty", "KT"),
+        ("alacritty", "Alacritty", "AL"),
+        ("konsole", "Konsole", "KN"),
+        ("firefox", "Firefox", "FX"),
+        ("chromium", "Chromium", "CR"),
+        ("dolphin", "Dolphin", "DL"),
+    ];
+
+    let mut pins = Vec::new();
+    for &(needle, short_name, glyph) in preferred {
+        if pins.len() >= 3 {
+            break;
+        }
+        let running = comp
+            .windows
+            .iter()
+            .find(|w| w.app_id.to_ascii_lowercase().contains(needle));
+        if let Some(win) = running {
+            let matched = find_app_for_window(apps, &win.app_id);
+            let icon = resolve_window_icon(icon_cache, matched, &win.app_id, icon_px)
+                .or_else(|| icon_cache.resolve(needle, icon_px));
+            pins.push(LauncherPin {
+                glyph: glyph.into(),
+                icon,
+                name: short_name.into(),
+                ws_tag: win.workspace_idx.map(|i| format!("WS {i:02}")),
+                action: LauncherAction::FocusWindow(win.id),
+            });
+            continue;
+        }
         if let Some(app) = apps
             .iter()
             .find(|a| a.name.to_ascii_lowercase().contains(needle) || a.exec.contains(needle))
         {
-            picks.push(LauncherEntry {
-                badge: app_monogram(&app.name),
-                title: app.name.clone(),
-                subtitle: if app.comment.is_empty() {
-                    app.exec.clone()
-                } else {
-                    app.comment.clone()
-                },
-                hint: "PINNED".into(),
+            let icon = resolve_app_icon(icon_cache, app, icon_px)
+                .or_else(|| icon_cache.resolve(needle, icon_px));
+            pins.push(LauncherPin {
+                glyph: glyph.into(),
+                icon,
+                name: short_name.into(),
+                ws_tag: None,
                 action: LauncherAction::SpawnDesktop(app.exec.clone()),
             });
         }
-        if picks.len() >= 4 {
+    }
+
+    // Pad gracefully if running in minimal test/headless environment
+    let defaults = [
+        ("ZD", "Zed", "zed"),
+        ("FT", "Foot", "foot"),
+        ("FX", "Firefox", "firefox"),
+    ];
+    for (glyph, name, cmd) in defaults {
+        if pins.len() >= 3 {
             break;
         }
+        if !pins.iter().any(|p| p.name == name) {
+            let icon = icon_cache.resolve(cmd, icon_px);
+            pins.push(LauncherPin {
+                glyph: glyph.into(),
+                icon,
+                name: name.into(),
+                ws_tag: None,
+                action: LauncherAction::SpawnDesktop(cmd.into()),
+            });
+        }
     }
-    if picks.is_empty() {
-        picks.push(LauncherEntry {
-            badge: "TM".into(),
-            title: "Terminal".into(),
-            subtitle: "Launch system terminal".into(),
-            hint: "↵ Open".into(),
-            action: LauncherAction::SpawnDesktop("konsole".into()),
-        });
-    }
-    picks
+
+    // 4th pin is always SIGV Settings v2 for instant desktop control access
+    let settings_icon = icon_cache.resolve_any(
+        &["preferences-system", "preferences-desktop", "configure"],
+        icon_px,
+    );
+    pins.push(LauncherPin {
+        glyph: "SG".into(),
+        icon: settings_icon,
+        name: "Settings v2".into(),
+        ws_tag: None,
+        action: LauncherAction::SpawnDesktop("sigv-settings".into()),
+    });
+    pins
 }
 
 fn builtin_commands() -> Vec<LauncherEntry> {
     vec![
         LauncherEntry {
-            badge: "NR".into(),
-            title: "Niri: Toggle Overview".into(),
-            subtitle: "Zoom out all workspaces & scrolling columns".into(),
-            hint: "NIRI IPC".into(),
-            action: LauncherAction::NiriRawAction(serde_json::json!({"ToggleOverview": {}})),
+            badge: ">".into(),
+            icon: None,
+            icon_candidates: Vec::new(),
+            icon_resolved: true,
+            title: "Toggle Spatial Dashboard".into(),
+            subtitle: "sigv toggle dashboard · 12-Col Swiss Overlay".into(),
+            ws_tag: None,
+            keycap: Some("Mod+A".into()),
+            action: LauncherAction::ToggleDashboard,
+            ctrl_action: None,
         },
         LauncherEntry {
-            badge: "NR".into(),
-            title: "Niri: Maximize Column".into(),
-            subtitle: "Toggle maximized width on active column".into(),
-            hint: "NIRI IPC".into(),
-            action: LauncherAction::NiriRawAction(serde_json::json!({"MaximizeColumn": {}})),
+            badge: ">".into(),
+            icon: None,
+            icon_candidates: Vec::new(),
+            icon_resolved: true,
+            title: "Switch Bar Form (Rail A <-> Tri-Island B)".into(),
+            subtitle: "sigv bar form toggle · 38px floating".into(),
+            ws_tag: None,
+            keycap: Some("Mod+B".into()),
+            action: LauncherAction::ToggleBarForm,
+            ctrl_action: None,
         },
         LauncherEntry {
-            badge: "NR".into(),
-            title: "Niri: Fullscreen Window".into(),
-            subtitle: "Toggle fullscreen on focused window".into(),
-            hint: "NIRI IPC".into(),
-            action: LauncherAction::NiriRawAction(serde_json::json!({"FullscreenWindow": {}})),
-        },
-        LauncherEntry {
-            badge: "SG".into(),
-            title: "SIGV: Toggle Dark / Light Polarity".into(),
-            subtitle: "Instant zero-decode dual polarity switch".into(),
-            hint: "THEME".into(),
+            badge: ">".into(),
+            icon: None,
+            icon_candidates: Vec::new(),
+            icon_resolved: true,
+            title: "Toggle Dark / Light Polarity".into(),
+            subtitle: "Instant zero-decode dual polarity calibration".into(),
+            ws_tag: None,
+            keycap: Some("THEME".into()),
             action: LauncherAction::TogglePolarity,
+            ctrl_action: None,
         },
         LauncherEntry {
-            badge: "SG".into(),
-            title: "SIGV: Toggle Frosted Blur / Matte Solid".into(),
-            subtitle: "Switch Niri ext-background-effect-v1 blur".into(),
-            hint: "MATERIAL".into(),
+            badge: ">".into(),
+            icon: None,
+            icon_candidates: Vec::new(),
+            icon_resolved: true,
+            title: "Toggle Frosted Blur / Matte Solid".into(),
+            subtitle: "Switch Niri ext-background-effect-v1 surface material".into(),
+            ws_tag: None,
+            keycap: Some("MAT".into()),
             action: LauncherAction::ToggleMaterial,
+            ctrl_action: None,
         },
         LauncherEntry {
-            badge: "SG".into(),
-            title: "SIGV: Bar Edge -> Left 48px".into(),
-            subtitle: "Mirror sigv-bar to left vertical rail".into(),
-            hint: "EDGE".into(),
+            badge: ">".into(),
+            icon: None,
+            icon_candidates: Vec::new(),
+            icon_resolved: true,
+            title: "Niri Overview Mode".into(),
+            subtitle: "niri msg action toggle-overview".into(),
+            ws_tag: None,
+            keycap: Some("Mod+O".into()),
+            action: LauncherAction::NiriRawAction(serde_json::json!({"ToggleOverview": {}})),
+            ctrl_action: None,
+        },
+        LauncherEntry {
+            badge: ">".into(),
+            icon: None,
+            icon_candidates: Vec::new(),
+            icon_resolved: true,
+            title: "Consume Window into Column".into(),
+            subtitle: "niri msg action consume-window-into-column".into(),
+            ws_tag: None,
+            keycap: Some("Mod+,".into()),
+            action: LauncherAction::NiriRawAction(
+                serde_json::json!({"ConsumeWindowIntoColumn": {}}),
+            ),
+            ctrl_action: None,
+        },
+        LauncherEntry {
+            badge: ">".into(),
+            icon: None,
+            icon_candidates: Vec::new(),
+            icon_resolved: true,
+            title: "Bar Edge -> Left 48px".into(),
+            subtitle: "Mirror floating sigv-bar to left vertical rail".into(),
+            ws_tag: None,
+            keycap: Some("EDGE".into()),
             action: LauncherAction::SetBarEdge("left".into()),
+            ctrl_action: None,
         },
         LauncherEntry {
-            badge: "SG".into(),
-            title: "SIGV: Bar Edge -> Bottom 38px".into(),
-            subtitle: "Restore default bottom 38px bar".into(),
-            hint: "EDGE".into(),
+            badge: ">".into(),
+            icon: None,
+            icon_candidates: Vec::new(),
+            icon_resolved: true,
+            title: "Bar Edge -> Bottom 38px".into(),
+            subtitle: "Restore default bottom floating bar".into(),
+            ws_tag: None,
+            keycap: Some("EDGE".into()),
             action: LauncherAction::SetBarEdge("bottom".into()),
+            ctrl_action: None,
         },
         LauncherEntry {
-            badge: "SG".into(),
-            title: "SIGV: Reload Configuration".into(),
-            subtitle: "Reload all modular TOML files".into(),
-            hint: "CONFIG".into(),
+            badge: ">".into(),
+            icon: None,
+            icon_candidates: Vec::new(),
+            icon_resolved: true,
+            title: "Reload SIGV Configuration".into(),
+            subtitle: "Reload all modular ~/.config/sigv/*.toml files".into(),
+            ws_tag: None,
+            keycap: Some("TOML".into()),
             action: LauncherAction::ReloadConfig,
+            ctrl_action: None,
         },
     ]
+}
+
+fn curated_config_files() -> Vec<LauncherEntry> {
+    let home = std::env::var("HOME").unwrap_or_else(|_| "/home".into());
+    let cfg_root = sigv_config::config_dir();
+    let candidates = [
+        (
+            "theme.toml",
+            cfg_root.join("theme.toml"),
+            "OKLCH Chroma, Polarity & Mineral Grain",
+        ),
+        (
+            "bar.toml",
+            cfg_root.join("bar.toml"),
+            "Floating Form A/B & W4 Vernier",
+        ),
+        (
+            "config.kdl",
+            PathBuf::from(&home).join(".config/niri/config.kdl"),
+            "Niri 26.04 Outputs, Blur & Keybinds",
+        ),
+    ];
+    let mut out = Vec::new();
+    for (name, path, desc) in candidates {
+        let size = path.metadata().ok().map(|m| m.len()).unwrap_or(0);
+        out.push(LauncherEntry {
+            badge: "~".into(),
+            icon: None,
+            icon_candidates: vec!["text-x-generic".into(), "application-x-generic".into()],
+            icon_resolved: false,
+            title: name.into(),
+            subtitle: format!("{} · {}", path.display(), desc),
+            ws_tag: None,
+            keycap: Some(if size > 0 {
+                format_file_size(size)
+            } else {
+                "CFG".into()
+            }),
+            action: LauncherAction::SpawnDesktop(format!("xdg-open \"{}\"", path.display())),
+            ctrl_action: None,
+        });
+    }
+    out
+}
+
+fn format_file_size(bytes: u64) -> String {
+    if bytes >= 1024 * 1024 {
+        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    } else if bytes >= 1024 {
+        format!("{:.1} KB", bytes as f64 / 1024.0)
+    } else {
+        format!("{bytes} B")
+    }
 }
 
 /* ---------------------------------------------------------------- Safe Recursive Calculator */
@@ -1073,7 +2377,10 @@ pub fn eval_math(expr: &str) -> Result<f64, String> {
     let val = parser.parse_expr()?;
     parser.skip_ws();
     if !parser.is_eof() {
-        return Err(format!("Unexpected character '{}'", parser.peek().unwrap_or('?')));
+        return Err(format!(
+            "Unexpected character '{}'",
+            parser.peek().unwrap_or('?')
+        ));
     }
     if !val.is_finite() {
         return Err("Math overflow or division by zero".into());
@@ -1210,7 +2517,6 @@ impl<'a> MathParser<'a> {
             return Ok(val);
         }
 
-        // Constants `pi` / `e`
         let rest = std::str::from_utf8(&self.bytes[self.pos..]).unwrap_or("");
         if rest.starts_with("pi") || rest.starts_with("PI") {
             self.pos += 2;
@@ -1246,12 +2552,93 @@ impl<'a> MathParser<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sigv_ipc::{CompositorBackend, MockCompositorBackend};
 
     #[test]
     fn recursive_calculator_evaluates_safely() {
         assert_eq!(eval_math("(1920 * 1.25) / 2").unwrap(), 1200.0);
+        assert_eq!(eval_math("1920 / 16 * 9").unwrap(), 1080.0);
         assert_eq!(eval_math("2 ^ 10 - 24").unwrap(), 1000.0);
         assert!(eval_math("10 / 0").is_err());
         assert!(eval_math("((1+2)").is_err());
+    }
+
+    #[test]
+    fn launcher_v2_empty_apps_shows_three_visible_rows_and_four_pins_with_full_scrolling() {
+        let comp = MockCompositorBackend::default().snapshot();
+        let mut lc = LauncherController::default();
+        lc.open(&comp, MotionSpec::default(), Instant::now());
+        assert_eq!(lc.cached_pins.len(), 4);
+        assert_eq!(lc.visible_rows(), 3);
+        assert!(lc.cached_entries.len() >= comp.windows.len());
+        assert!(
+            lc.cached_entries[0]
+                .ws_tag
+                .as_deref()
+                .is_some_and(|s| s.contains("RUNNING"))
+        );
+
+        let spec = lc
+            .overlay_spec(&SigvConfig::default(), MotionSpec::default(), Instant::now())
+            .expect("launcher spec");
+        assert_eq!(spec.width, 666);
+        assert_eq!(spec.height, 436);
+        assert_eq!(spec.blur_rects, vec![(0, 0, 660, 430)]);
+        assert_eq!(spec.input_rects, vec![(0, 0, 660, 430)]);
+    }
+
+    #[test]
+    fn launcher_v2_scrolls_beyond_visible_viewport_with_keys_and_wheel() {
+        use sigv_render::wayland::Keysym;
+
+        let comp = MockCompositorBackend::default().snapshot();
+        let motion = MotionSpec::default();
+        let now = Instant::now();
+        let mut lc = LauncherController::default();
+        lc.open(&comp, motion, now);
+        lc.set_tab(LauncherMode::Commands as u8, &comp, motion, now);
+
+        // Built-in commands list has 9 entries, viewport displays 5 rows.
+        assert_eq!(lc.cached_entries.len(), 9);
+        assert_eq!(lc.visible_rows(), 5);
+        assert_eq!(lc.selected, 0);
+        assert_eq!(lc.scroll_offset, 0);
+
+        let down_ev = ShellKeyEvent {
+            keysym: Keysym::new(0xff54),
+            utf8: None,
+            ctrl: false,
+            alt: false,
+            shift: false,
+        };
+        let up_ev = ShellKeyEvent {
+            keysym: Keysym::new(0xff52),
+            utf8: None,
+            ctrl: false,
+            alt: false,
+            shift: false,
+        };
+
+        // Press Down 6 times: reaches index 6, pushing viewport scroll_offset to 2 (rows 2..7).
+        for _ in 0..6 {
+            let (changed, _) = lc.on_key(down_ev.clone(), &comp, motion, now);
+            assert!(changed);
+        }
+        assert_eq!(lc.selected, 6);
+        assert_eq!(lc.scroll_offset, 2);
+
+        // Wheel scroll down by 2 detents: hits max_scroll (4) and keeps selection visible.
+        assert!(lc.scroll_list(1.0));
+        assert!(lc.scroll_list(1.0));
+        assert_eq!(lc.scroll_offset, 4);
+        assert!(!lc.scroll_list(1.0));
+
+        // Wrap around from index 0 with Up jumps to bottom entry & max scroll.
+        lc.select_test_index(0);
+        assert_eq!(lc.scroll_offset, 0);
+        let (changed, _) = lc.on_key(up_ev, &comp, motion, now);
+        assert!(changed);
+        assert_eq!(lc.selected, 8);
+        assert_eq!(lc.scroll_offset, 4);
     }
 }

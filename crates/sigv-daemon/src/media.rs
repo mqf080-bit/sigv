@@ -1,12 +1,12 @@
 //! `sigv-media` — M1 Per-Track Independent Album Chroma + 32-Band FFT Visualizer + Linear
 //! MPRIS2 Seekbar (`SURFACES.md §1.4`).
 //!
-//! 1:1 aligned with Stage 2 `surfaces.css`:
-//! - Full-bleed 388x220 cover artwork sleeve with floating top-left MPRIS2 badge & top-right
-//!   3-color Per-Track Album Chroma swatch overlay
+//! 1:1 aligned with Stage 2 `surfaces.css` with a strict 1:1 square album sleeve:
+//! - Full-bleed 388x388 strictly square cover artwork sleeve with floating top-left MPRIS2 badge
+//!   & top-right 3-color Per-Track Album Chroma swatch overlay
 //! - Edge-snapped 100%-width 32-band logarithmic FFT bars with gravity peak caps (strict 0Hz
 //!   when Paused/Stopped or unmapped!)
-//! - Linear seekbar + transport bar + Shuffle/Repeat/Queue quick toggles
+//! - Linear seekbar + transport bar + Shuffle/Repeat quick toggles
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -32,9 +32,8 @@ use sigv_render::{LogicalRect, PhysicalRect, SurfaceId, snap_hairline_px};
 use sigv_sys::{MediaSnapshot, PlaybackStatus};
 
 const MEDIA_W: u32 = 388;
-const MEDIA_H: u32 = 468;
-const COVER_W: u32 = 388;
-const COVER_H: u32 = 220;
+const COVER_DIM: u32 = MEDIA_W;
+const MEDIA_H: u32 = COVER_DIM + 236;
 const FFT_BANDS: usize = 32;
 
 const ICON_PREV_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="#ffffff">
@@ -80,7 +79,7 @@ enum MediaPhase {
 struct CachedCover {
     art_url: String,
     extraction: ExtractionResult,
-    rgba_thumb: Arc<Vec<u8>>,
+    rgba_square: Arc<Vec<u8>>,
 }
 
 /// Stateful controller for `sigv-media` and Per-Track Album Chroma isolation.
@@ -157,6 +156,68 @@ impl MediaController {
         self.local_seek_override = Some(frac.clamp(0.0, 1.0));
     }
 
+    /// Current seek progress `0.0..=1.0`, honoring any active local scrub override.
+    pub fn seek_fraction(&self, media: &MediaSnapshot) -> f32 {
+        self.local_seek_override.unwrap_or_else(|| {
+            if media.length_us > 0 {
+                (media.position_us as f32 / media.length_us as f32).clamp(0.0, 1.0)
+            } else {
+                0.0
+            }
+        })
+    }
+
+    /// Return cached 1:1 square cover artwork `(key, width, height, rgba)` for `kit::pixel_aperture_artwork`.
+    pub fn album_art_rgba(&self) -> Option<(String, u32, u32, Arc<Vec<u8>>)> {
+        self.cached_cover.as_ref().map(|c| {
+            (
+                format!("album:{}#sq{}", c.art_url, COVER_DIM),
+                COVER_DIM,
+                COVER_DIM,
+                Arc::clone(&c.rgba_square),
+            )
+        })
+    }
+
+    /// Advance shared 32-band gravity peaks while an external FFT host (e.g. `sigv-dashboard`) is playing.
+    pub fn advance_shared_fft(&mut self, media: &MediaSnapshot, now: Instant) {
+        if media.status == PlaybackStatus::Playing {
+            let dt = now
+                .saturating_duration_since(self.last_fft_tick)
+                .as_secs_f32()
+                .min(0.1);
+            let t = now.saturating_duration_since(self.epoch).as_secs_f32();
+            for (i, peak) in self.peaks.iter_mut().enumerate() {
+                let lvl = sample_band_level(i, t);
+                if lvl >= *peak {
+                    *peak = lvl;
+                } else {
+                    *peak = (*peak - dt * 1.45).max(lvl);
+                }
+            }
+            self.last_fft_tick = now;
+        } else {
+            self.peaks = [0.0; FFT_BANDS];
+        }
+    }
+
+    /// Sample current 32-band normalized levels & gravity peaks (flat zeros when paused/stopped).
+    pub fn fft_levels_and_peaks(&self, media: &MediaSnapshot, now: Instant) -> ([f32; 32], [f32; 32]) {
+        if media.status != PlaybackStatus::Playing {
+            return ([0.0; 32], [0.0; 32]);
+        }
+        let t = now.saturating_duration_since(self.epoch).as_secs_f32();
+        let mut levels = [0.0_f32; 32];
+        for (i, lvl) in levels.iter_mut().enumerate() {
+            *lvl = sample_band_level(i, t);
+        }
+        let mut peaks = self.peaks;
+        for i in 0..32 {
+            peaks[i] = peaks[i].max(levels[i]);
+        }
+        (levels, peaks)
+    }
+
     /// Synchronize Per-Track Album Chroma & decoded RGBA cover artwork whenever `art_url` changes.
     pub fn sync_album_art(&mut self, media: &MediaSnapshot) {
         let Some(url) = media.art_url.as_deref().filter(|s| !s.is_empty()) else {
@@ -184,17 +245,17 @@ impl MediaController {
         let Ok(extraction) = extract_from_dynamic_image(&img, ChromaTuning::default()) else {
             return;
         };
-        let thumb = img
+        let square_thumb = img
             .resize_to_fill(
-                COVER_W,
-                COVER_H,
+                COVER_DIM,
+                COVER_DIM,
                 image::imageops::FilterType::Triangle,
             )
             .to_rgba8();
         self.cached_cover = Some(CachedCover {
             art_url: url.to_string(),
             extraction,
-            rgba_thumb: Arc::new(thumb.into_raw()),
+            rgba_square: Arc::new(square_thumb.into_raw()),
         });
     }
 
@@ -386,15 +447,17 @@ impl MediaController {
         };
         let hair = tokens.border_hairline;
 
-        // 1. Top 388x220 Full-Bleed Cover Artwork Sleeve with Floating Corner Badges (1:1 Mockup)
+        // 1. Top 388x388 Strictly Square Full-Bleed Cover Artwork Sleeve with Floating Corner Badges
         let status_label = match media.status {
             PlaybackStatus::Playing => "MPRIS2 · PLAYING",
             PlaybackStatus::Paused => "MPRIS2 · PAUSED",
             PlaybackStatus::Stopped => "MPRIS2 · STOPPED",
         };
+        let sleeve_side = logical_w;
         let mut sleeve = col()
-            .w(logical_w)
-            .h(COVER_H as f32)
+            .w(sleeve_side)
+            .h(sleeve_side)
+            .shrink(0.0)
             .px(18.0)
             .py(16.0)
             .children([row().full_w().align_center().justify_between().children([
@@ -422,10 +485,10 @@ impl MediaController {
 
         if let Some(cov) = &self.cached_cover {
             sleeve = sleeve.bg_image(
-                format!("album:{}", cov.art_url),
-                COVER_W,
-                COVER_H,
-                Arc::clone(&cov.rgba_thumb),
+                format!("album:{}#sq{}", cov.art_url, COVER_DIM),
+                COVER_DIM,
+                COVER_DIM,
+                Arc::clone(&cov.rgba_square),
             );
         } else {
             let c1 = tokens.sig_vivid.with_alpha_f32(0.32);
@@ -680,8 +743,8 @@ impl MediaController {
             .full_w()
             .grow(1.0)
             .px(24.0)
-            .py(18.0)
-            .gap(12.0)
+            .py(16.0)
+            .gap(10.0)
             .children([
                 meta_col,
                 fft_viz,

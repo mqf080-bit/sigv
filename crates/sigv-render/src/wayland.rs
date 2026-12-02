@@ -20,8 +20,9 @@ use smithay_client_toolkit::compositor::{
 };
 use smithay_client_toolkit::output::{OutputHandler, OutputState};
 use smithay_client_toolkit::registry::{ProvidesRegistryState, RegistryState};
+pub use smithay_client_toolkit::seat::keyboard::Keysym;
 use smithay_client_toolkit::seat::keyboard::{
-    KeyEvent, KeyboardHandler, Keymap, Keysym, Modifiers, RawModifiers,
+    KeyEvent, KeyboardHandler, Keymap, Modifiers, RawModifiers,
 };
 use smithay_client_toolkit::seat::pointer::{PointerEvent, PointerEventKind, PointerHandler};
 use smithay_client_toolkit::seat::{Capability, SeatHandler, SeatState};
@@ -57,6 +58,7 @@ use crate::atlas::TextAndAtlasEngine;
 use crate::gpu::{FrameTransform, GpuContext, GpuError, GpuSurface};
 use crate::layout::{
     ComputedScene, Concept3Snap, Element, SceneInteraction, WidgetId, compute_scene_interactive,
+    supports_concept3_snap,
 };
 use crate::text_input::{PendingImeUpdate, PreeditState};
 use crate::tokens::V2Metrics;
@@ -134,7 +136,7 @@ pub enum OverlayLayer {
     Overlay,
 }
 
-/// Anchor presets for transient layer surfaces (`sigv-osd`, `sigv-notify`, `sigv-launcher`, etc.).
+/// Anchor presets for transient layer surfaces (`sigv-osd`, `sigv-notify`, `sigv-launcher`, `sigv-dashboard`, etc.).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OverlayAnchor {
     BottomCenter,
@@ -145,6 +147,7 @@ pub enum OverlayAnchor {
     TopLeft,
     LeftCenter,
     Center,
+    FullScreen,
 }
 
 impl OverlayAnchor {
@@ -158,6 +161,7 @@ impl OverlayAnchor {
             Self::TopLeft => Anchor::TOP | Anchor::LEFT,
             Self::LeftCenter => Anchor::LEFT,
             Self::Center => Anchor::empty(),
+            Self::FullScreen => Anchor::TOP | Anchor::BOTTOM | Anchor::LEFT | Anchor::RIGHT,
         }
     }
 }
@@ -332,6 +336,8 @@ pub trait ShellApp {
     fn on_wallpaper_viewport_size(&mut self, phys_w: u32, phys_h: u32);
     /// Notify application of the active output's logical viewport dimensions `(w, h)`.
     fn on_output_logical_size(&mut self, _logical_w: u32, _logical_h: u32) {}
+    /// Notify application when a surface's Wayland fractional scale factor changes (e.g. 1.0 -> 1.2 / 1.25).
+    fn on_surface_scale(&mut self, _surface: &SurfaceId, _scale: f32) {}
     fn ready_wallpaper(&self) -> Option<ReadyWallpaper>;
     fn build_bar(&self, logical_w: f32, logical_h: f32, scale: f32) -> Element;
 
@@ -412,6 +418,7 @@ struct WallpaperSurface {
     configured: bool,
     rendered_path: Option<PathBuf>,
     rendered_phys: (u32, u32),
+    rendered_logical: (u32, u32),
 }
 
 impl Drop for WallpaperSurface {
@@ -626,11 +633,16 @@ impl Concept3Tracker {
         }
         self.hovered = next;
         self.hover_started = now;
-        self.hover_animating = self.hovered.is_some() && motion_scale > 0.01;
+        let c3_eligible = self.hovered.as_ref().is_some_and(supports_concept3_snap);
+        self.hover_animating = c3_eligible && motion_scale > 0.01;
         true
     }
 
     fn on_press(&mut self, wid: WidgetId, now: Instant, motion_scale: f32) {
+        if !supports_concept3_snap(&wid) {
+            self.pressed = None;
+            return;
+        }
         self.pressed = Some(wid.clone());
         if motion_scale <= 0.01 {
             self.snap_widget = Some(wid);
@@ -914,9 +926,9 @@ impl HostState {
         let lh = ov.logical_h as i32;
         let mut desired: Vec<(i32, i32, i32, i32)> = Vec::new();
 
-        if ov.spec.blur_enabled && lw > 0 && lh > 0 {
-            // Intersect blur region with the active logical curtain clip so frosted glass sweeps
-            // cleanly with the 90-degree GPU Scissor curtain instead of popping full-size.
+        if ov.spec.blur_enabled && lw > 0 && lh > 0 && ov.spec.transform.opacity >= 0.05 {
+            // Intersect blur region with the active logical curtain clip & slide offset so
+            // frosted glass tracks both 90-degree curtains and slide-fade reveals cleanly.
             let curtain = ov.spec.transform.logical_curtain_rect(lw, lh);
             let curtain_empty = matches!(curtain, Some((_, _, cw, ch)) if cw <= 0 || ch <= 0);
             if !curtain_empty {
@@ -928,23 +940,34 @@ impl HostState {
                         let y1 = (a.1 + a.3).min(b.1 + b.3);
                         (x0, y0, (x1 - x0).max(0), (y1 - y0).max(0))
                     };
-                if ov.spec.blur_rects.is_empty() {
+                let dx = ov.spec.transform.offset_x.round() as i32;
+                let dy = ov.spec.transform.offset_y.round() as i32;
+                let base_rects: Vec<(i32, i32, i32, i32)> = if !ov.spec.blur_rects.is_empty() {
+                    ov.spec.blur_rects.clone()
+                } else if let Some(sc) = ov.last_scene.as_ref()
+                    && !sc.surface_regions.is_empty()
+                {
+                    sc.surface_regions
+                        .iter()
+                        .filter_map(|r| {
+                            let x = r.x.round() as i32;
+                            let y = r.y.round() as i32;
+                            let w = ((r.x + r.w).round() as i32 - x).max(0);
+                            let h = ((r.y + r.h).round() as i32 - y).max(0);
+                            (w > 0 && h > 0).then_some((x, y, w, h))
+                        })
+                        .collect()
+                } else {
+                    vec![(0, 0, lw, lh)]
+                };
+                for &(x, y, w, h) in &base_rects {
+                    let shifted = intersect((x + dx, y + dy, w, h), (0, 0, lw, lh));
                     let r = match curtain {
-                        Some(c) => intersect((0, 0, lw, lh), c),
-                        None => (0, 0, lw, lh),
+                        Some(c) => intersect(shifted, c),
+                        None => shifted,
                     };
                     if r.2 > 0 && r.3 > 0 {
                         desired.push(r);
-                    }
-                } else {
-                    for &(x, y, w, h) in &ov.spec.blur_rects {
-                        let r = match curtain {
-                            Some(c) => intersect((x, y, w, h), c),
-                            None => (x, y, w, h),
-                        };
-                        if r.2 > 0 && r.3 > 0 {
-                            desired.push(r);
-                        }
                     }
                 }
             }
@@ -1030,6 +1053,7 @@ impl HostState {
                 configured: false,
                 rendered_path: None,
                 rendered_phys: (0, 0),
+                rendered_logical: (0, 0),
             });
             let _ = self.conn.flush();
         } else {
@@ -1047,18 +1071,66 @@ impl HostState {
 
         let phys_w = ((ws.logical_w as f32) * ws.scale).round().max(1.0) as u32;
         let phys_h = ((ws.logical_h as f32) * ws.scale).round().max(1.0) as u32;
+        let cur_logical = (ws.logical_w, ws.logical_h);
 
-        let Some(ready) = self.app.ready_wallpaper() else {
+        let ready = self.app.ready_wallpaper();
+        let needs_decode = ready
+            .as_ref()
+            .is_none_or(|r| r.phys_w != phys_w || r.phys_h != phys_h);
+        if needs_decode {
             self.app.on_wallpaper_viewport_size(phys_w, phys_h);
-            return;
-        };
-        if ready.phys_w != phys_w || ready.phys_h != phys_h {
-            self.app.on_wallpaper_viewport_size(phys_w, phys_h);
+            // If we already have a committed buffer from the previous scale (e.g. during live
+            // `niri msg output scale` transition), immediately update `wp_viewport.set_destination`
+            // so the wallpaper never clips or drifts while any async resize completes.
+            if ws.rendered_phys.0 > 0 && ws.rendered_phys.1 > 0 && ws.rendered_logical != cur_logical
+            {
+                if let Some(vp) = &ws.viewport {
+                    vp.set_destination(ws.logical_w as i32, ws.logical_h as i32);
+                } else {
+                    ws.layer
+                        .wl_surface()
+                        .set_buffer_scale(ws.scale.round().max(1.0) as i32);
+                }
+                ws.layer.wl_surface().damage_buffer(
+                    0,
+                    0,
+                    ws.rendered_phys.0 as i32,
+                    ws.rendered_phys.1 as i32,
+                );
+                ws.layer.commit();
+                ws.rendered_logical = cur_logical;
+                let _ = self.conn.flush();
+            }
             return;
         }
+        let Some(ready) = ready else {
+            return;
+        };
+
         if ws.rendered_path.as_ref() == Some(&ready.path)
             && ws.rendered_phys == (ready.phys_w, ready.phys_h)
         {
+            if ws.rendered_logical == cur_logical {
+                return;
+            }
+            // Same physical resolution (e.g. 1920x1080 @ 1.0x -> 1536x864 @ 1.25x): keep the
+            // existing wl_shm buffer zero-copy and commit the updated logical viewport destination!
+            if let Some(vp) = &ws.viewport {
+                vp.set_destination(ws.logical_w as i32, ws.logical_h as i32);
+            } else {
+                ws.layer
+                    .wl_surface()
+                    .set_buffer_scale(ws.scale.round().max(1.0) as i32);
+            }
+            ws.layer.wl_surface().damage_buffer(
+                0,
+                0,
+                ready.phys_w as i32,
+                ready.phys_h as i32,
+            );
+            ws.layer.commit();
+            ws.rendered_logical = cur_logical;
+            let _ = self.conn.flush();
             return;
         }
 
@@ -1098,6 +1170,7 @@ impl HostState {
         ws.pool = Some(pool);
         ws.rendered_path = Some(ready.path.clone());
         ws.rendered_phys = (ready.phys_w, ready.phys_h);
+        ws.rendered_logical = cur_logical;
         let _ = self.conn.flush();
     }
 
@@ -1145,6 +1218,11 @@ impl HostState {
                     ov.layer.set_size(ov.spec.width, ov.spec.height);
                     let (mt, mr, mb, ml) = ov.spec.margin;
                     ov.layer.set_margin(mt, mr, mb, ml);
+                    ov.layer.set_exclusive_zone(if ov.spec.anchor == OverlayAnchor::FullScreen {
+                        -1
+                    } else {
+                        0
+                    });
                     ov.layer.set_keyboard_interactivity(if ov.spec.keyboard_exclusive {
                         KeyboardInteractivity::Exclusive
                     } else {
@@ -1192,6 +1270,11 @@ impl HostState {
                 layer.set_size(spec.width, spec.height);
                 let (mt, mr, mb, ml) = spec.margin;
                 layer.set_margin(mt, mr, mb, ml);
+                layer.set_exclusive_zone(if spec.anchor == OverlayAnchor::FullScreen {
+                    -1
+                } else {
+                    0
+                });
                 layer.set_keyboard_interactivity(if spec.keyboard_exclusive {
                     KeyboardInteractivity::Exclusive
                 } else {
@@ -1458,9 +1541,9 @@ impl HostState {
     fn handle_key_event(&mut self, event: KeyEvent) {
         let target_sid = self.focused_keyboard_surface.clone().or_else(|| {
             self.overlays
-                .get(&SurfaceId::Launcher)
-                .filter(|ov| ov.spec.keyboard_exclusive)
-                .map(|_| SurfaceId::Launcher)
+                .iter()
+                .find(|(_, ov)| ov.spec.keyboard_exclusive)
+                .map(|(sid, _)| sid.clone())
         });
         let Some(sid) = target_sid else {
             return;
@@ -1679,6 +1762,7 @@ impl CompositorHandler for HostState {
         if surface.id() == self.bar_layer.wl_surface().id() {
             if self._bar_frac_scale.is_none() {
                 self.scale = factor;
+                self.app.on_surface_scale(&SurfaceId::Bar, factor);
                 self.dirty = true;
                 self.render_bar_if_dirty(qh);
             }
@@ -1696,6 +1780,7 @@ impl CompositorHandler for HostState {
             && ov._frac_scale.is_none()
         {
             ov.scale = factor;
+            self.app.on_surface_scale(&sid, factor);
             ov.layout_dirty = true;
             ov.paint_dirty = true;
             self.render_overlay_if_dirty(&sid, qh, Instant::now());
@@ -2270,6 +2355,7 @@ impl Dispatch<WpFractionalScaleV1, ScaleTarget> for HostState {
                 ScaleTarget::Bar => {
                     if (new_scale - state.scale).abs() > 0.001 {
                         state.scale = new_scale;
+                        state.app.on_surface_scale(&SurfaceId::Bar, new_scale);
                         state.dirty = true;
                         state.render_bar_if_dirty(qh);
                     }
@@ -2290,6 +2376,7 @@ impl Dispatch<WpFractionalScaleV1, ScaleTarget> for HostState {
                         && (new_scale - ov.scale).abs() > 0.001
                     {
                         ov.scale = new_scale;
+                        state.app.on_surface_scale(sid, new_scale);
                         ov.layout_dirty = true;
                         ov.paint_dirty = true;
                         let sid_owned = sid.clone();

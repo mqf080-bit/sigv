@@ -28,7 +28,14 @@ pub enum WidgetId {
     StatusCluster,
     ClockTrigger,
     LauncherTab(u8),
+    LauncherPin(usize),
     LauncherItem(usize),
+    LauncherCalcCopy,
+    DashboardDismiss,
+    DashboardModule(u8),
+    DashboardWorkspace(u8),
+    DashboardToggle(u8),
+    DashboardOpenCalendar,
     NotifyCard(u32),
     NotifyDismiss(u32),
     NotifyAction(u32, String),
@@ -213,13 +220,43 @@ impl Element {
         self
     }
 
+    pub fn pt(mut self, px: f32) -> Self {
+        self.style.padding.top = length(px);
+        self
+    }
+
+    pub fn pb(mut self, px: f32) -> Self {
+        self.style.padding.bottom = length(px);
+        self
+    }
+
+    pub fn pl(mut self, px: f32) -> Self {
+        self.style.padding.left = length(px);
+        self
+    }
+
+    pub fn pr(mut self, px: f32) -> Self {
+        self.style.padding.right = length(px);
+        self
+    }
+
     pub fn gap(mut self, px: f32) -> Self {
         self.style.gap = Size::length(px);
         self
     }
 
+    pub fn align_start(mut self) -> Self {
+        self.style.align_items = Some(AlignItems::FlexStart);
+        self
+    }
+
     pub fn align_center(mut self) -> Self {
         self.style.align_items = Some(AlignItems::Center);
+        self
+    }
+
+    pub fn align_end(mut self) -> Self {
+        self.style.align_items = Some(AlignItems::FlexEnd);
         self
     }
 
@@ -382,6 +419,17 @@ pub fn blade_h(width_px: f32, color: Rgba8) -> Element {
 
 /// Crisp text leaf measured once via `cosmic-text` and cached for painting.
 pub fn text(content: impl Into<String>, role: FontRole, font_size: f32, color: Rgba8) -> Element {
+    text_lh(content, role, font_size, (font_size * 1.25).ceil(), color)
+}
+
+/// Crisp text leaf with explicit logical `line_height` (e.g. tight `0.90`-`0.96` hero display numerals).
+pub fn text_lh(
+    content: impl Into<String>,
+    role: FontRole,
+    font_size: f32,
+    line_height: f32,
+    color: Rgba8,
+) -> Element {
     let style = Style {
         min_size: Size {
             width: length(0.0_f32),
@@ -404,7 +452,7 @@ pub fn text(content: impl Into<String>, role: FontRole, font_size: f32, color: R
             content: content.into(),
             role,
             font_size,
-            line_height: (font_size * 1.25).ceil(),
+            line_height: line_height.max(1.0),
             color,
         },
         children: Vec::new(),
@@ -818,13 +866,19 @@ fn build_taffy_recursive(
     el_idx
 }
 
-fn supports_press_detent(wid: &WidgetId) -> bool {
+/// Returns `true` when `wid` should animate with locked `Concept 03 · Offset Wireframe Snap`.
+/// Non-button containers (sliders, module hover zones, full-width rows, tabs) opt out cleanly.
+pub fn supports_concept3_snap(wid: &WidgetId) -> bool {
     !matches!(
         wid,
         WidgetId::ControlSlider(_)
             | WidgetId::MediaSeek
             | WidgetId::WorkspaceRail
             | WidgetId::NotifyCard(_)
+            | WidgetId::DashboardModule(_)
+            | WidgetId::DashboardDismiss
+            | WidgetId::LauncherTab(_)
+            | WidgetId::LauncherItem(_)
     )
 }
 
@@ -864,7 +918,7 @@ fn emit_recursive(
     let supports_c3 = nodes[idx]
         .id
         .as_ref()
-        .is_some_and(supports_press_detent);
+        .is_some_and(supports_concept3_snap);
     let is_pressed = supports_c3
         && nodes[idx]
             .id
@@ -1192,5 +1246,43 @@ mod tests {
         assert_eq!(scene.hit_test(20.0, 19.0), Some(&WidgetId::WorkspaceSlot(1)));
         assert_eq!(scene.hit_test(950.0, 19.0), Some(&WidgetId::ClockTrigger));
         assert_eq!(scene.hit_test(500.0, 19.0), None);
+    }
+
+    #[test]
+    fn single_line_labels_never_wrap_spuriously_at_fractional_scales() {
+        let mut engine = TextAndAtlasEngine::new();
+        for scale in [1.0_f32, 1.1, 1.2, 1.25, 1.3, 1.4, 1.5, 1.75, 2.0] {
+            let root = row()
+                .w(1200.0)
+                .h(24.0)
+                .align_center()
+                .children([
+                    row().align_center().gap(9.0).shrink(0.0).children([
+                        square(4.0, Rgba8::rgb(255, 128, 0)),
+                        text(
+                            "SIGV // DASHBOARD",
+                            FontRole::Mono,
+                            10.0,
+                            Rgba8::rgb(220, 224, 232),
+                        )
+                        .shrink(0.0),
+                    ]),
+                    spacer(),
+                    text("ESC CLOSE", FontRole::Mono, 9.5, Rgba8::rgb(220, 224, 232)).shrink(0.0),
+                ]);
+            let scene = compute_scene(root, Some(1200.0), Some(24.0), scale, None, &mut engine);
+            let mut text_runs = 0;
+            for cmd in &scene.commands {
+                if let PaintCmd::TextRun { buffer, .. } = cmd {
+                    text_runs += 1;
+                    assert_eq!(
+                        buffer.layout_runs().count(),
+                        1,
+                        "spurious wrap detected at fractional scale {scale}"
+                    );
+                }
+            }
+            assert_eq!(text_runs, 2);
+        }
     }
 }

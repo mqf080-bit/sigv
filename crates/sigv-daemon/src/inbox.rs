@@ -214,6 +214,27 @@ impl InboxController {
         matches!(self.phase, InboxPhase::Open | InboxPhase::Entering)
     }
 
+    /// Live weather data from `inbox.weather` helper (or crisp default baseline).
+    pub fn weather_data(&self) -> WeatherData {
+        self.weather.clone().unwrap_or_default()
+    }
+
+    /// Today's sorted agenda events from `inbox.agenda` helper (or empty if none scheduled).
+    pub fn today_agenda(&self) -> Vec<AgendaEvent> {
+        let today_iso = Local::now().format("%Y-%m-%d").to_string();
+        let mut today: Vec<AgendaEvent> = self
+            .agenda
+            .iter()
+            .filter(|ev| ev.date.is_empty() || ev.date == today_iso)
+            .cloned()
+            .collect();
+        if today.is_empty() && !self.agenda.is_empty() {
+            today = self.agenda.iter().take(3).cloned().collect();
+        }
+        today.sort_by(|a, b| a.time.cmp(&b.time));
+        today
+    }
+
     pub fn set_output_logical_height(&mut self, h: u32) {
         if h >= 480 {
             self.output_logical_h = h;

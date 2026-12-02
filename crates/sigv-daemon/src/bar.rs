@@ -1257,6 +1257,7 @@ mod tests {
         let comp = CompositorSnapshot {
             backend_name: "mock".into(),
             workspaces: mk_ws(4, 1),
+            windows: Vec::new(),
             focused_window_app_id: Some("kitty".into()),
             focused_window_title: Some(
                 "Very long window title that must never push the centered media pill off axis"
@@ -1325,6 +1326,7 @@ mod tests {
         let comp = CompositorSnapshot {
             backend_name: "mock".into(),
             workspaces: mk_ws(5, 2),
+            windows: Vec::new(),
             focused_window_app_id: Some("zed".into()),
             focused_window_title: Some("bar.rs".into()),
         };

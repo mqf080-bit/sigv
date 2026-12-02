@@ -38,10 +38,24 @@ pub struct WorkspaceInfo {
     pub window_count: u32,
 }
 
+/// Live compositor window entry driving `sigv-launcher v2` (`WS XX · RUNNING`)
+/// and `sigv-dashboard` quick workspace cards.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WindowInfo {
+    pub id: u64,
+    pub title: String,
+    pub app_id: String,
+    pub workspace_id: Option<u64>,
+    pub workspace_idx: Option<u8>,
+    pub is_focused: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct CompositorSnapshot {
     pub backend_name: String,
     pub workspaces: Vec<WorkspaceInfo>,
+    #[serde(default)]
+    pub windows: Vec<WindowInfo>,
     pub focused_window_title: Option<String>,
     pub focused_window_app_id: Option<String>,
 }
@@ -115,6 +129,21 @@ impl NiriSharedState {
             .collect();
         workspaces.sort_by_key(|w| (w.output.clone(), w.idx));
 
+        let ws_idx_by_id: BTreeMap<u64, u8> = self.workspaces.iter().map(|w| (w.id, w.idx)).collect();
+        let mut windows: Vec<WindowInfo> = self
+            .windows
+            .values()
+            .map(|w| WindowInfo {
+                id: w.id,
+                title: w.title.clone().unwrap_or_default(),
+                app_id: w.app_id.clone().unwrap_or_default(),
+                workspace_id: w.workspace_id,
+                workspace_idx: w.workspace_id.and_then(|wid| ws_idx_by_id.get(&wid).copied()),
+                is_focused: w.is_focused || self.focused_window_id == Some(w.id),
+            })
+            .collect();
+        windows.sort_by_key(|w| (!w.is_focused, w.workspace_idx.unwrap_or(255), w.id));
+
         let focused = self
             .focused_window_id
             .and_then(|id| self.windows.get(&id))
@@ -123,6 +152,7 @@ impl NiriSharedState {
         CompositorSnapshot {
             backend_name: "niri".to_string(),
             workspaces,
+            windows,
             focused_window_title: focused.and_then(|w| w.title.clone()),
             focused_window_app_id: focused.and_then(|w| w.app_id.clone()),
         }
@@ -373,6 +403,7 @@ impl CompositorBackend for NiriBackend {
 #[derive(Debug, Clone)]
 pub struct MockCompositorBackend {
     workspaces: Vec<WorkspaceInfo>,
+    windows: Vec<WindowInfo>,
     focused_window_title: Option<String>,
 }
 
@@ -386,12 +417,47 @@ impl Default for MockCompositorBackend {
                 output: "winit-1".to_string(),
                 is_active: idx == 1,
                 is_focused: idx == 1,
-                window_count: if idx <= 3 { 2 } else { 0 },
+                window_count: if matches!(idx, 1 | 2 | 3 | 5) { 1 } else { 0 },
             })
             .collect();
+        let windows = vec![
+            WindowInfo {
+                id: 101,
+                title: "crates/sigv-render/src/quad.wgsl".to_string(),
+                app_id: "zed".to_string(),
+                workspace_id: Some(1),
+                workspace_idx: Some(1),
+                is_focused: true,
+            },
+            WindowInfo {
+                id: 102,
+                title: "cargo test --workspace".to_string(),
+                app_id: "foot".to_string(),
+                workspace_id: Some(2),
+                workspace_idx: Some(2),
+                is_focused: false,
+            },
+            WindowInfo {
+                id: 103,
+                title: "SIGV v2 Design Lab".to_string(),
+                app_id: "chromium".to_string(),
+                workspace_id: Some(3),
+                workspace_idx: Some(3),
+                is_focused: false,
+            },
+            WindowInfo {
+                id: 104,
+                title: "niri msg outputs".to_string(),
+                app_id: "Alacritty".to_string(),
+                workspace_id: Some(5),
+                workspace_idx: Some(5),
+                is_focused: false,
+            },
+        ];
         Self {
             workspaces,
-            focused_window_title: Some("SIGV Mock Workspace".to_string()),
+            windows,
+            focused_window_title: Some("crates/sigv-render/src/quad.wgsl".to_string()),
         }
     }
 }
@@ -402,11 +468,17 @@ impl CompositorBackend for MockCompositorBackend {
     }
 
     fn snapshot(&self) -> CompositorSnapshot {
+        let focused = self.windows.iter().find(|w| w.is_focused);
         CompositorSnapshot {
             backend_name: self.backend_name().to_string(),
             workspaces: self.workspaces.clone(),
-            focused_window_title: self.focused_window_title.clone(),
-            focused_window_app_id: Some("sigv.mock".into()),
+            windows: self.windows.clone(),
+            focused_window_title: focused
+                .map(|w| w.title.clone())
+                .or_else(|| self.focused_window_title.clone()),
+            focused_window_app_id: focused
+                .map(|w| w.app_id.clone())
+                .or_else(|| Some("sigv.mock".into())),
         }
     }
 
@@ -424,7 +496,17 @@ impl CompositorBackend for MockCompositorBackend {
     }
 
     fn focus_window(&mut self, id: u64) -> Result<(), IpcError> {
-        self.focused_window_title = Some(format!("SIGV Mock Window #{id}"));
+        let mut target_ws = None;
+        for win in &mut self.windows {
+            win.is_focused = win.id == id;
+            if win.is_focused {
+                self.focused_window_title = Some(win.title.clone());
+                target_ws = win.workspace_idx;
+            }
+        }
+        if let Some(ws_idx) = target_ws {
+            let _ = self.focus_workspace(ws_idx);
+        }
         Ok(())
     }
 

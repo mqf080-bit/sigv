@@ -226,13 +226,29 @@ impl ControlController {
         changed
     }
 
+    /// Latest sampled `/proc` CPU and memory snapshot shared with `sigv-dashboard`.
+    pub fn telemetry(&self) -> &sigv_sys::proc_metrics::TelemetrySnapshot {
+        self.sampler.snapshot()
+    }
+
+    /// Take an immediate Zero-Poll `/proc` sample on demand (e.g. when `sigv-dashboard` opens or ticks 1Hz).
+    pub fn sample_telemetry_now(&mut self, now: Instant) {
+        self.sampler.sample();
+        self.last_sampled = now;
+    }
+
+    /// Milliseconds remaining until the next 1Hz telemetry sample when an external consumer is open.
+    pub fn telemetry_deadline_ms(&self, now: Instant) -> u64 {
+        let elapsed = now.saturating_duration_since(self.last_sampled).as_millis() as u64;
+        SAMPLE_INTERVAL_MS.saturating_sub(elapsed).max(50)
+    }
+
     /// Zero-Poll timer: returns `Some(ms)` ONLY while `sigv-control` is open, `None` when closed!
     pub fn next_deadline_ms(&self, now: Instant) -> Option<u64> {
         if self.phase != PanelPhase::Open {
             return None;
         }
-        let elapsed = now.saturating_duration_since(self.last_sampled).as_millis() as u64;
-        Some(SAMPLE_INTERVAL_MS.saturating_sub(elapsed).max(50))
+        Some(self.telemetry_deadline_ms(now))
     }
 
     pub fn overlay_spec(
@@ -763,7 +779,7 @@ impl ControlController {
                     ]),
                     cpu_spark,
                     row().full_w().justify_between().children([
-                        text("ZERO-POLL", FontRole::Mono, 9.5, tokens.text_muted),
+                        text("24S", FontRole::Mono, 9.5, tokens.text_muted),
                         text(
                             format!("LD {:.2}", tel.load_avg_1m),
                             FontRole::Mono,

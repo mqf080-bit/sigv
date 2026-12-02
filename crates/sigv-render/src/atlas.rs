@@ -221,6 +221,7 @@ const MAX_SHAPED_TEXT_CACHE: usize = 1024;
 struct ShapeCacheKey {
     content: String,
     role: FontRole,
+    scale_milli: u32,
     px_size_bits: u32,
     px_line_bits: u32,
     max_w_px_ceil: Option<u32>,
@@ -279,10 +280,14 @@ impl TextAndAtlasEngine {
     ) -> (f32, f32, Arc<Buffer>) {
         let px_size = (font_size_logical * scale).max(6.0);
         let px_line = (line_height_logical * scale).max(px_size * 1.15);
-        let max_w_px = max_width_logical.map(|w| (w * scale).max(1.0));
+        // Add a 0.5 physical-pixel slack when converting Taffy's resolved logical width back into
+        // physical pixels so repeating IEEE-754 fractional scales (e.g. 1.2x, 1.3x, 1.4x) never
+        // fall a few ULPs short of `max_line_w` and trigger spurious single-line wrapping.
+        let max_w_px = max_width_logical.map(|w| (w * scale + 0.5).max(1.0));
         let key = ShapeCacheKey {
             content: content.to_string(),
             role,
+            scale_milli: (scale * 1000.0).round() as u32,
             px_size_bits: (px_size * 10.0).round() as u32,
             px_line_bits: (px_line * 10.0).round() as u32,
             max_w_px_ceil: max_w_px.map(|w| w.ceil() as u32),
@@ -303,7 +308,7 @@ impl TextAndAtlasEngine {
             max_line_w = max_line_w.max(run.line_w);
             line_count += 1;
         }
-        let logical_w = (max_line_w / scale).ceil();
+        let logical_w = ((max_line_w + 0.5) / scale).ceil();
         let logical_h = ((line_count.max(1) as f32) * px_line / scale).ceil();
         let arc_buf = Arc::new(buffer);
         if self.shape_cache.len() >= MAX_SHAPED_TEXT_CACHE {
@@ -450,36 +455,82 @@ impl TextAndAtlasEngine {
         Some(slot.2)
     }
 
-    /// Upload an arbitrary RGBA8 bitmap (e.g. album artwork thumbnail) into the RGBA atlas once.
+    /// Upload an arbitrary straight-RGBA8 bitmap (app icon or album artwork) into the RGBA atlas
+    /// at exact physical pixel dimensions `(target_w, target_h)`. Resamples with premultiplied
+    /// Lanczos3/Triangle whenever source != target so the Nearest atlas sampler stays 1:1 crisp
+    /// across all fractional scales (`1.0x`, `1.2x`, `1.25x`, `1.5x`, `2.0x`).
     pub fn ensure_rgba_image(
         &mut self,
         key: &str,
-        width: u32,
-        height: u32,
+        src_w: u32,
+        src_h: u32,
         rgba: &[u8],
+        target_w: u32,
+        target_h: u32,
     ) -> Option<AtlasRegion> {
-        if width == 0 || height == 0 || rgba.len() != (width * height * 4) as usize {
+        if src_w == 0
+            || src_h == 0
+            || target_w == 0
+            || target_h == 0
+            || rgba.len() != (src_w * src_h * 4) as usize
+        {
             return None;
         }
-        let cache_key = (key.to_string(), width, height);
+        let cache_key = (key.to_string(), target_w, target_h);
         if let Some(cached) = self.image_cache.get(&cache_key) {
             return *cached;
         }
 
-        let slot = self.color_packer.alloc(width, height).or_else(|| {
+        let upload_bytes = if src_w == target_w && src_h == target_h {
+            rgba.to_vec()
+        } else {
+            let mut premul = rgba.to_vec();
+            for px in premul.as_chunks_mut::<4>().0 {
+                let a = px[3];
+                if a == 0 {
+                    px[0] = 0;
+                    px[1] = 0;
+                    px[2] = 0;
+                } else if a < 255 {
+                    let af = f32::from(a) / 255.0;
+                    px[0] = (f32::from(px[0]) * af).round() as u8;
+                    px[1] = (f32::from(px[1]) * af).round() as u8;
+                    px[2] = (f32::from(px[2]) * af).round() as u8;
+                }
+            }
+            let src_img = image::RgbaImage::from_raw(src_w, src_h, premul)?;
+            let filter = if target_w < src_w || target_h < src_h {
+                image::imageops::FilterType::Lanczos3
+            } else {
+                image::imageops::FilterType::Triangle
+            };
+            let mut resized = image::imageops::resize(&src_img, target_w, target_h, filter).into_raw();
+            for px in resized.as_chunks_mut::<4>().0 {
+                let a = px[3];
+                if a > 0 && a < 255 {
+                    let af = f32::from(a) / 255.0;
+                    px[0] = (f32::from(px[0]) / af).min(255.0).round() as u8;
+                    px[1] = (f32::from(px[1]) / af).min(255.0).round() as u8;
+                    px[2] = (f32::from(px[2]) / af).min(255.0).round() as u8;
+                }
+            }
+            resized
+        };
+
+        let slot = self.color_packer.alloc(target_w, target_h).or_else(|| {
             self.color_packer.reset();
             self.icon_cache.clear();
             self.image_cache.clear();
             self.color_cleared = true;
-            self.color_packer.alloc(width, height)
+            self.color_packer.alloc(target_w, target_h)
         })?;
 
         self.pending_color_uploads.push(PendingUpload {
             x: slot.0,
             y: slot.1,
-            width,
-            height,
-            data: rgba.to_vec(),
+            width: target_w,
+            height: target_h,
+            data: upload_bytes,
         });
         self.image_cache.insert(cache_key, Some(slot.2));
         Some(slot.2)

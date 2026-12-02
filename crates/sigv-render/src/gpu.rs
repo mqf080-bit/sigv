@@ -761,15 +761,18 @@ impl GpuContext {
                     let size = rect.w.min(rect.h).max(8) as u32;
                     if let Some(r) = engine.ensure_svg_icon(key, svg, size) {
                         let clip = *clip_stack.last().unwrap_or(&root_scissor);
+                        let side = size as i32;
+                        let ox = rect.x + (rect.w - side) / 2;
+                        let oy = rect.y + (rect.h - side) / 2;
                         push_quad(
                             &mut batches,
                             clip,
                             QuadInstance {
                                 rect: [
-                                    rect.x as f32 + dx,
-                                    rect.y as f32 + dy,
-                                    rect.w as f32,
-                                    rect.h as f32,
+                                    ox as f32 + dx,
+                                    oy as f32 + dy,
+                                    side as f32,
+                                    side as f32,
                                 ],
                                 uv: [r.u0, r.v0, r.u1, r.v1],
                                 color: rgba_to_srgb_f32(*color, opacity),
@@ -789,18 +792,26 @@ impl GpuContext {
                     if rect.w <= 0 || rect.h <= 0 {
                         continue;
                     }
-                    if let Some(r) = engine.ensure_rgba_image(key, *width, *height, rgba) {
+                    let (ox, oy, dw, dh) = if *width == *height && (rect.w - rect.h).abs() <= 1 {
+                        let side = rect.w.min(rect.h);
+                        (
+                            rect.x + (rect.w - side) / 2,
+                            rect.y + (rect.h - side) / 2,
+                            side,
+                            side,
+                        )
+                    } else {
+                        (rect.x, rect.y, rect.w, rect.h)
+                    };
+                    if let Some(r) =
+                        engine.ensure_rgba_image(key, *width, *height, rgba, dw as u32, dh as u32)
+                    {
                         let clip = *clip_stack.last().unwrap_or(&root_scissor);
                         push_quad(
                             &mut batches,
                             clip,
                             QuadInstance {
-                                rect: [
-                                    rect.x as f32 + dx,
-                                    rect.y as f32 + dy,
-                                    rect.w as f32,
-                                    rect.h as f32,
-                                ],
+                                rect: [ox as f32 + dx, oy as f32 + dy, dw as f32, dh as f32],
                                 uv: [r.u0, r.v0, r.u1, r.v1],
                                 color: [1.0, 1.0, 1.0, opacity.clamp(0.0, 1.0)],
                                 mode: 2,
@@ -1060,11 +1071,14 @@ impl GpuContext {
                     let size = rect.w.min(rect.h).max(8) as u32;
                     if let Some(r) = engine.ensure_svg_icon(key, svg, size) {
                         let clip = *clip_stack.last().unwrap_or(&root_scissor);
+                        let side = size as i32;
+                        let ox = rect.x + (rect.w - side) / 2;
+                        let oy = rect.y + (rect.h - side) / 2;
                         push_quad(
                             &mut batches,
                             clip,
                             QuadInstance {
-                                rect: [rect.x as f32 + dx, rect.y as f32 + dy, rect.w as f32, rect.h as f32],
+                                rect: [ox as f32 + dx, oy as f32 + dy, side as f32, side as f32],
                                 uv: [r.u0, r.v0, r.u1, r.v1],
                                 color: rgba_to_srgb_f32(*color, opacity),
                                 mode: 2,
@@ -1083,13 +1097,26 @@ impl GpuContext {
                     if rect.w <= 0 || rect.h <= 0 {
                         continue;
                     }
-                    if let Some(r) = engine.ensure_rgba_image(key, *width, *height, rgba) {
+                    let (ox, oy, dw, dh) = if *width == *height && (rect.w - rect.h).abs() <= 1 {
+                        let side = rect.w.min(rect.h);
+                        (
+                            rect.x + (rect.w - side) / 2,
+                            rect.y + (rect.h - side) / 2,
+                            side,
+                            side,
+                        )
+                    } else {
+                        (rect.x, rect.y, rect.w, rect.h)
+                    };
+                    if let Some(r) =
+                        engine.ensure_rgba_image(key, *width, *height, rgba, dw as u32, dh as u32)
+                    {
                         let clip = *clip_stack.last().unwrap_or(&root_scissor);
                         push_quad(
                             &mut batches,
                             clip,
                             QuadInstance {
-                                rect: [rect.x as f32 + dx, rect.y as f32 + dy, rect.w as f32, rect.h as f32],
+                                rect: [ox as f32 + dx, oy as f32 + dy, dw as f32, dh as f32],
                                 uv: [r.u0, r.v0, r.u1, r.v1],
                                 color: [1.0, 1.0, 1.0, opacity.clamp(0.0, 1.0)],
                                 mode: 2,

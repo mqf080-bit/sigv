@@ -166,7 +166,15 @@ fn parse_proc_meminfo(raw: &str) -> Option<(f32, f32, f32)> {
     } else {
         total_kb.saturating_sub(free_kb + buffers_kb + cached_kb)
     };
-    let page_cache_kb = buffers_kb + cached_kb + sreclaim_kb;
+    // Reclaimable Linux page cache sits inside `MemAvailable` outside `MemFree`.
+    // Bounding by `avail_kb - free_kb` prevents Shmem/tmpfs (already counted in `used_kb`)
+    // from being double-counted so `used + reclaimable_cache + free == total` always holds.
+    let raw_cache_kb = buffers_kb + cached_kb + sreclaim_kb;
+    let page_cache_kb = if avail_kb > 0 {
+        avail_kb.saturating_sub(free_kb).min(raw_cache_kb)
+    } else {
+        raw_cache_kb.min(total_kb.saturating_sub(used_kb))
+    };
 
     let to_gb = |kb: u64| (kb as f64 / (1024.0 * 1024.0)) as f32;
     Some((to_gb(used_kb), to_gb(page_cache_kb), to_gb(total_kb)))
@@ -199,5 +207,13 @@ mod tests {
         assert!((total - 16.0).abs() < 0.01);
         assert!((used - 6.0).abs() < 0.01);
         assert!((cached - 3.5).abs() < 0.01);
+        assert!(used + cached <= total + 0.01);
+
+        // Heavy tmpfs/Shmem case where raw Cached exceeds MemAvailable - MemFree:
+        // reclaimable cache must stay bounded so used + cache never exceeds total RAM.
+        let shmem_heavy = "MemTotal:       32600000 kB\nMemFree:         5000000 kB\nMemAvailable:   16300000 kB\nBuffers:          500000 kB\nCached:         16500000 kB\nSReclaimable:     800000 kB\n";
+        let (used2, cached2, total2) = parse_proc_meminfo(shmem_heavy).unwrap();
+        assert!(used2 + cached2 <= total2 + 0.01);
+        assert!(total2 - (used2 + cached2) >= 4.5);
     }
 }
