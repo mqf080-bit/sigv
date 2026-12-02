@@ -58,6 +58,8 @@ binds {
     Mod+A     { spawn-sh "${SIGV_BIN:-sigv} toggle dashboard"; }
     Mod+G     { spawn-sh "${SIGV_BIN:-sigv} toggle dashboard"; }
     Mod+B     { spawn-sh "${SIGV_BIN:-sigv} bar form toggle"; }
+    Mod+W     { spawn-sh "${SIGV_BIN:-sigv} widget style toggle"; }
+    Mod+Shift+L { spawn-sh "${SIGV_BIN:-sigv} lock"; }
     Mod+C     { spawn-sh "${SIGV_BIN:-sigv} toggle control"; }
     Mod+N     { spawn-sh "${SIGV_BIN:-sigv} toggle inbox"; }
     Mod+M     { spawn-sh "${SIGV_BIN:-sigv} toggle media"; }

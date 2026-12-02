@@ -126,6 +126,8 @@ pub enum LauncherAction {
     NiriRawAction(serde_json::Value),
     ToggleDashboard,
     ToggleBarForm,
+    CycleWidgetStyle,
+    LockSession,
     TogglePolarity,
     ToggleMaterial,
     SetBarEdge(String),
@@ -2232,6 +2234,30 @@ fn builtin_commands() -> Vec<LauncherEntry> {
             icon: None,
             icon_candidates: Vec::new(),
             icon_resolved: true,
+            title: "Cycle Desktop Widget Style (Wireframe / Frosted / Matte)".into(),
+            subtitle: "sigv widget style toggle · Layer::Bottom corner widgets".into(),
+            ws_tag: None,
+            keycap: Some("Mod+W".into()),
+            action: LauncherAction::CycleWidgetStyle,
+            ctrl_action: None,
+        },
+        LauncherEntry {
+            badge: ">".into(),
+            icon: None,
+            icon_candidates: Vec::new(),
+            icon_resolved: true,
+            title: "Lock Session (Two-Stage sigv-lock)".into(),
+            subtitle: "sigv lock · ext-session-lock-v1".into(),
+            ws_tag: None,
+            keycap: Some("Mod+Shift+L".into()),
+            action: LauncherAction::LockSession,
+            ctrl_action: None,
+        },
+        LauncherEntry {
+            badge: ">".into(),
+            icon: None,
+            icon_candidates: Vec::new(),
+            icon_resolved: true,
             title: "Toggle Dark / Light Polarity".into(),
             subtitle: "Instant zero-decode dual polarity calibration".into(),
             ws_tag: None,
@@ -2598,8 +2624,8 @@ mod tests {
         lc.open(&comp, motion, now);
         lc.set_tab(LauncherMode::Commands as u8, &comp, motion, now);
 
-        // Built-in commands list has 9 entries, viewport displays 5 rows.
-        assert_eq!(lc.cached_entries.len(), 9);
+        // Built-in commands list has 11 entries, viewport displays 5 rows.
+        assert_eq!(lc.cached_entries.len(), 11);
         assert_eq!(lc.visible_rows(), 5);
         assert_eq!(lc.selected, 0);
         assert_eq!(lc.scroll_offset, 0);
@@ -2627,10 +2653,13 @@ mod tests {
         assert_eq!(lc.selected, 6);
         assert_eq!(lc.scroll_offset, 2);
 
-        // Wheel scroll down by 2 detents: hits max_scroll (4) and keeps selection visible.
-        assert!(lc.scroll_list(1.0));
-        assert!(lc.scroll_list(1.0));
-        assert_eq!(lc.scroll_offset, 4);
+        // Wheel scroll down until hitting max_scroll (`total - visible_rows`) and keep selection visible.
+        let total = lc.cached_entries.len();
+        let max_scroll = total - lc.visible_rows();
+        while lc.scroll_offset < max_scroll {
+            assert!(lc.scroll_list(1.0));
+        }
+        assert_eq!(lc.scroll_offset, max_scroll);
         assert!(!lc.scroll_list(1.0));
 
         // Wrap around from index 0 with Up jumps to bottom entry & max scroll.
@@ -2638,7 +2667,7 @@ mod tests {
         assert_eq!(lc.scroll_offset, 0);
         let (changed, _) = lc.on_key(up_ev, &comp, motion, now);
         assert!(changed);
-        assert_eq!(lc.selected, 8);
-        assert_eq!(lc.scroll_offset, 4);
+        assert_eq!(lc.selected, total - 1);
+        assert_eq!(lc.scroll_offset, max_scroll);
     }
 }

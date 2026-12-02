@@ -13,6 +13,7 @@ mod control;
 mod dashboard;
 mod inbox;
 mod launcher;
+mod lock;
 mod media;
 mod notify;
 mod osd;
@@ -39,8 +40,8 @@ use sigv_chroma::{
     extract_from_dynamic_image, static_preset,
 };
 use sigv_config::{
-    BarEdge, BarForm, ConfigWatcher, Material, Polarity, SigvConfig, WallpaperBackend, config_dir,
-    runtime_dir,
+    BarEdge, BarForm, ConfigWatcher, Material, Polarity, SigvConfig, WallpaperBackend, WidgetStyle,
+    config_dir, runtime_dir,
 };
 use sigv_ipc::{
     CLI_SOCKET_NAME, CliRequest, CliResponse, CompositorBackend, DaemonMetrics, DaemonToHelper,
@@ -50,7 +51,9 @@ use sigv_motion::{CubicBezier, MotionPersonality, MotionSpec, RevealGrammar};
 use sigv_render::SurfaceId;
 use sigv_render::layout::{Element, WidgetId};
 use sigv_render::text_input::PendingImeUpdate;
-use sigv_render::wallpaper::{decode_wallpaper_image, rasterize_dynamic_image_xrgb8888};
+use sigv_render::wallpaper::{
+    decode_wallpaper_image, rasterize_dynamic_image_rgba8, rasterize_dynamic_image_xrgb8888,
+};
 use sigv_render::wayland::{
     BarGeometry, OverlaySpec, ReadyWallpaper, RenderTelemetry, ShellApp, ShellInteraction,
     ShellKeyEvent, WakeSignal, run_wayland_shell,
@@ -68,12 +71,13 @@ use crate::inbox::InboxController;
 use crate::launcher::{
     LauncherAction, LauncherController, copy_to_wayland_clipboard, spawn_detached_exec,
 };
+use crate::lock::{LockController, LockRenderContext};
 use crate::media::MediaController;
 use crate::notify::NotifyController;
 use crate::osd::{OsdController, OsdKind};
 use crate::supervisor::HelperSupervisor;
 use crate::tray::TrayController;
-use crate::widgets::WidgetHostController;
+use crate::widgets::{WidgetHostController, WidgetRenderContext};
 
 #[derive(Debug, Parser)]
 #[command(name = "sigv-daemon", about = "SIGV Wayland shell daemon for Niri 26.04+")]
@@ -123,6 +127,7 @@ struct DaemonState {
     cached_extraction: Option<(PathBuf, ChromaTuning, ExtractionResult)>,
     tokens: PolarityTokens,
     ready_wallpaper: Option<ReadyWallpaper>,
+    lock_wallpaper_rgba: Option<(String, u32, u32, Arc<Vec<u8>>)>,
     wallpaper_viewport_phys: Option<(u32, u32)>,
     wallpaper_gen: Arc<AtomicU64>,
     wallpaper_tx: Option<mpsc::Sender<WallpaperJob>>,
@@ -136,6 +141,8 @@ struct DaemonState {
     notify: NotifyController,
     launcher: LauncherController,
     dashboard: DashboardController,
+    lock: LockController,
+    username: String,
     control: ControlController,
     media: MediaController,
     tray: TrayController,
@@ -254,6 +261,31 @@ impl DaemonState {
         motion_spec_from_config(&self.config)
     }
 
+    fn wallpaper_mean_y(&self) -> f64 {
+        self.cached_extraction
+            .as_ref()
+            .map_or(0.14, |(_, _, ext)| ext.mean_y)
+    }
+
+    fn trigger_lock(&mut self, now: Instant) {
+        let motion = self.motion_spec();
+        self.close_other_panels(None, motion, now);
+        self.lock.lock(now);
+        self.sync_mapped_flags();
+        self.sync_helper_visibility();
+    }
+
+    fn submit_lock_passphrase(&mut self, now: Instant) -> bool {
+        let wake_tx = self.wake_tx.clone();
+        let wake_cb: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            if let Some(tx) = &wake_tx {
+                let _ = tx.send(WakeSignal::Redraw);
+            }
+        });
+        let user = self.username.clone();
+        self.lock.submit_passphrase(user, wake_cb, now)
+    }
+
     fn sync_mapped_flags(&mut self) {
         let sync_one = |set: &mut BTreeSet<String>, id: SurfaceId, live: bool| {
             let ns = id.layer_namespace();
@@ -278,6 +310,11 @@ impl DaemonState {
             &mut self.mapped_surfaces,
             SurfaceId::Dashboard,
             self.dashboard.is_mapped(),
+        );
+        sync_one(
+            &mut self.mapped_surfaces,
+            SurfaceId::Lock,
+            self.lock.is_mapped(),
         );
         sync_one(
             &mut self.mapped_surfaces,
@@ -316,7 +353,27 @@ impl DaemonState {
 
     /// Broadcast automatic visibility/occlusion sleep transitions to connected Python helpers.
     fn sync_helper_visibility(&mut self) {
-        let inbox_vis = self.inbox.is_open_or_entering() || self.dashboard.is_open_or_entering();
+        let occluded_by_desktop =
+            self.focused_workspace_has_windows() || self.dashboard.is_open_or_entering();
+        let ws_changed = self.last_ws_occluded != Some(occluded_by_desktop);
+        if ws_changed {
+            self.last_ws_occluded = Some(occluded_by_desktop);
+        }
+        let widget_updates = self.widgets.sync_occlusion(occluded_by_desktop);
+        for (hid, visible, occluded) in widget_updates {
+            let _ = self.send_helper_message(
+                &hid,
+                &DaemonToHelper::Visibility {
+                    id: hid.clone(),
+                    visible,
+                    occluded,
+                },
+            );
+        }
+
+        let inbox_vis = self.inbox.is_open_or_entering()
+            || self.dashboard.is_open_or_entering()
+            || self.widgets.needs_inbox_helpers();
         if inbox_vis != self.last_inbox_visible {
             self.last_inbox_visible = inbox_vis;
             let inbox_helpers: Vec<String> = self
@@ -335,23 +392,6 @@ impl DaemonState {
                     },
                 );
             }
-        }
-
-        let ws_has_windows = self.focused_workspace_has_windows();
-        let ws_changed = self.last_ws_occluded != Some(ws_has_windows);
-        if ws_changed {
-            self.last_ws_occluded = Some(ws_has_windows);
-        }
-        let widget_updates = self.widgets.sync_occlusion(ws_has_windows);
-        for (hid, visible, occluded) in widget_updates {
-            let _ = self.send_helper_message(
-                &hid,
-                &DaemonToHelper::Visibility {
-                    id: hid.clone(),
-                    visible,
-                    occluded,
-                },
-            );
         }
     }
 
@@ -411,6 +451,9 @@ impl DaemonState {
             count += 1;
         }
         if self.widgets.is_animating(motion, now) {
+            count += 1;
+        }
+        if self.lock.is_animating(motion, now) {
             count += 1;
         }
         count
@@ -505,6 +548,17 @@ impl DaemonState {
                     BarForm::TriIsland => BarForm::Rail,
                 };
                 let _ = self.config.save_to_dir(&self.config_dir);
+            }
+            LauncherAction::CycleWidgetStyle => {
+                self.config.widgets.style = match self.config.widgets.style {
+                    WidgetStyle::Wireframe => WidgetStyle::Frosted,
+                    WidgetStyle::Frosted => WidgetStyle::Matte,
+                    WidgetStyle::Matte => WidgetStyle::Wireframe,
+                };
+                let _ = self.config.save_to_dir(&self.config_dir);
+            }
+            LauncherAction::LockSession => {
+                self.trigger_lock(Instant::now());
             }
             LauncherAction::TogglePolarity => {
                 self.config.theme.polarity = match self.config.theme.polarity {
@@ -650,6 +704,19 @@ impl DaemonState {
                     "unmapped sigv-inbox".into()
                 });
             }
+            SurfaceId::Lock => {
+                if self.lock.is_active() {
+                    self.lock.begin_unlock_shutter(motion, now);
+                } else {
+                    self.trigger_lock(now);
+                }
+                self.sync_mapped_flags();
+                return Ok(if self.lock.is_active() {
+                    "mapped sigv-lock".into()
+                } else {
+                    "unmapped sigv-lock".into()
+                });
+            }
             SurfaceId::Widget(widget_id) => {
                 let ns = SurfaceId::Widget(widget_id.clone()).layer_namespace();
                 let opened = self.widgets.toggle(&widget_id, &self.config, motion, now);
@@ -729,6 +796,25 @@ fn spawn_wallpaper_worker(
                         })
                         .ok()
                 });
+                let lock_wall_rgba = {
+                    let (lw, lh) = job.raster_size.unwrap_or((1920, 1080));
+                    let max_dim = 1920_u32;
+                    let scale = (f64::from(max_dim) / f64::from(lw.max(1)))
+                        .min(f64::from(max_dim) / f64::from(lh.max(1)))
+                        .min(1.0);
+                    let dst_w = ((f64::from(lw) * scale).round() as u32).max(1);
+                    let dst_h = ((f64::from(lh) * scale).round() as u32).max(1);
+                    rasterize_dynamic_image_rgba8(&img, dst_w, dst_h)
+                        .ok()
+                        .map(|bytes| {
+                            (
+                                format!("lock-wall:{}@{dst_w}x{dst_h}", job.path.display()),
+                                dst_w,
+                                dst_h,
+                                Arc::new(bytes),
+                            )
+                        })
+                };
 
                 if job.generation < gen_counter.load(Ordering::SeqCst) {
                     continue;
@@ -743,6 +829,9 @@ fn spawn_wallpaper_worker(
                     }
                     if let Some(rw) = ready_wall {
                         guard.ready_wallpaper = Some(rw);
+                    }
+                    if let Some(lrgba) = lock_wall_rgba {
+                        guard.lock_wallpaper_rgba = Some(lrgba);
                     }
                     eprintln!(
                         "[sigv-wallpaper] decoded + extracted + rasterized {} in {:.1}ms",
@@ -805,6 +894,7 @@ impl ShellApp for DaemonShellApp {
         if let Ok(mut guard) = self.state.lock() {
             guard.inbox.set_output_logical_height(logical_h);
             guard.launcher.set_output_logical_size(logical_w, logical_h);
+            guard.widgets.set_output_logical_width(logical_w);
         }
     }
 
@@ -885,6 +975,8 @@ impl ShellApp for DaemonShellApp {
         changed |= guard.tray.tick(motion, now);
         changed |= guard.inbox.tick(motion, now);
         changed |= guard.widgets.tick(motion, now);
+        let cfg_clone = guard.config.clone();
+        changed |= guard.lock.tick(&cfg_clone, motion, now);
         guard.sync_mapped_flags();
         guard.sync_helper_visibility();
         changed
@@ -932,7 +1024,16 @@ impl ShellApp for DaemonShellApp {
         if let Some(spec) = guard.inbox.overlay_spec(&guard.config, motion, now) {
             out.push(spec);
         }
-        out.extend(guard.widgets.overlay_specs(&guard.config, motion, now));
+        let media_active =
+            sys.media.status != PlaybackStatus::Stopped && !sys.media.title.trim().is_empty();
+        out.extend(
+            guard
+                .widgets
+                .overlay_specs(&guard.config, media_active, motion, now),
+        );
+        if let Some(spec) = guard.lock.overlay_spec(motion, now) {
+            out.push(spec);
+        }
         out
     }
 
@@ -1027,19 +1128,55 @@ impl ShellApp for DaemonShellApp {
                 logical_h,
                 now,
             )),
-            SurfaceId::Widget(widget_id) => guard.widgets.build_element(
-                widget_id,
-                &guard.config,
-                &guard.tokens,
-                logical_w,
-                logical_h,
-            ),
+            SurfaceId::Widget(widget_id) => {
+                let album_tokens = guard
+                    .media
+                    .album_tokens(guard.config.theme.polarity, &guard.tokens);
+                let agenda = guard.inbox.today_agenda();
+                let ctx = WidgetRenderContext {
+                    config: &guard.config,
+                    tokens: &guard.tokens,
+                    album_tokens,
+                    album_art: guard.media.album_art_rgba(),
+                    seek_frac: guard.media.seek_fraction(&sys.media),
+                    sys: &sys,
+                    telemetry: guard.control.telemetry(),
+                    weather: guard.inbox.weather_data(),
+                    agenda: &agenda,
+                    wallpaper_mean_y: guard.wallpaper_mean_y(),
+                };
+                guard
+                    .widgets
+                    .build_element(widget_id, &ctx, logical_w, logical_h)
+            }
+            SurfaceId::Lock => {
+                let album_tokens = guard
+                    .media
+                    .album_tokens(guard.config.theme.polarity, &guard.tokens);
+                let ctx = LockRenderContext {
+                    config: &guard.config,
+                    tokens: &guard.tokens,
+                    album_tokens,
+                    album_art: guard.media.album_art_rgba(),
+                    wallpaper_rgba: guard.lock_wallpaper_rgba.clone(),
+                    wallpaper_mean_y: guard.wallpaper_mean_y(),
+                    sys: &sys,
+                    weather: guard.inbox.weather_data(),
+                    username: &guard.username,
+                };
+                Some(
+                    guard
+                        .lock
+                        .build_element(&ctx, true, motion, logical_w, logical_h, now),
+                )
+            }
             _ => None,
         }
     }
 
     fn next_deadline_ms(&self, now: Instant) -> Option<u64> {
         let guard = self.state.lock().ok()?;
+        let motion = guard.motion_spec();
         let candidates = [
             guard.osd.next_deadline_ms(now),
             guard.notify.next_deadline_ms(now),
@@ -1048,6 +1185,7 @@ impl ShellApp for DaemonShellApp {
                 .dashboard
                 .is_open()
                 .then(|| guard.control.telemetry_deadline_ms(now)),
+            guard.lock.next_deadline_ms(&guard.config, motion, now),
         ];
         candidates.into_iter().flatten().min()
     }
@@ -1164,12 +1302,16 @@ impl ShellApp for DaemonShellApp {
                     true
                 }
                 WidgetId::ControlPower(slot) => match slot {
+                    0 => {
+                        guard.trigger_lock(now);
+                        true
+                    }
                     1 => {
                         guard.execute_launcher_action(LauncherAction::ReloadConfig);
                         true
                     }
-                    0 | 2 => {
-                        // Lock / Power triggers are no-ops in isolated dev sessions for host safety.
+                    2 => {
+                        // Power off trigger remains a no-op in isolated dev sessions for host safety.
                         if std::env::var_os("SIGV_ISOLATED").is_none() {
                             eprintln!("[sigv-control] power slot {slot} requested");
                         }
@@ -1255,6 +1397,23 @@ impl ShellApp for DaemonShellApp {
                     let changed = guard.widgets.close(&widget_id, motion, now);
                     guard.sync_mapped_flags();
                     guard.sync_helper_visibility();
+                    changed
+                }
+                WidgetId::WidgetMediaTransport(slot) => {
+                    match slot {
+                        0 => guard.sys_bus.send(SysCommand::MediaPrevious),
+                        1 => guard.sys_bus.send(SysCommand::MediaPlayPause),
+                        2 => guard.sys_bus.send(SysCommand::MediaNext),
+                        _ => return false,
+                    }
+                    true
+                }
+                WidgetId::LockCanvas | WidgetId::LockAuthSubmit => {
+                    let (mut changed, should_submit) = guard.lock.on_click(&widget, motion, now);
+                    if should_submit {
+                        changed |= guard.submit_lock_passphrase(now);
+                    }
+                    guard.sync_mapped_flags();
                     changed
                 }
                 WidgetId::NotifyDismiss(id) => {
@@ -1353,7 +1512,7 @@ impl ShellApp for DaemonShellApp {
                     sigv_sys::audio::set_backlight_pct(pct);
                     true
                 }
-                WidgetId::MediaSeek => {
+                WidgetId::MediaSeek | WidgetId::WidgetMediaSeek => {
                     guard.media.set_seek_fraction(fraction_x);
                     true
                 }
@@ -1430,6 +1589,14 @@ impl ShellApp for DaemonShellApp {
                 guard.sync_helper_visibility();
                 changed
             }
+            SurfaceId::Lock => {
+                let (mut changed, should_submit) = guard.lock.on_key(event, motion, now);
+                if should_submit {
+                    changed |= guard.submit_lock_passphrase(now);
+                }
+                guard.sync_mapped_flags();
+                changed
+            }
             _ => false,
         }
     }
@@ -1444,13 +1611,79 @@ impl ShellApp for DaemonShellApp {
 
     fn on_tick_or_wake(&mut self) -> bool {
         let now_min = Local::now().minute();
+        let minute_rolled = now_min != self.last_minute;
         self.last_minute = now_min;
+        if minute_rolled
+            && let Ok(mut guard) = self.state.lock()
+            && guard.widgets.needs_live_telemetry()
+        {
+            guard.control.sample_telemetry_now(Instant::now());
+        }
         true
     }
 
     fn secs_until_next_clock_tick(&self) -> u64 {
         let sec = Local::now().second();
         u64::from(60_u32.saturating_sub(sec)).max(1)
+    }
+
+    fn lock_requested(&self) -> bool {
+        self.state
+            .lock()
+            .is_ok_and(|g| g.lock.wants_session_lock())
+    }
+
+    fn lock_is_animating(&self, now: Instant) -> bool {
+        let Ok(guard) = self.state.lock() else {
+            return false;
+        };
+        let motion = guard.motion_spec();
+        guard.lock.is_animating(motion, now)
+    }
+
+    fn build_lock_surface(
+        &self,
+        is_primary: bool,
+        logical_w: f32,
+        logical_h: f32,
+        now: Instant,
+    ) -> Option<Element> {
+        let guard = self.state.lock().ok()?;
+        let motion = guard.motion_spec();
+        let sys = guard.sys_bus.snapshot();
+        let album_tokens = guard
+            .media
+            .album_tokens(guard.config.theme.polarity, &guard.tokens);
+        let ctx = LockRenderContext {
+            config: &guard.config,
+            tokens: &guard.tokens,
+            album_tokens,
+            album_art: guard.media.album_art_rgba(),
+            wallpaper_rgba: guard.lock_wallpaper_rgba.clone(),
+            wallpaper_mean_y: guard.wallpaper_mean_y(),
+            sys: &sys,
+            weather: guard.inbox.weather_data(),
+            username: &guard.username,
+        };
+        Some(
+            guard
+                .lock
+                .build_element(&ctx, is_primary, motion, logical_w, logical_h, now),
+        )
+    }
+
+    fn on_session_lock_status(&mut self, locked: bool, finished: bool) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.lock.on_session_lock_status(locked, finished);
+            guard.sync_mapped_flags();
+        }
+    }
+
+    fn on_session_lock_unavailable(&mut self) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.lock.on_session_lock_unavailable();
+            guard.sync_mapped_flags();
+        }
     }
 
     fn press_accent_color(&self, surface: &SurfaceId) -> sigv_chroma::Rgba8 {
@@ -1475,7 +1708,9 @@ impl ShellApp for DaemonShellApp {
             );
         };
         let dark = guard.config.theme.polarity == Polarity::Dark;
-        let tok = if *surface == SurfaceId::Media {
+        let is_album_surface = *surface == SurfaceId::Media
+            || matches!(surface, SurfaceId::Widget(id) if id == "media");
+        let tok = if is_album_surface {
             guard
                 .media
                 .album_tokens(guard.config.theme.polarity, &guard.tokens)
@@ -1585,7 +1820,8 @@ fn handle_helper_connection(stream: UnixStream, state: Arc<Mutex<DaemonState>>) 
                             .iter()
                             .any(|w| w == widget_id);
                         let ws_occ = guard.config.widgets.occluded_auto_sleep
-                            && guard.focused_workspace_has_windows();
+                            && (guard.focused_workspace_has_windows()
+                                || guard.dashboard.is_open_or_entering());
                         let occluded = !mapped || ws_occ;
                         let _ = guard.send_helper_message(
                             &id,
@@ -1848,11 +2084,44 @@ fn handle_cli_connection(mut stream: UnixStream, state: Arc<Mutex<DaemonState>>)
                         }
                     }
                 }
-                CliRequest::Lock => CliResponse::Ok {
-                    message: "sigv-lock ext-session-lock-v1 scheduled for Phase 3".into(),
-                    metrics: None,
-                    compositor: None,
-                },
+                CliRequest::SetWidgetStyle { style } => {
+                    let parsed = match style.trim().to_ascii_lowercase().as_str() {
+                        "wireframe" | "wire" => Some(WidgetStyle::Wireframe),
+                        "frosted" | "blur" => Some(WidgetStyle::Frosted),
+                        "matte" | "solid" => Some(WidgetStyle::Matte),
+                        "toggle" | "cycle" => Some(match guard.config.widgets.style {
+                            WidgetStyle::Wireframe => WidgetStyle::Frosted,
+                            WidgetStyle::Frosted => WidgetStyle::Matte,
+                            WidgetStyle::Matte => WidgetStyle::Wireframe,
+                        }),
+                        _ => None,
+                    };
+                    if let Some(st) = parsed {
+                        guard.config.widgets.style = st;
+                        let _ = guard.config.save_to_dir(&guard.config_dir);
+                        guard.notify_ui(WakeSignal::Redraw);
+                        CliResponse::Ok {
+                            message: format!("widget style set to {st:?}"),
+                            metrics: None,
+                            compositor: None,
+                        }
+                    } else {
+                        CliResponse::Error {
+                            message: format!(
+                                "invalid widget style '{style}' (expected wireframe|frosted|matte|toggle)"
+                            ),
+                        }
+                    }
+                }
+                CliRequest::Lock => {
+                    guard.trigger_lock(Instant::now());
+                    guard.notify_ui(WakeSignal::Redraw);
+                    CliResponse::Ok {
+                        message: "locked session via sigv-lock".into(),
+                        metrics: Some(guard.metrics()),
+                        compositor: None,
+                    }
+                }
                 CliRequest::ShowOsd { kind, value, muted } => {
                     let osd_kind = if kind.eq_ignore_ascii_case("brightness")
                         || kind.eq_ignore_ascii_case("bri")
@@ -2122,6 +2391,7 @@ fn main() {
         cached_extraction: None,
         tokens: initial_tokens,
         ready_wallpaper: None,
+        lock_wallpaper_rgba: None,
         wallpaper_viewport_phys: None,
         wallpaper_gen: Arc::clone(&wallpaper_gen),
         wallpaper_tx: None,
@@ -2135,6 +2405,8 @@ fn main() {
         notify: NotifyController::default(),
         launcher: LauncherController::default(),
         dashboard: DashboardController::default(),
+        lock: LockController::default(),
+        username: std::env::var("USER").unwrap_or_else(|_| "user".into()),
         control: ControlController::default(),
         media: MediaController::default(),
         tray: TrayController::default(),
@@ -2200,6 +2472,10 @@ fn main() {
                                     continue;
                                 }
                                 guard.config = new_cfg;
+                                let motion = guard.motion_spec();
+                                let cfg_clone = guard.config.clone();
+                                guard.widgets.sync_from_config(&cfg_clone, motion, Instant::now());
+                                guard.sync_mapped_flags();
                                 guard.sync_theme_and_wallpaper();
                                 apply_external_wallpaper_if_needed(&guard.config);
                                 guard.notify_ui(WakeSignal::Redraw);
@@ -2224,6 +2500,17 @@ fn main() {
         }
     });
 
+    // Mount built-in corner-staggered desktop widgets and evaluate initial occlusion immediately.
+    if let Ok(mut guard) = state.lock() {
+        let now = Instant::now();
+        let motion = guard.motion_spec();
+        let cfg_clone = guard.config.clone();
+        guard.control.sample_telemetry_now(now);
+        guard.widgets.sync_from_config(&cfg_clone, motion, now);
+        guard.sync_mapped_flags();
+        guard.sync_helper_visibility();
+    }
+
     // Launch supervised official & standalone Python helpers after widgets.sock is listening.
     if !args.no_helpers {
         let sup_state = Arc::clone(&state);
@@ -2231,14 +2518,6 @@ fn main() {
             .lock()
             .map(|g| g.config.widgets.clone())
             .unwrap_or_default();
-        if let Ok(mut guard) = state.lock() {
-            let motion = guard.motion_spec();
-            let cfg_clone = guard.config.clone();
-            guard
-                .widgets
-                .sync_from_config(&cfg_clone, motion, Instant::now());
-            guard.sync_mapped_flags();
-        }
         let on_circuit_open: supervisor::CircuitOpenCallback = Arc::new(move |hid, attempts| {
             if let Ok(mut guard) = sup_state.lock() {
                 let id = guard.next_cli_notify_id.fetch_add(1, Ordering::Relaxed);
@@ -3264,5 +3543,380 @@ mod v2_phase2_snapshots {
                 )
                 .expect("render scale popovers");
         }
+    }
+}
+
+#[cfg(test)]
+mod v2_phase3_snapshots {
+    use std::path::PathBuf;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    use sigv_chroma::{ChromaPolarity, ChromaScheme, Rgba8, static_preset};
+    use sigv_config::{Polarity, SigvConfig, WidgetStyle};
+    use sigv_motion::MotionSpec;
+    use sigv_render::atlas::FontRole;
+    use sigv_render::gpu::GpuError;
+    use sigv_render::layout::{SceneInteraction, col, row, text};
+    use sigv_render::snapshot::{OffscreenRenderer, SnapshotError};
+    use sigv_render::wayland::{Keysym, ShellKeyEvent};
+    use sigv_sys::proc_metrics::TelemetrySnapshot;
+    use sigv_sys::{PlaybackStatus, SystemSnapshot};
+
+    use crate::inbox::{AgendaEvent, WeatherData};
+    use crate::lock::{LockController, LockRenderContext};
+    use crate::widgets::{WidgetHostController, WidgetRenderContext};
+
+    fn synth_gradient_backdrop(w: u32, h: u32, bright: bool) -> Arc<Vec<u8>> {
+        let mut buf = vec![0_u8; (w * h * 4) as usize];
+        for y in 0..h {
+            let fy = y as f32 / h.max(1) as f32;
+            for x in 0..w {
+                let fx = x as f32 / w.max(1) as f32;
+                let (r, g, b) = if bright {
+                    (
+                        (212.0 + 36.0 * (1.0 - fy) + 6.0 * fx).min(252.0) as u8,
+                        (222.0 + 28.0 * (1.0 - fy)).min(252.0) as u8,
+                        (236.0 + 16.0 * fy).min(254.0) as u8,
+                    )
+                } else {
+                    (
+                        (14.0 + 170.0 * (fy * fy * fy) + 18.0 * fx).min(235.0) as u8,
+                        (22.0 + 78.0 * (fy * fy) + 12.0 * (1.0 - fx)).min(180.0) as u8,
+                        (44.0 + 48.0 * (1.0 - fy)).min(150.0) as u8,
+                    )
+                };
+                let idx = ((y * w + x) * 4) as usize;
+                buf[idx] = r;
+                buf[idx + 1] = g;
+                buf[idx + 2] = b;
+                buf[idx + 3] = 255;
+            }
+        }
+        Arc::new(buf)
+    }
+
+    fn synth_album_cover(dim: u32) -> Arc<Vec<u8>> {
+        let mut buf = vec![0_u8; (dim * dim * 4) as usize];
+        for y in 0..dim {
+            let fy = y as f32 / dim.max(1) as f32;
+            for x in 0..dim {
+                let fx = x as f32 / dim.max(1) as f32;
+                let dx = fx - 0.52;
+                let dy = fy - 0.48;
+                let dist = (dx * dx + dy * dy).sqrt();
+                let ring = ((dist - 0.28).abs() < 0.03) || ((dist - 0.40).abs() < 0.02);
+                let idx = ((y * dim + x) * 4) as usize;
+                if ring {
+                    buf[idx] = 242;
+                    buf[idx + 1] = 152;
+                    buf[idx + 2] = 64;
+                } else {
+                    buf[idx] = (24.0 + 180.0 * (1.0 - dist).max(0.0)).min(235.0) as u8;
+                    buf[idx + 1] = (40.0 + 88.0 * fx).min(180.0) as u8;
+                    buf[idx + 2] = (54.0 + 62.0 * (1.0 - fy)).min(160.0) as u8;
+                }
+                buf[idx + 3] = 255;
+            }
+        }
+        Arc::new(buf)
+    }
+
+    #[test]
+    fn renders_v2_phase3_widgets_and_two_stage_lock_pngs() {
+        let mut renderer = match OffscreenRenderer::new() {
+            Ok(r) => r,
+            Err(SnapshotError::Gpu(GpuError::NoAdapter)) => {
+                eprintln!("[sigv-daemon] skipping Phase 3 PNG snapshot test (no GPU adapter)");
+                return;
+            }
+            Err(err) => panic!("unexpected OffscreenRenderer init error: {err}"),
+        };
+
+        let preset = static_preset(ChromaScheme::Obsidian);
+        let alb_preset = static_preset(ChromaScheme::Industrial);
+        let motion = MotionSpec::default();
+        let now = Instant::now();
+
+        let mut sys = SystemSnapshot::default();
+        sys.battery.percentage = 78.0;
+        sys.media.status = PlaybackStatus::Playing;
+        sys.media.title = "Aruarian Dance".into();
+        sys.media.artist = "Nujabes".into();
+        sys.media.album = "Departure".into();
+        sys.media.length_us = 250_000_000;
+        sys.media.position_us = 94_000_000;
+
+        let telemetry = TelemetrySnapshot {
+            cpu_pct: 18.0,
+            mem_used_gb: 11.4,
+            mem_cached_gb: 6.2,
+            mem_total_gb: 31.1,
+            load_avg_1m: 0.82,
+            ..Default::default()
+        };
+        let agenda = vec![
+            AgendaEvent {
+                id: "1".into(),
+                date: "2026-12-02".into(),
+                time: "14:00".into(),
+                title: "Architecture Review".into(),
+                accent: "vivid".into(),
+            },
+            AgendaEvent {
+                id: "2".into(),
+                date: "2026-12-02".into(),
+                time: "16:30".into(),
+                title: "Niri Lock Verification".into(),
+                accent: "secondary".into(),
+            },
+            AgendaEvent {
+                id: "3".into(),
+                date: "2026-12-02".into(),
+                time: "19:00".into(),
+                title: "Design Freeze Sync".into(),
+                accent: "vivid".into(),
+            },
+        ];
+        let album_art = Some(("p3-alb".into(), 180, 180, synth_album_cover(180)));
+
+        // 1. Corner-Staggered Desktop Widgets across Wireframe (Dark + Snow Glare), Frosted/Matte, Occluded @ 1.25x
+        let mut host = WidgetHostController::default();
+        let cfg_base = SigvConfig::default();
+        host.sync_from_config(&cfg_base, motion, now);
+
+        let build_widget_trio = |host_ref: &WidgetHostController,
+                                 style: WidgetStyle,
+                                 pol: Polarity,
+                                 mean_y: f64,
+                                 backdrop: Rgba8,
+                                 heading: &str| {
+            let mut c = SigvConfig::default();
+            c.theme.polarity = pol;
+            c.widgets.style = style;
+            let cpol = if pol == Polarity::Dark {
+                ChromaPolarity::Dark
+            } else {
+                ChromaPolarity::Light
+            };
+            let tok = preset.for_polarity(cpol);
+            let alb = alb_preset.for_polarity(cpol);
+            let ctx = WidgetRenderContext {
+                config: &c,
+                tokens: tok,
+                album_tokens: alb,
+                album_art: album_art.clone(),
+                seek_frac: 0.38,
+                sys: &sys,
+                telemetry: &telemetry,
+                weather: WeatherData::default(),
+                agenda: &agenda,
+                wallpaper_mean_y: mean_y,
+            };
+            let label_col = if mean_y > 0.30 {
+                Rgba8::rgb(28, 34, 46)
+            } else {
+                Rgba8::rgb(198, 206, 222)
+            };
+            col()
+                .full_w()
+                .p(14.0)
+                .gap(8.0)
+                .bg(backdrop)
+                .children([
+                    text(heading, FontRole::Mono, 10.0, label_col),
+                    row().gap(16.0).align_start().children([
+                        host_ref.build_element("clock", &ctx, 326.0, 222.0).expect("clock"),
+                        host_ref.build_element("agenda", &ctx, 304.0, 218.0).expect("agenda"),
+                        host_ref.build_element("media", &ctx, 304.0, 276.0).expect("media"),
+                    ]),
+                ])
+        };
+
+        let mut host_occ = WidgetHostController::default();
+        host_occ.sync_from_config(&cfg_base, motion, now);
+        host_occ.sync_occlusion(true);
+
+        let widgets_sheet = col()
+            .w(1010.0)
+            .h(1320.0)
+            .p(12.0)
+            .gap(12.0)
+            .children([
+                build_widget_trio(
+                    &host,
+                    WidgetStyle::Wireframe,
+                    Polarity::Dark,
+                    0.14,
+                    Rgba8::rgb(18, 26, 44),
+                    "01 // WIREFRAME DEFAULT (DARK WALLPAPER · meanY=0.14 · ZERO DEBUG CLUTTER)",
+                ),
+                build_widget_trio(
+                    &host,
+                    WidgetStyle::Wireframe,
+                    Polarity::Light,
+                    0.65,
+                    Rgba8::rgb(224, 232, 242),
+                    "02 // WIREFRAME SNOW GLARE GUARD (meanY=0.65 -> DARK INK + 0.72 PAPER BACKING)",
+                ),
+                build_widget_trio(
+                    &host,
+                    WidgetStyle::Matte,
+                    Polarity::Dark,
+                    0.14,
+                    Rgba8::rgb(22, 30, 42),
+                    "03 // MATTE SOLID SURFACE (100% OPAQUE BASE + 3.2% MINERAL GRAIN + 4PX TICKS)",
+                ),
+                build_widget_trio(
+                    &host_occ,
+                    WidgetStyle::Frosted,
+                    Polarity::Dark,
+                    0.14,
+                    Rgba8::rgb(16, 20, 28),
+                    "04 // OCCLUDED AUTO-SLEEP STATE (OCCLUDED · SLEEP BADGE ONLY WHEN COVERED)",
+                ),
+            ]);
+
+        let tok_dark = preset.for_polarity(ChromaPolarity::Dark);
+        let inter = SceneInteraction {
+            hovered: None,
+            hover_t: 0.0,
+            pressed: None,
+            snap: None,
+            accent: tok_dark.sig_vivid,
+            text_primary: tok_dark.text_primary,
+            on_vivid: tok_dark.on_vivid,
+            dark: true,
+            zero_motion: false,
+        };
+        let widgets_png = PathBuf::from("/tmp/sigv-v2-phase3-widgets-styles.png");
+        renderer
+            .render_element_to_png(
+                widgets_sheet,
+                1010,
+                1320,
+                1.25,
+                Rgba8::rgb(10, 13, 18),
+                inter,
+                &widgets_png,
+            )
+            .expect("render phase3 widgets png");
+        assert!(widgets_png.exists());
+
+        // 2. Two-Stage sigv-lock 2x2 Showcase (Stage 1 Dark, Stage 1 Snow Glare + Micro, Stage 2 Auth, Stage 2 Wrong Shear)
+        let dark_wall = Some(("p3-wall-dark".into(), 640, 360, synth_gradient_backdrop(640, 360, false)));
+        let bright_wall = Some(("p3-wall-bright".into(), 640, 360, synth_gradient_backdrop(640, 360, true)));
+        let alb_dark = alb_preset.for_polarity(ChromaPolarity::Dark);
+
+        let mut lock_s1 = LockController::default();
+        lock_s1.lock(now);
+
+        let mut cfg_micro = SigvConfig::default();
+        cfg_micro.lock.stage1_micro_widgets = true;
+
+        let mut lock_s2 = LockController::default();
+        lock_s2.lock(now);
+        let t_s2 = now + Duration::from_millis(50);
+        for ch in ["s", "i", "g", "v", "2", "0"] {
+            lock_s2.on_key(
+                ShellKeyEvent {
+                    keysym: Keysym::a,
+                    utf8: Some(ch.into()),
+                    ctrl: false,
+                    shift: false,
+                    alt: false,
+                },
+                motion,
+                t_s2,
+            );
+        }
+        let t_s2_settled = t_s2 + Duration::from_millis(2400);
+
+        let mut lock_err = LockController::default();
+        lock_err.lock(now);
+        lock_err.enter_stage2(motion, now);
+        let t_err_trigger = now + Duration::from_millis(300);
+        lock_err.trigger_auth_failed(t_err_trigger);
+        let t_err_mid = t_err_trigger + Duration::from_millis(55);
+
+        let tile_w = 768.0_f32;
+        let tile_h = 460.0_f32;
+        let ctx_s1_dark = LockRenderContext {
+            config: &cfg_base,
+            tokens: tok_dark,
+            album_tokens: alb_dark,
+            album_art: album_art.clone(),
+            wallpaper_rgba: dark_wall.clone(),
+            wallpaper_mean_y: 0.14,
+            sys: &sys,
+            weather: WeatherData::default(),
+            username: "lain",
+        };
+        let ctx_s1_bright = LockRenderContext {
+            config: &cfg_micro,
+            tokens: tok_dark,
+            album_tokens: alb_dark,
+            album_art: album_art.clone(),
+            wallpaper_rgba: bright_wall,
+            wallpaper_mean_y: 0.65,
+            sys: &sys,
+            weather: WeatherData::default(),
+            username: "lain",
+        };
+        let t_s1_settled = now + Duration::from_millis(260);
+        let lock_grid = col()
+            .w(tile_w * 2.0 + 12.0)
+            .h(tile_h * 2.0 + 12.0)
+            .gap(12.0)
+            .children([
+                row().gap(12.0).children([
+                    lock_s1.build_element(&ctx_s1_dark, true, motion, tile_w, tile_h, t_s1_settled),
+                    lock_s1.build_element(&ctx_s1_bright, true, motion, tile_w, tile_h, t_s1_settled),
+                ]),
+                row().gap(12.0).children([
+                    lock_s2.build_element(&ctx_s1_dark, true, motion, tile_w, tile_h, t_s2_settled),
+                    lock_err.build_element(&ctx_s1_dark, true, motion, tile_w, tile_h, t_err_mid),
+                ]),
+            ]);
+
+        let lock_png = PathBuf::from("/tmp/sigv-v2-phase3-lock-stages.png");
+        renderer
+            .render_element_to_png(
+                lock_grid,
+                (tile_w * 2.0 + 12.0) as u32,
+                (tile_h * 2.0 + 12.0) as u32,
+                1.25,
+                Rgba8::rgb(10, 12, 16),
+                inter,
+                &lock_png,
+            )
+            .expect("render phase3 lock stages png");
+        assert!(lock_png.exists());
+
+        // 3. Simplified 180ms Architectural Veil Unlock Dissolve mid-frame (`t=80ms`)
+        let mut lock_shutter = LockController::default();
+        lock_shutter.lock(now);
+        lock_shutter.begin_unlock_shutter(motion, now);
+        let shutter_el = lock_shutter.build_element(
+            &ctx_s1_dark,
+            true,
+            motion,
+            960.0,
+            540.0,
+            now + Duration::from_millis(80),
+        );
+        let shutter_png = PathBuf::from("/tmp/sigv-v2-phase3-lock-shutter.png");
+        renderer
+            .render_element_to_png(
+                shutter_el,
+                960,
+                540,
+                1.25,
+                Rgba8::rgb(34, 62, 108),
+                inter,
+                &shutter_png,
+            )
+            .expect("render phase3 lock shutter png");
+        assert!(shutter_png.exists());
     }
 }

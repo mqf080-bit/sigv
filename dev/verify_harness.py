@@ -232,6 +232,21 @@ def main() -> int:
         assert "sigv-dashboard" in db_on["metrics"]["mapped_surfaces"], db_on
         run_cli(sigv_bin, rt_dir, "toggle", "dashboard")
 
+        # Verify v2 Phase 3 CLI controls (desktop widget styles + two-stage sigv-lock)
+        assert "Frosted" in run_cli(sigv_bin, rt_dir, "widget", "style", "frosted")["message"]
+        assert "Matte" in run_cli(sigv_bin, rt_dir, "widget", "style", "matte")["message"]
+        assert "Wireframe" in run_cli(sigv_bin, rt_dir, "widget", "style", "wireframe")["message"]
+        time.sleep(0.25)
+        anim_before_lock = run_cli(sigv_bin, rt_dir, "metrics")["metrics"]["active_animations"]
+        lock_on = run_cli(sigv_bin, rt_dir, "lock")
+        assert "sigv-lock" in lock_on["metrics"]["mapped_surfaces"], lock_on
+        # After the brief 220ms enter-lock glide settles, Stage 1 returns strictly to Zero-Idle
+        time.sleep(0.26)
+        lock_settled = run_cli(sigv_bin, rt_dir, "metrics")
+        assert lock_settled["metrics"]["active_animations"] == anim_before_lock, lock_settled
+        # Unlock via toggle (triggers simplified 180ms veil dissolve -> completes cleanly)
+        run_cli(sigv_bin, rt_dir, "toggle", "lock")
+        time.sleep(0.25)
         assert run_cli(sigv_bin, rt_dir, "reload")["message"] == "config reloaded"
 
         # Verify standalone M1 CLI utilities (motion-export, config-diff, optional chroma)

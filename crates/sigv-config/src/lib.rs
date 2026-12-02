@@ -282,6 +282,15 @@ impl Default for StandaloneWidgetConfig {
 pub struct WidgetsConfig {
     /// Surface material preset for standalone desktop widgets (`wireframe` | `frosted` | `matte`).
     pub style: WidgetStyle,
+    /// Enable built-in Top-Left Poster Clock & Solar desktop widget (`SURFACES_V2.md §3.1`).
+    #[serde(default = "default_true")]
+    pub builtin_clock: bool,
+    /// Enable built-in Top-Right Minimal Agenda & Telemetry desktop widget (`SURFACES_V2.md §3.1`).
+    #[serde(default = "default_true")]
+    pub builtin_agenda: bool,
+    /// Enable built-in Bottom-Right Pixel-Aperture Album Frame desktop widget (`SURFACES_V2.md §3.1`).
+    #[serde(default = "default_true")]
+    pub builtin_media: bool,
     pub python_bin: PathBuf,
     pub helpers_dir: PathBuf,
     #[serde(default = "default_true")]
@@ -299,6 +308,9 @@ impl Default for WidgetsConfig {
     fn default() -> Self {
         Self {
             style: WidgetStyle::Wireframe,
+            builtin_clock: true,
+            builtin_agenda: true,
+            builtin_media: true,
             python_bin: PathBuf::from("helpers/.venv/bin/python"),
             helpers_dir: PathBuf::from("helpers"),
             auto_start_helpers: true,

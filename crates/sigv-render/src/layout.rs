@@ -58,6 +58,10 @@ pub enum WidgetId {
     InboxDismissItem(u32),
     WidgetAction(String, String),
     WidgetClose(String),
+    WidgetMediaTransport(u8),
+    WidgetMediaSeek,
+    LockCanvas,
+    LockAuthSubmit,
     Custom(String),
 }
 
@@ -873,12 +877,14 @@ pub fn supports_concept3_snap(wid: &WidgetId) -> bool {
         wid,
         WidgetId::ControlSlider(_)
             | WidgetId::MediaSeek
+            | WidgetId::WidgetMediaSeek
             | WidgetId::WorkspaceRail
             | WidgetId::NotifyCard(_)
             | WidgetId::DashboardModule(_)
             | WidgetId::DashboardDismiss
             | WidgetId::LauncherTab(_)
             | WidgetId::LauncherItem(_)
+            | WidgetId::LockCanvas
     )
 }
 

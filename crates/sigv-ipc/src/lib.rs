@@ -562,6 +562,7 @@ pub enum CliRequest {
     SetBarEdge { edge: String },
     SetBarForm { form: String },
     SetBarBridge { value: String },
+    SetWidgetStyle { style: String },
     Lock,
     ShowOsd {
         kind: String,

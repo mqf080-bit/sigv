@@ -26,6 +26,10 @@ use smithay_client_toolkit::seat::keyboard::{
 };
 use smithay_client_toolkit::seat::pointer::{PointerEvent, PointerEventKind, PointerHandler};
 use smithay_client_toolkit::seat::{Capability, SeatHandler, SeatState};
+use smithay_client_toolkit::session_lock::{
+    SessionLock, SessionLockHandler, SessionLockState, SessionLockSurface,
+    SessionLockSurfaceConfigure,
+};
 use smithay_client_toolkit::shell::WaylandSurface;
 use smithay_client_toolkit::shell::wlr_layer::{
     Anchor, KeyboardInteractivity, Layer, LayerShell, LayerShellHandler, LayerSurface,
@@ -60,6 +64,7 @@ use crate::layout::{
     ComputedScene, Concept3Snap, Element, SceneInteraction, WidgetId, compute_scene_interactive,
     supports_concept3_snap,
 };
+use crate::session_lock::{ActiveSessionLock, LockSurfaceEntry};
 use crate::text_input::{PendingImeUpdate, PreeditState};
 use crate::tokens::V2Metrics;
 use crate::{LogicalRect, PhysicalRect, SurfaceId};
@@ -129,9 +134,11 @@ impl BarGeometry {
     }
 }
 
-/// Layer depth for lazy transient surfaces.
+/// Layer depth for lazy transient & desktop widget surfaces.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OverlayLayer {
+    Background,
+    Bottom,
     Top,
     Overlay,
 }
@@ -362,6 +369,29 @@ pub trait ShellApp {
     fn on_ime_done(&mut self, pending: PendingImeUpdate) -> bool;
     fn on_tick_or_wake(&mut self) -> bool;
     fn secs_until_next_clock_tick(&self) -> u64;
+
+    /// Return `true` while `sigv-lock` should hold an active `ext-session-lock-v1` session.
+    fn lock_requested(&self) -> bool {
+        false
+    }
+    /// Return `true` while an active `ext-session-lock-v1` surface needs frame callbacks.
+    fn lock_is_animating(&self, _now: Instant) -> bool {
+        false
+    }
+    /// Build the declarative UI tree for a per-output `ext-session-lock-v1` surface.
+    fn build_lock_surface(
+        &self,
+        _is_primary: bool,
+        _logical_w: f32,
+        _logical_h: f32,
+        _now: Instant,
+    ) -> Option<Element> {
+        None
+    }
+    /// Notify application of compositor `ext-session-lock-v1` `locked` / `finished` transitions.
+    fn on_session_lock_status(&mut self, _locked: bool, _finished: bool) {}
+    /// Notify application when the compositor does not advertise `ext_session_lock_manager_v1`.
+    fn on_session_lock_unavailable(&mut self) {}
     /// Return the active accent color (`sig-vivid` or Album Chroma) for button feedback.
     fn press_accent_color(&self, _surface: &SurfaceId) -> Rgba8 {
         Rgba8::rgba(255, 255, 255, 255)
@@ -404,6 +434,7 @@ enum ScaleTarget {
     Bar,
     Wallpaper,
     Overlay(SurfaceId),
+    Lock(u32),
 }
 
 /// Static zero-GPU `Layer::Background` wallpaper surface backed by a single `wl_shm` buffer.
@@ -466,6 +497,7 @@ impl Drop for OverlaySurface {
 
 struct HostState {
     // Drop GPU surfaces and wgpu context strictly BEFORE Wayland surfaces & Connection!
+    active_lock: Option<ActiveSessionLock>,
     overlays: BTreeMap<SurfaceId, OverlaySurface>,
     bar_gpu_surface: Option<GpuSurface>,
     gpu_ctx: GpuContext,
@@ -490,6 +522,7 @@ struct HostState {
     registry_state: RegistryState,
     compositor_state: CompositorState,
     layer_shell: LayerShell,
+    session_lock_state: SessionLockState,
     shm: Shm,
     output_state: OutputState,
     seat_state: SeatState,
@@ -510,12 +543,14 @@ struct HostState {
     configured: bool,
     dirty: bool,
     overlays_dirty: bool,
+    lock_dirty: bool,
     frame_callback_pending: bool,
     telemetry: Arc<RenderTelemetry>,
     bar_scene: Option<ComputedScene>,
     pointer_pos: (f32, f32),
     active_drag: Option<(SurfaceId, WidgetId, LogicalRect)>,
     bar_c3: Concept3Tracker,
+    lock_c3: Concept3Tracker,
     last_applied_bar_blur: Option<Vec<(i32, i32, i32, i32)>>,
     last_applied_bar_input: Option<Vec<(i32, i32, i32, i32)>>,
     app: Box<dyn ShellApp>,
@@ -526,6 +561,9 @@ struct HostState {
 
 impl Drop for HostState {
     fn drop(&mut self) {
+        if let Some(lock) = self.active_lock.take() {
+            lock.unlock_and_teardown();
+        }
         self.overlays.clear();
         self.bar_gpu_surface.take();
         self.wallpaper_surface.take();
@@ -815,12 +853,208 @@ impl HostState {
         if id == self.bar_layer.wl_surface().id() {
             return Some(SurfaceId::Bar);
         }
+        if let Some(lock) = &self.active_lock {
+            for entry in &lock.surfaces {
+                if entry.lock_surface.wl_surface().id() == id {
+                    return Some(SurfaceId::Lock);
+                }
+            }
+        }
         for (sid, ov) in &self.overlays {
             if ov.layer.wl_surface().id() == id {
                 return Some(sid.clone());
             }
         }
         None
+    }
+
+    fn create_lock_surface_entry(
+        &self,
+        session_lock: &SessionLock,
+        output: wl_output::WlOutput,
+        is_primary: bool,
+        qh: &QueueHandle<Self>,
+    ) -> LockSurfaceEntry {
+        let output_id = output.id().protocol_id();
+        let wl_surf = self.compositor_state.create_surface(qh);
+        let viewport = self
+            .viewporter
+            .as_ref()
+            .map(|vp| vp.get_viewport(&wl_surf, qh, ()));
+        let frac_scale = self
+            .frac_scale_manager
+            .as_ref()
+            .map(|mgr| mgr.get_fractional_scale(&wl_surf, qh, ScaleTarget::Lock(output_id)));
+        let lock_surface = session_lock.create_lock_surface(wl_surf, &output, qh);
+        let gpu_surface = match self
+            .gpu_ctx
+            .create_surface(&self.conn, lock_surface.wl_surface())
+        {
+            Ok(s) => Some(s),
+            Err(err) => {
+                eprintln!("[sigv-render] session-lock GPU surface error: {err}");
+                None
+            }
+        };
+        // CRITICAL (`ext-session-lock-v1`): NEVER call `wl_surface.commit()` before the first
+        // `ext_session_lock_surface_v1.configure` + `ack_configure`, or the compositor terminates
+        // the client with `commit_before_first_ack` / `null_buffer` and shows its red lock screen!
+
+        LockSurfaceEntry {
+            gpu_surface,
+            lock_surface,
+            output,
+            output_id,
+            is_primary,
+            viewport,
+            _frac_scale: frac_scale,
+            logical_w: 0,
+            logical_h: 0,
+            scale: self.scale,
+            configured: false,
+            paint_dirty: true,
+            frame_callback_pending: false,
+            last_scene: None,
+        }
+    }
+
+    fn sync_session_lock(&mut self, qh: &QueueHandle<Self>, now: Instant) {
+        if self.app.lock_requested() {
+            if self.active_lock.is_none() {
+                match self.session_lock_state.lock(qh) {
+                    Ok(session_lock) => {
+                        let outputs: Vec<wl_output::WlOutput> =
+                            self.output_state.outputs().collect();
+                        let mut surfaces = Vec::with_capacity(outputs.len());
+                        for (idx, output) in outputs.into_iter().enumerate() {
+                            surfaces.push(self.create_lock_surface_entry(
+                                &session_lock,
+                                output,
+                                idx == 0,
+                                qh,
+                            ));
+                        }
+                        self.active_lock = Some(ActiveSessionLock {
+                            surfaces,
+                            session_lock,
+                            locked_ack: false,
+                        });
+                        self.lock_dirty = true;
+                        eprintln!("[sigv-render] ext-session-lock-v1 lock requested");
+                    }
+                    Err(err) => {
+                        eprintln!(
+                            "[sigv-render] ext-session-lock-v1 unavailable ({err}); falling back to overlay"
+                        );
+                        self.app.on_session_lock_unavailable();
+                    }
+                }
+            }
+            self.render_lock_surfaces_if_dirty(qh, now);
+        } else if let Some(lock) = self.active_lock.take() {
+            lock.unlock_and_teardown();
+            self.lock_c3 = Concept3Tracker::default();
+            self.lock_dirty = false;
+            self.dirty = true;
+            self.overlays_dirty = true;
+            if self.focused_keyboard_surface == Some(SurfaceId::Lock) {
+                self.focused_keyboard_surface = None;
+            }
+            eprintln!("[sigv-render] ext-session-lock-v1 unlocked and released");
+        }
+    }
+
+    fn render_lock_surfaces_if_dirty(&mut self, qh: &QueueHandle<Self>, now: Instant) {
+        let Some(_) = self.active_lock.as_ref() else {
+            return;
+        };
+        let motion_scale = self.app.interaction_motion_scale();
+        let (c3_sample, c3_anim, c3_settled) = self.lock_c3.sample(now, motion_scale);
+        let app_anim = self.app.lock_is_animating(now);
+        let animating = app_anim || c3_anim;
+        if c3_settled || self.overlays_dirty {
+            self.lock_dirty = true;
+        }
+        let surface_count = self
+            .active_lock
+            .as_ref()
+            .map_or(0, |l| l.surfaces.len());
+        let colors = self.app.interaction_colors(&SurfaceId::Lock);
+
+        for idx in 0..surface_count {
+            let (configured, dirty, logical_w, logical_h, scale, is_primary, frame_pending) = {
+                let Some(lock) = self.active_lock.as_ref() else {
+                    return;
+                };
+                let entry = &lock.surfaces[idx];
+                (
+                    entry.configured,
+                    entry.paint_dirty || self.lock_dirty || animating,
+                    entry.logical_w,
+                    entry.logical_h,
+                    entry.scale,
+                    entry.is_primary,
+                    entry.frame_callback_pending,
+                )
+            };
+            if !configured || !dirty || logical_w == 0 || logical_h == 0 || frame_pending {
+                continue;
+            }
+
+            let Some(root) =
+                self.app
+                    .build_lock_surface(is_primary, logical_w as f32, logical_h as f32, now)
+            else {
+                continue;
+            };
+            let scene = compute_scene_interactive(
+                root,
+                Some(logical_w as f32),
+                Some(logical_h as f32),
+                scale,
+                c3_sample.as_interaction(colors),
+                &mut self.text_engine,
+            );
+            let Some(lock) = self.active_lock.as_mut() else {
+                return;
+            };
+            let entry = &mut lock.surfaces[idx];
+            let (phys_w, phys_h) = if let Some(vp) = &entry.viewport {
+                vp.set_destination(logical_w as i32, logical_h as i32);
+                (
+                    ((logical_w as f32) * scale).round().max(1.0) as u32,
+                    ((logical_h as f32) * scale).round().max(1.0) as u32,
+                )
+            } else {
+                let int_scale = scale.round().max(1.0) as u32;
+                entry
+                    .lock_surface
+                    .wl_surface()
+                    .set_buffer_scale(int_scale as i32);
+                (logical_w * int_scale, logical_h * int_scale)
+            };
+            if animating && is_primary {
+                let wl_surf = entry.lock_surface.wl_surface();
+                wl_surf.frame(qh, FrameCallbackData(wl_surf.clone()));
+                entry.frame_callback_pending = true;
+            }
+            if let Some(gpu_surface) = &mut entry.gpu_surface {
+                match self.gpu_ctx.render_commands(
+                    gpu_surface,
+                    phys_w,
+                    phys_h,
+                    &scene.commands,
+                    FrameTransform::default(),
+                    &mut self.text_engine,
+                ) {
+                    Ok(()) => self.telemetry.record_frame(),
+                    Err(err) => eprintln!("[sigv-render] session-lock render error: {err}"),
+                }
+            }
+            entry.last_scene = Some(scene);
+            entry.paint_dirty = false;
+        }
+        self.lock_dirty = false;
     }
 
     fn apply_bar_layer_geometry(&mut self, geom: BarGeometry) {
@@ -1175,6 +1409,15 @@ impl HostState {
     }
 
     fn sync_all_surfaces(&mut self, qh: &QueueHandle<Self>, now: Instant) {
+        self.sync_session_lock(qh, now);
+        // While `ext-session-lock-v1` is active, the compositor hides and stops consuming frames
+        // from normal layer surfaces (`sigv-bar`, `sigv-widget-*`). Never submit Vulkan frames to
+        // hidden swapchains here or `PresentMode::Fifo` will stall the main thread!
+        if self.active_lock.is_some() {
+            self.rearm_deadline_timer(qh, now);
+            let _ = self.conn.flush();
+            return;
+        }
         self.sync_wallpaper_surface(qh);
 
         let desired_bar = self.app.bar_geometry();
@@ -1259,6 +1502,8 @@ impl HostState {
                     mgr.get_fractional_scale(&wl_surf, qh, ScaleTarget::Overlay(spec.id.clone()))
                 });
                 let wlr_layer = match spec.layer {
+                    OverlayLayer::Background => Layer::Background,
+                    OverlayLayer::Bottom => Layer::Bottom,
                     OverlayLayer::Top => Layer::Top,
                     OverlayLayer::Overlay => Layer::Overlay,
                 };
@@ -1340,6 +1585,9 @@ impl HostState {
                 if st.app.tick(now) {
                     st.dirty = true;
                     st.overlays_dirty = true;
+                    st.lock_dirty = true;
+                } else if st.active_lock.is_some() {
+                    st.lock_dirty = true;
                 }
                 st.sync_all_surfaces(&qh_dl, now);
                 TimeoutAction::Drop
@@ -1539,12 +1787,16 @@ impl HostState {
     }
 
     fn handle_key_event(&mut self, event: KeyEvent) {
-        let target_sid = self.focused_keyboard_surface.clone().or_else(|| {
-            self.overlays
-                .iter()
-                .find(|(_, ov)| ov.spec.keyboard_exclusive)
-                .map(|(sid, _)| sid.clone())
-        });
+        let target_sid = if self.active_lock.is_some() {
+            Some(SurfaceId::Lock)
+        } else {
+            self.focused_keyboard_surface.clone().or_else(|| {
+                self.overlays
+                    .iter()
+                    .find(|(_, ov)| ov.spec.keyboard_exclusive)
+                    .map(|(sid, _)| sid.clone())
+            })
+        };
         let Some(sid) = target_sid else {
             return;
         };
@@ -1567,8 +1819,12 @@ impl HostState {
             alt: self.modifiers.alt,
         };
         if self.app.on_key(&sid, key_ev) {
-            self.dirty = true;
-            self.overlays_dirty = true;
+            if sid == SurfaceId::Lock && self.active_lock.is_some() {
+                self.lock_dirty = true;
+            } else {
+                self.dirty = true;
+                self.overlays_dirty = true;
+            }
             let qh = self.qh.clone();
             self.sync_all_surfaces(&qh, Instant::now());
         }
@@ -1590,6 +1846,7 @@ pub fn run_wayland_shell<A: ShellApp + 'static>(
         .map_err(|_| WaylandError::MissingGlobal("wl_compositor"))?;
     let layer_shell = LayerShell::bind(&globals, &qh)
         .map_err(|_| WaylandError::MissingGlobal("zwlr_layer_shell_v1"))?;
+    let session_lock_state = SessionLockState::new(&globals, &qh);
     let shm = Shm::bind(&globals, &qh).map_err(|_| WaylandError::MissingGlobal("wl_shm"))?;
     let output_state = OutputState::new(&globals, &qh);
     let seat_state = SeatState::new(&globals, &qh);
@@ -1639,6 +1896,7 @@ pub fn run_wayland_shell<A: ShellApp + 'static>(
         registry_state: RegistryState::new(&globals),
         compositor_state,
         layer_shell,
+        session_lock_state,
         shm,
         output_state,
         seat_state,
@@ -1665,6 +1923,7 @@ pub fn run_wayland_shell<A: ShellApp + 'static>(
         bar_layer,
         wallpaper_surface: None,
         desired_wallpaper: None,
+        active_lock: None,
         overlays: BTreeMap::new(),
         text_engine: TextAndAtlasEngine::new(),
         bar_geom: initial_geom,
@@ -1674,12 +1933,14 @@ pub fn run_wayland_shell<A: ShellApp + 'static>(
         configured: false,
         dirty: false,
         overlays_dirty: true,
+        lock_dirty: false,
         frame_callback_pending: false,
         telemetry,
         bar_scene: None,
         pointer_pos: (0.0, 0.0),
         active_drag: None,
         bar_c3: Concept3Tracker::default(),
+        lock_c3: Concept3Tracker::default(),
         last_applied_bar_blur: None,
         last_applied_bar_input: None,
         app: Box::new(app),
@@ -1704,6 +1965,7 @@ pub fn run_wayland_shell<A: ShellApp + 'static>(
                 if st.app.on_tick_or_wake() {
                     st.dirty = true;
                     st.overlays_dirty = true;
+                    st.lock_dirty = true;
                 }
                 st.sync_all_surfaces(&qh_wake, now);
                 if st.app.should_exit() {
@@ -1725,6 +1987,8 @@ pub fn run_wayland_shell<A: ShellApp + 'static>(
                 let now = Instant::now();
                 if st.app.on_tick_or_wake() {
                     st.dirty = true;
+                    st.overlays_dirty = true;
+                    st.lock_dirty = true;
                 }
                 st.sync_all_surfaces(&qh_timer, now);
                 let next_secs = st.app.secs_until_next_clock_tick().max(1);
@@ -1775,6 +2039,16 @@ impl CompositorHandler for HostState {
             let phys_h = ((ws.logical_h as f32) * ws.scale).round().max(1.0) as u32;
             self.app.on_wallpaper_viewport_size(phys_w, phys_h);
             self.commit_ready_wallpaper_if_needed();
+        } else if let Some(lock) = &mut self.active_lock
+            && let Some(entry) = lock
+                .surfaces
+                .iter_mut()
+                .find(|e| e.lock_surface.wl_surface().id() == surface.id())
+            && entry._frac_scale.is_none()
+        {
+            entry.scale = factor;
+            entry.paint_dirty = true;
+            self.render_lock_surfaces_if_dirty(qh, Instant::now());
         } else if let Some(sid) = self.surface_id_for_wl(surface)
             && let Some(ov) = self.overlays.get_mut(&sid)
             && ov._frac_scale.is_none()
@@ -1808,6 +2082,14 @@ impl CompositorHandler for HostState {
         if surface.id() == self.bar_layer.wl_surface().id() {
             self.frame_callback_pending = false;
             self.dirty = true;
+        } else if let Some(lock) = &mut self.active_lock
+            && let Some(entry) = lock
+                .surfaces
+                .iter_mut()
+                .find(|e| e.lock_surface.wl_surface().id() == surface.id())
+        {
+            entry.frame_callback_pending = false;
+            entry.paint_dirty = true;
         } else if let Some(sid) = self.surface_id_for_wl(surface)
             && let Some(ov) = self.overlays.get_mut(&sid)
         {
@@ -1817,6 +2099,7 @@ impl CompositorHandler for HostState {
         if self.app.tick(now) {
             self.dirty = true;
             self.overlays_dirty = true;
+            self.lock_dirty = true;
         }
         self.sync_all_surfaces(qh, now);
     }
@@ -1844,13 +2127,32 @@ impl OutputHandler for HostState {
     fn output_state(&mut self) -> &mut OutputState {
         &mut self.output_state
     }
-    fn new_output(&mut self, _: &Connection, _: &QueueHandle<Self>, output: wl_output::WlOutput) {
+    fn new_output(&mut self, _: &Connection, qh: &QueueHandle<Self>, output: wl_output::WlOutput) {
         if let Some(info) = self.output_state.info(&output)
             && let Some((w, h)) = info.logical_size
             && w > 0
             && h > 0
         {
             self.app.on_output_logical_size(w as u32, h as u32);
+        }
+        // Hotplug security: immediately cover newly connected monitors while session is locked.
+        let new_id = output.id().protocol_id();
+        let already_covered = self
+            .active_lock
+            .as_ref()
+            .is_some_and(|l| l.surfaces.iter().any(|s| s.output_id == new_id));
+        if !already_covered
+            && let Some(session_lock) = self.active_lock.as_ref().map(|l| l.session_lock.clone())
+        {
+            let is_primary = self
+                .active_lock
+                .as_ref()
+                .is_none_or(|l| l.surfaces.is_empty());
+            let entry = self.create_lock_surface_entry(&session_lock, output, is_primary, qh);
+            if let Some(lock) = &mut self.active_lock {
+                lock.surfaces.push(entry);
+            }
+            let _ = self.conn.flush();
         }
     }
     fn update_output(&mut self, _: &Connection, _: &QueueHandle<Self>, output: wl_output::WlOutput) {
@@ -1862,7 +2164,68 @@ impl OutputHandler for HostState {
             self.app.on_output_logical_size(w as u32, h as u32);
         }
     }
-    fn output_destroyed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
+    fn output_destroyed(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        output: wl_output::WlOutput,
+    ) {
+        let dead_id = output.id().protocol_id();
+        if let Some(lock) = &mut self.active_lock {
+            lock.surfaces.retain(|s| s.output_id != dead_id);
+            if !lock.surfaces.is_empty() && !lock.surfaces.iter().any(|s| s.is_primary) {
+                lock.surfaces[0].is_primary = true;
+                lock.surfaces[0].paint_dirty = true;
+            }
+        }
+    }
+}
+
+impl SessionLockHandler for HostState {
+    fn locked(&mut self, _conn: &Connection, qh: &QueueHandle<Self>, _session_lock: SessionLock) {
+        if let Some(lock) = &mut self.active_lock {
+            lock.locked_ack = true;
+        }
+        self.app.on_session_lock_status(true, false);
+        self.lock_dirty = true;
+        self.sync_all_surfaces(qh, Instant::now());
+    }
+
+    fn finished(&mut self, _conn: &Connection, qh: &QueueHandle<Self>, _session_lock: SessionLock) {
+        if let Some(lock) = self.active_lock.take() {
+            lock.unlock_and_teardown();
+        }
+        self.app.on_session_lock_status(false, true);
+        self.sync_all_surfaces(qh, Instant::now());
+    }
+
+    fn configure(
+        &mut self,
+        _conn: &Connection,
+        qh: &QueueHandle<Self>,
+        surface: SessionLockSurface,
+        configure: SessionLockSurfaceConfigure,
+        _serial: u32,
+    ) {
+        let wl_id = surface.wl_surface().id();
+        if let Some(lock) = &mut self.active_lock
+            && let Some(entry) = lock
+                .surfaces
+                .iter_mut()
+                .find(|e| e.lock_surface.wl_surface().id() == wl_id)
+        {
+            if configure.new_size.0 > 0 {
+                entry.logical_w = configure.new_size.0;
+            }
+            if configure.new_size.1 > 0 {
+                entry.logical_h = configure.new_size.1;
+            }
+            entry.configured = true;
+            entry.paint_dirty = true;
+            self.render_lock_surfaces_if_dirty(qh, Instant::now());
+            let _ = self.conn.flush();
+        }
+    }
 }
 
 impl ShmHandler for HostState {
@@ -2113,6 +2476,7 @@ impl PointerHandler for HostState {
 
             let hit_for = |state: &HostState,
                            s: &SurfaceId,
+                           wl: &wl_surface::WlSurface,
                            px: f32,
                            py: f32|
              -> Option<(WidgetId, LogicalRect)> {
@@ -2120,6 +2484,15 @@ impl PointerHandler for HostState {
                     state
                         .bar_scene
                         .as_ref()
+                        .and_then(|sc| sc.hit_test_with_rect(px, py))
+                        .map(|(w, r)| (w.clone(), r))
+                } else if *s == SurfaceId::Lock
+                    && let Some(lock) = &state.active_lock
+                {
+                    lock.surfaces
+                        .iter()
+                        .find(|e| e.lock_surface.wl_surface().id() == wl.id())
+                        .and_then(|e| e.last_scene.as_ref())
                         .and_then(|sc| sc.hit_test_with_rect(px, py))
                         .map(|(w, r)| (w.clone(), r))
                 } else {
@@ -2149,12 +2522,19 @@ impl PointerHandler for HostState {
                         }
                         continue;
                     }
-                    let hit = hit_for(self, &sid, x, y).map(|(w, _)| w);
+                    let hit = hit_for(self, &sid, &ev.surface, x, y).map(|(w, _)| w);
                     let now = Instant::now();
                     let motion_scale = self.app.interaction_motion_scale();
                     let changed = if sid == SurfaceId::Bar {
                         if self.bar_c3.on_hover(hit.clone(), now, motion_scale) {
                             self.dirty = true;
+                            true
+                        } else {
+                            false
+                        }
+                    } else if sid == SurfaceId::Lock && self.active_lock.is_some() {
+                        if self.lock_c3.on_hover(hit.clone(), now, motion_scale) {
+                            self.lock_dirty = true;
                             true
                         } else {
                             false
@@ -2189,6 +2569,13 @@ impl PointerHandler for HostState {
                         } else {
                             false
                         }
+                    } else if sid == SurfaceId::Lock && self.active_lock.is_some() {
+                        if self.lock_c3.on_leave(now, motion_scale) {
+                            self.lock_dirty = true;
+                            true
+                        } else {
+                            false
+                        }
                     } else if let Some(ov) = self.overlays.get_mut(&sid) {
                         if ov.c3.on_leave(now, motion_scale) {
                             ov.layout_dirty = true;
@@ -2209,11 +2596,15 @@ impl PointerHandler for HostState {
                     }
                 }
                 PointerEventKind::Press { button: 0x110, .. } => {
-                    if let Some((widget, rect)) = hit_for(self, &sid, x, y) {
+                    if let Some((widget, rect)) = hit_for(self, &sid, &ev.surface, x, y) {
                         let now = Instant::now();
                         let motion_scale = self.app.interaction_motion_scale();
-                        let is_slider =
-                            matches!(widget, WidgetId::ControlSlider(_) | WidgetId::MediaSeek);
+                        let is_slider = matches!(
+                            widget,
+                            WidgetId::ControlSlider(_)
+                                | WidgetId::MediaSeek
+                                | WidgetId::WidgetMediaSeek
+                        );
                         if is_slider {
                             let frac = ((x - rect.x) / rect.w.max(1.0)).clamp(0.0, 1.0);
                             self.active_drag = Some((sid.clone(), widget.clone(), rect));
@@ -2231,6 +2622,9 @@ impl PointerHandler for HostState {
                             if sid == SurfaceId::Bar {
                                 self.bar_c3.on_press(widget.clone(), now, motion_scale);
                                 self.dirty = true;
+                            } else if sid == SurfaceId::Lock && self.active_lock.is_some() {
+                                self.lock_c3.on_press(widget.clone(), now, motion_scale);
+                                self.lock_dirty = true;
                             } else if let Some(ov) = self.overlays.get_mut(&sid) {
                                 ov.c3.on_press(widget.clone(), now, motion_scale);
                                 ov.layout_dirty = true;
@@ -2243,6 +2637,7 @@ impl PointerHandler for HostState {
                             {
                                 self.dirty = true;
                                 self.overlays_dirty = true;
+                                self.lock_dirty = true;
                             }
                         }
                     }
@@ -2253,6 +2648,10 @@ impl PointerHandler for HostState {
                     let motion_scale = self.app.interaction_motion_scale();
                     if self.bar_c3.on_release(now, motion_scale) {
                         self.dirty = true;
+                        needs_sync = true;
+                    }
+                    if self.lock_c3.on_release(now, motion_scale) {
+                        self.lock_dirty = true;
                         needs_sync = true;
                     }
                     for ov in self.overlays.values_mut() {
@@ -2270,8 +2669,14 @@ impl PointerHandler for HostState {
                         vertical.absolute
                     };
                     if delta.abs() > 0.01 {
-                        let target = hit_for(self, &sid, self.pointer_pos.0, self.pointer_pos.1)
-                            .map(|(w, _)| w);
+                        let target = hit_for(
+                            self,
+                            &sid,
+                            &ev.surface,
+                            self.pointer_pos.0,
+                            self.pointer_pos.1,
+                        )
+                        .map(|(w, _)| w);
                         if self.app.on_interaction(ShellInteraction::Scroll {
                             surface: sid,
                             target,
@@ -2381,6 +2786,16 @@ impl Dispatch<WpFractionalScaleV1, ScaleTarget> for HostState {
                         ov.paint_dirty = true;
                         let sid_owned = sid.clone();
                         state.render_overlay_if_dirty(&sid_owned, qh, Instant::now());
+                    }
+                }
+                ScaleTarget::Lock(output_id) => {
+                    if let Some(lock) = &mut state.active_lock
+                        && let Some(entry) = lock.surfaces.iter_mut().find(|e| e.output_id == *output_id)
+                        && (new_scale - entry.scale).abs() > 0.001
+                    {
+                        entry.scale = new_scale;
+                        entry.paint_dirty = true;
+                        state.render_lock_surfaces_if_dirty(qh, Instant::now());
                     }
                 }
             }

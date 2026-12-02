@@ -54,6 +54,11 @@ enum Command {
         #[command(subcommand)]
         action: BarAction,
     },
+    /// Live-update standalone desktop widget surface style (wireframe | frosted | matte | toggle).
+    Widget {
+        #[command(subcommand)]
+        action: WidgetAction,
+    },
     /// Trigger the 48px recessed OSD meter prism (vol | bri).
     Osd {
         #[command(subcommand)]
@@ -136,6 +141,12 @@ enum BarAction {
     Form { value: String },
     /// Toggle optional 1px hairline bridge behind Form B Tri-Island gaps (on | off | toggle).
     Bridge { value: String },
+}
+
+#[derive(Debug, Subcommand)]
+enum WidgetAction {
+    /// Set standalone desktop widget surface style (wireframe | frosted | matte | toggle).
+    Style { value: String },
 }
 
 #[derive(Debug, Subcommand)]
@@ -395,6 +406,9 @@ fn main() {
             BarAction::Edge { value } => CliRequest::SetBarEdge { edge: value },
             BarAction::Form { value } => CliRequest::SetBarForm { form: value },
             BarAction::Bridge { value } => CliRequest::SetBarBridge { value },
+        },
+        Command::Widget { action } => match action {
+            WidgetAction::Style { value } => CliRequest::SetWidgetStyle { style: value },
         },
         Command::Osd { action } => match action {
             OsdAction::Vol { value, muted } => CliRequest::ShowOsd {

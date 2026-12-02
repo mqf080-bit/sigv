@@ -8,7 +8,7 @@ use cosmic_text::{
     Weight, Wrap,
 };
 
-pub const ATLAS_DIM: u32 = 1024;
+pub const ATLAS_DIM: u32 = 2048;
 
 /// UV rectangle + pixel metrics for an item packed inside a GPU atlas texture.
 #[derive(Debug, Clone, Copy)]
@@ -476,12 +476,30 @@ impl TextAndAtlasEngine {
         {
             return None;
         }
-        let cache_key = (key.to_string(), target_w, target_h);
+        // Pre-rasterized full-screen lock backdrops (`lock-wall:*`) are already aspect-cropped and
+        // resized on the background wallpaper worker thread: upload directly at `(src_w, src_h)`
+        // with zero main-thread CPU resampling or pixel loops.
+        let max_slot = ATLAS_DIM.saturating_sub(4);
+        let (upload_w, upload_h) = if key.starts_with("lock-wall:")
+            && src_w <= max_slot
+            && src_h <= max_slot
+        {
+            (src_w, src_h)
+        } else if target_w > max_slot || target_h > max_slot {
+            let scale = (max_slot as f64 / target_w as f64).min(max_slot as f64 / target_h as f64);
+            (
+                ((target_w as f64 * scale).floor() as u32).max(1),
+                ((target_h as f64 * scale).floor() as u32).max(1),
+            )
+        } else {
+            (target_w, target_h)
+        };
+        let cache_key = (key.to_string(), upload_w, upload_h);
         if let Some(cached) = self.image_cache.get(&cache_key) {
             return *cached;
         }
 
-        let upload_bytes = if src_w == target_w && src_h == target_h {
+        let upload_bytes = if src_w == upload_w && src_h == upload_h {
             rgba.to_vec()
         } else {
             let mut premul = rgba.to_vec();
@@ -499,12 +517,13 @@ impl TextAndAtlasEngine {
                 }
             }
             let src_img = image::RgbaImage::from_raw(src_w, src_h, premul)?;
-            let filter = if target_w < src_w || target_h < src_h {
+            let filter = if upload_w < src_w || upload_h < src_h {
                 image::imageops::FilterType::Lanczos3
             } else {
                 image::imageops::FilterType::Triangle
             };
-            let mut resized = image::imageops::resize(&src_img, target_w, target_h, filter).into_raw();
+            let mut resized =
+                image::imageops::resize(&src_img, upload_w, upload_h, filter).into_raw();
             for px in resized.as_chunks_mut::<4>().0 {
                 let a = px[3];
                 if a > 0 && a < 255 {
@@ -517,19 +536,19 @@ impl TextAndAtlasEngine {
             resized
         };
 
-        let slot = self.color_packer.alloc(target_w, target_h).or_else(|| {
+        let slot = self.color_packer.alloc(upload_w, upload_h).or_else(|| {
             self.color_packer.reset();
             self.icon_cache.clear();
             self.image_cache.clear();
             self.color_cleared = true;
-            self.color_packer.alloc(target_w, target_h)
+            self.color_packer.alloc(upload_w, upload_h)
         })?;
 
         self.pending_color_uploads.push(PendingUpload {
             x: slot.0,
             y: slot.1,
-            width: target_w,
-            height: target_h,
+            width: upload_w,
+            height: upload_h,
             data: upload_bytes,
         });
         self.image_cache.insert(cache_key, Some(slot.2));
