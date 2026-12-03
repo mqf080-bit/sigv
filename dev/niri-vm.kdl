@@ -1,0 +1,98 @@
+// SIGV System Integration Niri 26.04 Config (Test VM / Native Session)
+// Installed into ~/.config/niri/config.kdl by dev/vm-run-sigv.sh.
+
+input {
+    keyboard {
+        xkb {}
+    }
+    mouse {}
+    touchpad {
+        tap
+        natural-scroll
+    }
+}
+
+layout {
+    gaps 12
+    center-focused-column "never"
+
+    default-column-width { proportion 0.5; }
+
+    focus-ring {
+        width 2
+        active-color "#00b4cd"
+        inactive-color "#2b303a"
+    }
+
+    border {
+        off
+    }
+}
+
+prefer-no-csd
+
+hotkey-overlay {
+    skip-at-startup
+}
+
+screenshot-path "~/Pictures/Screenshots/sigv-%Y-%m-%d_%H-%M-%S.png"
+
+// Niri 26.04 native ext-background-effect-v1 blur for all SIGV layer-shell surfaces
+layer-rule {
+    match namespace="^sigv-"
+    background-effect {
+        blur true
+    }
+}
+
+// Auto-start SIGV daemon & Fcitx5 inside the native Niri session
+spawn-at-startup "sh" "-c" "export PATH=$HOME/.local/bin:$PATH; exec sigv-daemon"
+spawn-at-startup "sh" "-c" "command -v fcitx5 >/dev/null && exec fcitx5 -d"
+
+binds {
+    Mod+T { spawn-sh "command -v kitty >/dev/null && exec kitty || command -v alacritty >/dev/null && exec alacritty || exec foot"; }
+
+    // SIGV Shell hotkeys (uses ~/.local/bin/sigv installed by dev/vm-run-sigv.sh)
+    Mod+D       { spawn-sh "$HOME/.local/bin/sigv toggle launcher"; }
+    Mod+I       { spawn-sh "$HOME/.local/bin/sigv-settings"; }
+    Mod+A       { spawn-sh "$HOME/.local/bin/sigv toggle dashboard"; }
+    Mod+G       { spawn-sh "$HOME/.local/bin/sigv toggle dashboard"; }
+    Mod+B       { spawn-sh "$HOME/.local/bin/sigv bar form toggle"; }
+    Mod+W       { spawn-sh "$HOME/.local/bin/sigv widget style toggle"; }
+    Mod+Shift+L { spawn-sh "$HOME/.local/bin/sigv lock"; }
+    Mod+C       { spawn-sh "$HOME/.local/bin/sigv toggle control"; }
+    Mod+N       { spawn-sh "$HOME/.local/bin/sigv toggle inbox"; }
+    Mod+M       { spawn-sh "$HOME/.local/bin/sigv toggle media"; }
+
+    // Hardware media / volume keys
+    XF86AudioRaiseVolume allow-when-locked=true { spawn-sh "wpctl set-volume @DEFAULT_AUDIO_SINK@ 5%+ && $HOME/.local/bin/sigv osd volume"; }
+    XF86AudioLowerVolume allow-when-locked=true { spawn-sh "wpctl set-volume @DEFAULT_AUDIO_SINK@ 5%- && $HOME/.local/bin/sigv osd volume"; }
+    XF86AudioMute        allow-when-locked=true { spawn-sh "wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle && $HOME/.local/bin/sigv osd volume"; }
+
+    Mod+Q repeat=false { close-window; }
+    Mod+O repeat=false { toggle-overview; }
+
+    Mod+Left  { focus-column-left; }
+    Mod+Right { focus-column-right; }
+    Mod+Down  { focus-window-down; }
+    Mod+Up    { focus-window-up; }
+    Mod+H     { focus-column-left; }
+    Mod+L     { focus-column-right; }
+    Mod+J     { focus-window-down; }
+    Mod+K     { focus-window-up; }
+
+    Mod+1 { focus-workspace 1; }
+    Mod+2 { focus-workspace 2; }
+    Mod+3 { focus-workspace 3; }
+    Mod+4 { focus-workspace 4; }
+    Mod+5 { focus-workspace 5; }
+    Mod+6 { focus-workspace 6; }
+    Mod+7 { focus-workspace 7; }
+    Mod+8 { focus-workspace 8; }
+    Mod+9 { focus-workspace 9; }
+
+    Mod+Page_Down { focus-workspace-down; }
+    Mod+Page_Up   { focus-workspace-up; }
+
+    Mod+Shift+E { quit; }
+}

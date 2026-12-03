@@ -1,9 +1,10 @@
 # SIGV v2.0 Engineering Relay & Implementation Handoff
 
-> **Created**: 2026-12-02 (Context-Compact Relay Checkpoint)  
+> **Updated**: 2026-12-02 (v2.0 Phases 0–4 Complete -> Entering System Integration S0–S4)  
 > **Git Baseline**:
 > - `design-v2.0` tag (`72a22e0`) — Frozen v2.0 design specs & interactive lab (`design/LANGUAGE_V2.md`, `design/SURFACES_V2.md`, `design/v2-lab/index.html`)
-> - **Current HEAD**: `sigv-render` v2.0 Design Framework checkpoint (all 37 unit tests + 6/6 sandbox harness + offscreen PNG visual self-check passing)  
+> - **Completed v2.0 Surface Phases (0–4)**: `29c9df1` (Framework) → `9cdaef2` (Phase 1 Floating Bar & Popovers) → `10353ad` (Phase 2 Launcher v2 & Dashboard) → `97a7555` (Phase 3 Desktop Widgets & Two-Stage Lock) → `ba02177` (Phase 4 `sigv-settings v2`, non-blocking Vulkan present, `SOLAR`/`NIGHT` diurnal rail) — **54/54 unit tests + 6/6 sandbox harness passing**.
+> - **Next Active Roadmap**: See [docs/INTEGRATION_PLAN.md](INTEGRATION_PLAN.md) for System Integration Milestones **S0–S4** (Isolation & VM testbed, real SNI tray, editable Control Center, real Media/Settings backends, read-only cloud `.ics`, hybrid `SIGV ↔ eww` bridge, and native Niri packaging).
 > **Rule Reminder**: **100% English comments/docstrings in ALL code files** (`.rs`, `.wgsl`, `.py`, `.sh`, `.kdl`); keep `unsafe_code = "deny"` workspace-wide; never edit `design/mockups/*` or `design/v2-lab/*`; never commit `/Wallpapers/` or `/ref/`.
 
 ---

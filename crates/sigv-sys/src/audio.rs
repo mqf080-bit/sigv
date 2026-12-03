@@ -7,9 +7,11 @@ use std::fs;
 use std::path::Path;
 use std::process::Command;
 
+use crate::isolation::{HardwarePolicy, LiveDomain};
+
 /// Read current default audio sink volume (`0..=150`) and mute state.
 pub fn read_audio_volume() -> Option<(u32, bool)> {
-    if std::env::var("SIGV_ISOLATED").as_deref() == Ok("1") {
+    if !HardwarePolicy::from_env().is_live(LiveDomain::Audio) {
         return None;
     }
     let out = Command::new("wpctl")
@@ -23,9 +25,9 @@ pub fn read_audio_volume() -> Option<(u32, bool)> {
     parse_wpctl_volume(&text)
 }
 
-/// Set default audio sink volume percentage (`0..=120`) without touching host audio in sandbox mode.
+/// Set default audio sink volume percentage (`0..=120`) without touching host audio when isolated.
 pub fn set_audio_volume_pct(pct: u32) {
-    if std::env::var("SIGV_ISOLATED").as_deref() == Ok("1") {
+    if !HardwarePolicy::from_env().is_live(LiveDomain::Audio) {
         return;
     }
     let clamped = pct.min(120);
@@ -38,9 +40,9 @@ pub fn set_audio_volume_pct(pct: u32) {
         .status();
 }
 
-/// Set default audio sink mute state without touching host audio in sandbox mode.
+/// Set default audio sink mute state without touching host audio when isolated.
 pub fn set_audio_muted(muted: bool) {
-    if std::env::var("SIGV_ISOLATED").as_deref() == Ok("1") {
+    if !HardwarePolicy::from_env().is_live(LiveDomain::Audio) {
         return;
     }
     let _ = Command::new("wpctl")
@@ -73,9 +75,9 @@ pub fn read_backlight_pct() -> Option<u32> {
     None
 }
 
-/// Apply display brightness percentage via `brightnessctl` outside isolated sandboxes.
+/// Apply display brightness percentage via `brightnessctl` when the Backlight domain is live.
 pub fn set_backlight_pct(pct: u32) {
-    if std::env::var("SIGV_ISOLATED").as_deref() == Ok("1") {
+    if !HardwarePolicy::from_env().is_live(LiveDomain::Backlight) {
         return;
     }
     let clamped = pct.clamp(5, 100);

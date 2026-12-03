@@ -207,6 +207,11 @@ impl Element {
         self
     }
 
+    pub fn margin_left(mut self, px: f32) -> Self {
+        self.style.margin.left = length(px);
+        self
+    }
+
     pub fn p(mut self, px: f32) -> Self {
         self.style.padding = Rect::length(px);
         self

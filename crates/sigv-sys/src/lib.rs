@@ -6,6 +6,7 @@
 
 pub mod audio;
 pub mod bus;
+pub mod isolation;
 pub mod notifications;
 pub mod proc_metrics;
 

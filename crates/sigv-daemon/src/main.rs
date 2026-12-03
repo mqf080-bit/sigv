@@ -869,7 +869,9 @@ impl ShellApp for DaemonShellApp {
     fn bar_is_animating(&self) -> bool {
         let guard = self.state.lock().expect("state lock");
         let motion = guard.motion_spec();
-        guard.w4_motion.is_gliding(motion, Instant::now())
+        let now = Instant::now();
+        guard.w4_motion.is_gliding(motion, now)
+            || guard.w4_motion.is_marquee_scrolling(motion, now)
     }
 
     fn builtin_wallpaper_path(&self) -> Option<PathBuf> {
@@ -956,6 +958,14 @@ impl ShellApp for DaemonShellApp {
         guard
             .w4_motion
             .observe_workspaces(&comp.workspaces, slots, motion, now);
+        let bar_edge = guard.config.bar.edge;
+        guard.w4_motion.observe_media(
+            &sys.media.title,
+            &sys.media.artist,
+            sys.media.status == PlaybackStatus::Playing,
+            bar_edge,
+            now,
+        );
         guard.media.sync_album_art(&sys.media);
 
         let mut changed = false;
@@ -1181,6 +1191,7 @@ impl ShellApp for DaemonShellApp {
         let guard = self.state.lock().ok()?;
         let motion = guard.motion_spec();
         let candidates = [
+            guard.w4_motion.marquee_wake_ms(motion, now),
             guard.osd.next_deadline_ms(now),
             guard.notify.next_deadline_ms(now),
             guard.control.next_deadline_ms(now),

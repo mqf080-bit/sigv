@@ -65,7 +65,12 @@ const ICON_SHIELD_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBo
   <path d="M8 2 L13 4 V8.5 L8 13.5 L3 8.5 V4 Z"/>
 </svg>"##;
 
-/// Stateful W4 Leica Vernier motion & wheel/touchpad debounce controller (`sim.js` parity).
+const MEDIA_TEXT_VIEWPORT_W: f32 = 248.0;
+const MARQUEE_GAP_PX: f32 = 44.0;
+const MARQUEE_HOLD_SECS: f32 = 2.0;
+const MARQUEE_SPEED_PX_S: f32 = 34.0;
+
+/// Stateful W4 Leica Vernier motion, wheel debounce, and long-track media marquee controller.
 #[derive(Debug)]
 pub struct W4MotionState {
     last_focused_idx: Option<u8>,
@@ -75,6 +80,12 @@ pub struct W4MotionState {
     gliding: bool,
     last_wheel_step: Instant,
     wheel_accum: f64,
+    // Seamless media pill marquee state (Zero-Idle when paused or short track)
+    media_key: (String, String),
+    media_started: Instant,
+    media_content_w: f32,
+    media_overflows: bool,
+    media_playing: bool,
 }
 
 impl Default for W4MotionState {
@@ -90,6 +101,11 @@ impl Default for W4MotionState {
             gliding: false,
             last_wheel_step: past,
             wheel_accum: 0.0,
+            media_key: (String::new(), String::new()),
+            media_started: past,
+            media_content_w: 0.0,
+            media_overflows: false,
+            media_playing: false,
         }
     }
 }
@@ -177,6 +193,123 @@ impl W4MotionState {
             .clamp(0.0, 1.0);
         let eased = motion.enter_curve.sample(t);
         self.from_slot_offset + (self.to_slot_offset - self.from_slot_offset) * eased
+    }
+
+    /// Track active media title/artist changes and compute whether the bar pill needs marquee scrolling.
+    pub fn observe_media(
+        &mut self,
+        title: &str,
+        artist: &str,
+        playing: bool,
+        edge: BarEdge,
+        now: Instant,
+    ) {
+        let horizontal = edge != BarEdge::Left;
+        let content_w = estimate_media_content_w(title, artist);
+        let overflows = horizontal && content_w > MEDIA_TEXT_VIEWPORT_W;
+        let key_changed = self.media_key.0 != title || self.media_key.1 != artist;
+        let resumed = playing && !self.media_playing;
+        if key_changed || resumed {
+            self.media_key = (title.to_string(), artist.to_string());
+            self.media_started = now;
+        }
+        self.media_content_w = content_w;
+        self.media_overflows = overflows;
+        self.media_playing = playing;
+    }
+
+    fn marquee_cycle_secs(&self) -> (f32, f32) {
+        let unit_w = (self.media_content_w * 1.04).ceil();
+        let cycle_px = (unit_w + MARQUEE_GAP_PX).max(1.0);
+        let scroll_secs = cycle_px / MARQUEE_SPEED_PX_S;
+        (MARQUEE_HOLD_SECS + scroll_secs, scroll_secs)
+    }
+
+    /// Current horizontal marquee offset (`0.0` during initial readable hold or when paused/short).
+    pub fn marquee_offset_px(&self, motion: MotionSpec, now: Instant) -> f32 {
+        if !self.media_overflows || !self.media_playing || motion.enter_ms == 0 {
+            return 0.0;
+        }
+        let (period, _) = self.marquee_cycle_secs();
+        let t = now.saturating_duration_since(self.media_started).as_secs_f32() % period;
+        if t < MARQUEE_HOLD_SECS {
+            0.0
+        } else {
+            (t - MARQUEE_HOLD_SECS) * MARQUEE_SPEED_PX_S
+        }
+    }
+
+    /// `true` strictly while the bar media marquee is actively gliding (never during rest hold or pause).
+    pub fn is_marquee_scrolling(&self, motion: MotionSpec, now: Instant) -> bool {
+        if !self.media_overflows || !self.media_playing || motion.enter_ms == 0 {
+            return false;
+        }
+        let (period, _) = self.marquee_cycle_secs();
+        let t = now.saturating_duration_since(self.media_started).as_secs_f32() % period;
+        t >= MARQUEE_HOLD_SECS
+    }
+
+    /// One-shot timer deadline to wake the bar smoothly right as the initial 2s readable hold ends.
+    pub fn marquee_wake_ms(&self, motion: MotionSpec, now: Instant) -> Option<u64> {
+        if !self.media_overflows || !self.media_playing || motion.enter_ms == 0 {
+            return None;
+        }
+        let (period, _) = self.marquee_cycle_secs();
+        let t = now.saturating_duration_since(self.media_started).as_secs_f32() % period;
+        if t < MARQUEE_HOLD_SECS {
+            let rem_ms = ((MARQUEE_HOLD_SECS - t) * 1000.0).ceil().max(16.0) as u64;
+            Some(rem_ms)
+        } else {
+            None
+        }
+    }
+}
+
+fn is_wide_glyph(ch: char) -> bool {
+    let c = ch as u32;
+    matches!(
+        c,
+        0x1100..=0x115F
+            | 0x2E80..=0x303E
+            | 0x3041..=0x33FF
+            | 0x3400..=0x4DBF
+            | 0x4E00..=0xA4CF
+            | 0xAC00..=0xD7A3
+            | 0xF900..=0xFAFF
+            | 0xFE10..=0xFE6F
+            | 0xFF00..=0xFF60
+            | 0xFFE0..=0xFFE6
+            | 0x20000..=0x3FFFF
+    )
+}
+
+fn estimate_label_px(s: &str, font_px: f32) -> f32 {
+    let mut w = 0.0_f32;
+    for ch in s.chars() {
+        let factor = if is_wide_glyph(ch) {
+            1.05
+        } else if matches!(
+            ch,
+            'i' | 'l' | 't' | 'f' | 'j' | 'I' | '1' | '.' | ',' | ':' | ';' | '\'' | '!' | ' ' | '·'
+        ) {
+            0.38
+        } else if ch.is_ascii_uppercase() {
+            0.68
+        } else {
+            0.57
+        };
+        w += font_px * factor;
+    }
+    w
+}
+
+fn estimate_media_content_w(title: &str, artist: &str) -> f32 {
+    let title_str = if title.is_empty() { "Media" } else { title };
+    let tw = estimate_label_px(title_str, 12.0);
+    if artist.is_empty() {
+        tw
+    } else {
+        tw + 14.0 + estimate_label_px(artist, 11.0)
     }
 }
 
@@ -899,16 +1032,57 @@ pub fn build_sigv_bar(
         row().w(2.0).h(if media_playing { 12.0 } else { 2.0 }).bg(eq_col),
         row().w(2.0).h(if media_playing { 9.0 } else { 2.0 }).bg(eq_col),
     ]);
-    let media_label = if !sys.media.title.is_empty() {
-        truncate_chars(&sys.media.title, 20)
+    let media_title_raw = if !sys.media.title.is_empty() {
+        sys.media.title.as_str()
     } else {
-        "Media".to_string()
+        "Media"
     };
-    let media_artist = if !sys.media.artist.is_empty() {
-        truncate_chars(&sys.media.artist, 15)
+    let media_artist_raw = sys.media.artist.as_str();
+    let media_content_w = estimate_media_content_w(media_title_raw, media_artist_raw);
+    let media_overflows = media_content_w > MEDIA_TEXT_VIEWPORT_W;
+    let media_unit_w = (media_content_w * 1.04).ceil();
+    let marquee_offset = w4_motion.marquee_offset_px(motion, now);
+    let marquee_loop = media_overflows && media_playing && motion.enter_ms > 0;
+
+    let build_track_unit = |fixed_w: Option<f32>| {
+        let mut unit = row()
+            .align_center()
+            .gap(8.0)
+            .shrink(0.0)
+            .child(text(media_title_raw, FontRole::SansMedium, 12.0, v2.text_primary).shrink(0.0));
+        if !media_artist_raw.is_empty() {
+            unit = unit.child(
+                text(media_artist_raw, FontRole::SansRegular, 11.0, v2.text_muted).shrink(0.0),
+            );
+        }
+        if let Some(w) = fixed_w {
+            unit = unit.w(w);
+        }
+        unit
+    };
+
+    let media_text_el = if media_overflows {
+        let mut strip = row()
+            .align_center()
+            .shrink(0.0)
+            .margin_left(-marquee_offset)
+            .child(build_track_unit(Some(media_unit_w)));
+        if marquee_loop {
+            strip = strip
+                .child(row().w(MARQUEE_GAP_PX).h(1.0).shrink(0.0))
+                .child(build_track_unit(Some(media_unit_w)));
+        }
+        row()
+            .w(MEDIA_TEXT_VIEWPORT_W)
+            .h(logical_h)
+            .align_center()
+            .clip()
+            .shrink(0.0)
+            .child(strip)
     } else {
-        String::new()
+        build_track_unit(None)
     };
+
     let prog_track = v2.hair_soft;
     let mut media_pill = row()
         .h(logical_h)
@@ -948,12 +1122,7 @@ pub fn build_sigv_bar(
             }
         }))
         .child(eq_bars)
-        .child(text(media_label, FontRole::SansMedium, 12.0, v2.text_primary).shrink(0.0));
-    if !media_artist.is_empty() {
-        media_pill = media_pill.child(
-            text(media_artist, FontRole::SansRegular, 11.0, v2.text_muted).shrink(0.0),
-        );
-    }
+        .child(media_text_el);
     if media_open {
         media_pill = media_pill.bg(album_tint);
     }
@@ -1365,5 +1534,78 @@ mod tests {
             !scene.hits.iter().any(|h| h.id == WidgetId::MediaPill),
             "no empty MediaPill hit rect allowed when idle"
         );
+    }
+
+    #[test]
+    fn long_cjk_media_scrolls_smoothly_and_stays_zero_idle_when_paused_or_short() {
+        let mut w4 = W4MotionState::default();
+        let motion = MotionSpec::default();
+        let t0 = Instant::now();
+
+        // Short track never scrolls (Zero-Idle)
+        w4.observe_media("Aruarian Dance", "Nujabes", true, BarEdge::Bottom, t0);
+        assert!(!w4.is_marquee_scrolling(motion, t0 + Duration::from_secs(3)));
+        assert_eq!(w4.marquee_offset_px(motion, t0 + Duration::from_secs(3)), 0.0);
+        assert!(w4.marquee_wake_ms(motion, t0).is_none());
+
+        // Long CJK track rests for 2s hold with a one-shot wake timer, then scrolls smoothly
+        let long_jp = "【自然環境音】海の波音・波打ち際のちゃぷちゃぷ優しい水の音";
+        w4.observe_media(long_jp, "Sound Art of Nature", true, BarEdge::Bottom, t0);
+        assert!(!w4.is_marquee_scrolling(motion, t0 + Duration::from_millis(500)));
+        assert_eq!(w4.marquee_offset_px(motion, t0 + Duration::from_millis(500)), 0.0);
+        assert!(w4.marquee_wake_ms(motion, t0 + Duration::from_millis(500)).is_some());
+
+        let t_mid = t0 + Duration::from_millis(4500);
+        assert!(w4.is_marquee_scrolling(motion, t_mid));
+        assert!(w4.marquee_offset_px(motion, t_mid) > 60.0);
+
+        // Render offscreen visual self-check PNG at hold (t=0) and mid-scroll (t=4.5s)
+        if let Ok(mut renderer) = sigv_render::snapshot::OffscreenRenderer::new() {
+            let cfg = SigvConfig::default();
+            let tokens = sigv_chroma::static_preset(sigv_chroma::ChromaScheme::Obsidian)
+                .for_polarity(sigv_chroma::ChromaPolarity::Dark)
+                .clone();
+            let comp = CompositorSnapshot {
+                backend_name: "mock".into(),
+                workspaces: mk_ws(5, 1),
+                windows: Vec::new(),
+                focused_window_app_id: Some("firefox".into()),
+                focused_window_title: Some("YouTube".into()),
+            };
+            let mut sys = SystemSnapshot::default();
+            sys.media.status = PlaybackStatus::Playing;
+            sys.media.title = long_jp.into();
+            sys.media.artist = "Sound Art of Nature".into();
+            sys.media.position_us = 187_000_000;
+            sys.media.length_us = 3_616_000_000;
+            let mapped = BTreeSet::new();
+
+            let bar_hold = build_sigv_bar(
+                &cfg, &tokens, &tokens, &comp, &sys, 68, false, &mapped, &w4, motion, 0,
+                1400.0, 38.0, t0,
+            );
+            let bar_mid = build_sigv_bar(
+                &cfg, &tokens, &tokens, &comp, &sys, 68, false, &mapped, &w4, motion, 0,
+                1400.0, 38.0, t_mid,
+            );
+            let sheet = col().w(1440.0).h(120.0).p(20.0).gap(16.0).children([bar_hold, bar_mid]);
+            let out = std::path::PathBuf::from("/tmp/sigv-bar-marquee-check.png");
+            renderer
+                .render_element_to_png(
+                    sheet,
+                    1440,
+                    120,
+                    1.25,
+                    Rgba8::rgb(12, 14, 18),
+                    sigv_render::layout::SceneInteraction::default(),
+                    &out,
+                )
+                .expect("render bar marquee png");
+        }
+
+        // Pausing immediately halts scrolling back to Zero-Idle
+        w4.observe_media(long_jp, "Sound Art of Nature", false, BarEdge::Bottom, t_mid);
+        assert!(!w4.is_marquee_scrolling(motion, t_mid + Duration::from_secs(1)));
+        assert!(w4.marquee_wake_ms(motion, t_mid + Duration::from_secs(1)).is_none());
     }
 }

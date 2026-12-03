@@ -11,14 +11,29 @@ All scripts in `dev/` run inside an isolated `/tmp/sigv-dev-XXXXXX` sandbox with
 
 ### 2. Launch nested Niri 26.04 inside KDE Plasma (Wayland)
 ```bash
+# Default: 100% isolated (private D-Bus + mock hardware, host untouched)
 ./dev/run-nested-niri.sh
+
+# Hybrid live-hardware passthrough (keeps KDE & XDG_CONFIG_HOME isolated)
+./dev/run-nested-niri.sh --live-sys                  # audio,media,tray,power
+./dev/run-nested-niri.sh --live=audio,media,tray     # custom allowlist
 ```
 - Inside the nested winit window, **`Mod` is automatically mapped to `Alt`** (no clash with KDE `Super`).
 - `Alt+1..9`: switch workspaces (test W4 5-slot Sliding Vernier Aperture)
-- `Alt+T`: open terminal inside nested Niri
-- `Alt+Shift+E`: exit nested Niri cleanly
+- `Alt+D`: Launcher v2 · `Alt+I`: Settings v2 · `Alt+A`: Dashboard · `Alt+C`: Control · `Alt+N`: Inbox · `Alt+M`: Media
+- `Alt+T`: open terminal inside nested Niri · `Alt+Shift+E`: exit nested Niri cleanly
 
-### 3. Hot-reload `sigv-daemon` (~1s, without closing nested Niri)
+### 3. Run inside the Arch + Niri KVM Test VM (`/mnt/sigv` virtiofs share)
+Inside the VM terminal (first run installs `~/.config/niri/config.kdl` & links `~/.local/bin/sigv*`):
+```bash
+/mnt/sigv/dev/vm-run-sigv.sh --install-kdl
+# Then start native Niri:
+niri-session
+# Later, after rebuilding on host (`cargo build --release ...`), hot-reload inside VM Niri:
+/mnt/sigv/dev/vm-run-sigv.sh
+```
+
+### 4. Hot-reload `sigv-daemon` (~1s, without closing nested Niri)
 From another host terminal while nested Niri is open:
 ```bash
 ./dev/reload-daemon.sh

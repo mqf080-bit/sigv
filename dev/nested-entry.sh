@@ -23,7 +23,10 @@ export NIRI_SOCKET=$(printf '%q' "${NIRI_SOCKET:-}")
 export DBUS_SESSION_BUS_ADDRESS=$(printf '%q' "${DBUS_SESSION_BUS_ADDRESS:-}")
 export SIGV_DAEMON_BIN=$(printf '%q' "$SIGV_DAEMON_BIN")
 export SIGV_BIN=$(printf '%q' "${SIGV_BIN:-}")
+export SIGV_SETTINGS_BIN=$(printf '%q' "${SIGV_SETTINGS_BIN:-}")
 export SIGV_ISOLATED=1
+export SIGV_LIVE_DOMAINS=$(printf '%q' "${SIGV_LIVE_DOMAINS:-}")
+export SIGV_HOST_SESSION_BUS=$(printf '%q' "${SIGV_HOST_SESSION_BUS:-}")
 EOF
 
 ln -sfn "$SIGV_DEV_ROOT" /tmp/sigv-dev-latest

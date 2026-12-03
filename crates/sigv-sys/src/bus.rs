@@ -17,6 +17,7 @@ use zbus::names::InterfaceName;
 use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
 use zbus::{Connection, MatchRule, MessageStream};
 
+use crate::isolation::{HardwarePolicy, LiveDomain};
 use crate::{
     BluetoothSnapshot, MediaSnapshot, NetworkSnapshot, PlaybackStatus, SystemSnapshot, TrayItem,
 };
@@ -69,48 +70,106 @@ pub fn spawn_system_bus(on_change: Arc<dyn Fn() + Send + Sync>) -> SystemBusClie
     SystemBusClient { snapshot, cmd_tx }
 }
 
+struct BusRoutes {
+    policy: HardwarePolicy,
+    private_session: Connection,
+    host_session: Option<Connection>,
+    real_system: Option<Connection>,
+}
+
+impl BusRoutes {
+    fn session_for(&self, domain: LiveDomain) -> &Connection {
+        if self.policy.is_live(domain)
+            && let Some(host) = &self.host_session
+        {
+            host
+        } else {
+            &self.private_session
+        }
+    }
+
+    fn hw_for(&self, domain: LiveDomain) -> &Connection {
+        if self.policy.is_live(domain)
+            && let Some(sys) = &self.real_system
+        {
+            sys
+        } else {
+            &self.private_session
+        }
+    }
+}
+
 async fn run_bus_loop(
     snapshot: Arc<Mutex<SystemSnapshot>>,
     cmd_rx: async_channel::Receiver<SysCommand>,
     on_change: Arc<dyn Fn() + Send + Sync>,
 ) {
-    let Ok(session) = Connection::session().await else {
+    let Ok(private_session) = Connection::session().await else {
         eprintln!("[sigv-sys] session D-Bus unavailable; system telemetry idle");
         return;
     };
 
-    let isolated = std::env::var("SIGV_ISOLATED").as_deref() == Ok("1");
-    let hw_bus = if isolated {
-        session.clone()
+    let policy = HardwarePolicy::from_env();
+    eprintln!("[sigv-sys] hardware policy: {}", policy.summary());
+
+    let host_session = if policy.needs_host_session_bus()
+        && let Some(addr) = policy.host_session_bus.as_deref()
+    {
+        match zbus::connection::Builder::address(addr) {
+            Ok(b) => match b.build().await {
+                Ok(c) => Some(c),
+                Err(err) => {
+                    eprintln!("[sigv-sys] host session bus connect failed ({err}); falling back to private bus");
+                    None
+                }
+            },
+            Err(err) => {
+                eprintln!("[sigv-sys] invalid SIGV_HOST_SESSION_BUS ({err}); falling back to private bus");
+                None
+            }
+        }
     } else {
-        Connection::system().await.unwrap_or_else(|_| session.clone())
+        None
+    };
+
+    let real_system = if policy.needs_real_system_bus() {
+        match Connection::system().await {
+            Ok(c) => Some(c),
+            Err(err) => {
+                eprintln!("[sigv-sys] system D-Bus unavailable ({err}); falling back to private bus");
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    let routes = BusRoutes {
+        policy,
+        private_session,
+        host_session,
+        real_system,
     };
 
     // Initial one-shot hydration of all system services
-    if refresh_all(&session, &hw_bus, &snapshot).await {
+    if refresh_all(&routes, &snapshot).await {
         on_change();
     }
 
-    // Subscribe strictly to target signals on a dedicated connection stream (NEVER self-replies!)
-    let mut sess_stream = MessageStream::from(&session);
-    let _ = add_signal_match(&session, "org.freedesktop.DBus.Properties", "PropertiesChanged").await;
-    let _ = add_signal_match(
-        &session,
-        "org.kde.StatusNotifierWatcher",
-        "StatusNotifierItemRegistered",
-    )
-    .await;
-    let _ = add_signal_match(
-        &session,
-        "org.kde.StatusNotifierWatcher",
-        "StatusNotifierItemUnregistered",
-    )
-    .await;
-    let _ = add_signal_match(&session, "org.freedesktop.DBus", "NameOwnerChanged").await;
+    // Subscribe strictly to target signals on dedicated connection streams (NEVER self-replies!)
+    let mut sess_stream = MessageStream::from(&routes.private_session);
+    subscribe_session_signals(&routes.private_session).await;
 
-    let mut hw_stream = if !isolated {
-        let _ = add_signal_match(&hw_bus, "org.freedesktop.DBus.Properties", "PropertiesChanged").await;
-        Some(MessageStream::from(&hw_bus))
+    let mut host_sess_stream = if let Some(hs) = &routes.host_session {
+        subscribe_session_signals(hs).await;
+        Some(MessageStream::from(hs))
+    } else {
+        None
+    };
+
+    let mut hw_stream = if let Some(sys) = &routes.real_system {
+        let _ = add_signal_match(sys, "org.freedesktop.DBus.Properties", "PropertiesChanged").await;
+        Some(MessageStream::from(sys))
     } else {
         None
     };
@@ -133,8 +192,7 @@ async fn run_bus_loop(
     loop {
         enum Wake {
             Cmd(SysCommand),
-            SessionMsg(zbus::Message),
-            HwMsg(zbus::Message),
+            Signal(zbus::Message),
             Closed,
         }
 
@@ -148,22 +206,32 @@ async fn run_bus_loop(
             futures_lite::future::race(
                 async {
                     match sess_stream.next().await {
-                        Some(Ok(msg)) => Wake::SessionMsg(msg),
-                        Some(Err(_)) => Wake::Closed,
-                        None => Wake::Closed,
+                        Some(Ok(msg)) => Wake::Signal(msg),
+                        Some(Err(_)) | None => Wake::Closed,
                     }
                 },
-                async {
-                    if let Some(s) = &mut hw_stream {
-                        match s.next().await {
-                            Some(Ok(msg)) => Wake::HwMsg(msg),
-                            Some(Err(_)) => Wake::Closed,
-                            None => Wake::Closed,
+                futures_lite::future::race(
+                    async {
+                        if let Some(s) = &mut host_sess_stream {
+                            match s.next().await {
+                                Some(Ok(msg)) => Wake::Signal(msg),
+                                Some(Err(_)) | None => futures_lite::future::pending::<Wake>().await,
+                            }
+                        } else {
+                            futures_lite::future::pending::<Wake>().await
                         }
-                    } else {
-                        futures_lite::future::pending::<Wake>().await
-                    }
-                },
+                    },
+                    async {
+                        if let Some(s) = &mut hw_stream {
+                            match s.next().await {
+                                Some(Ok(msg)) => Wake::Signal(msg),
+                                Some(Err(_)) | None => futures_lite::future::pending::<Wake>().await,
+                            }
+                        } else {
+                            futures_lite::future::pending::<Wake>().await
+                        }
+                    },
+                ),
             ),
         )
         .await;
@@ -171,12 +239,12 @@ async fn run_bus_loop(
         match wake {
             Wake::Closed => break,
             Wake::Cmd(cmd) => {
-                handle_command(&session, &hw_bus, &snapshot, cmd).await;
-                if refresh_all(&session, &hw_bus, &snapshot).await {
+                handle_command(&routes, &snapshot, cmd).await;
+                if refresh_all(&routes, &snapshot).await {
                     on_change();
                 }
             }
-            Wake::SessionMsg(msg) | Wake::HwMsg(msg) => {
+            Wake::Signal(msg) => {
                 // CRITICAL: Ignore MethodReturn replies produced by our own refresh_all() queries
                 // to prevent an infinite D-Bus self-wakeup storm!
                 let mut should_refresh = is_relevant_signal(&msg);
@@ -185,6 +253,13 @@ async fn run_bus_loop(
                 {
                     should_refresh |= is_relevant_signal(&queued);
                 }
+                if let Some(s) = &mut host_sess_stream {
+                    while let Some(Some(Ok(queued))) =
+                        futures_lite::future::poll_once(s.next()).await
+                    {
+                        should_refresh |= is_relevant_signal(&queued);
+                    }
+                }
                 if let Some(s) = &mut hw_stream {
                     while let Some(Some(Ok(queued))) =
                         futures_lite::future::poll_once(s.next()).await
@@ -192,12 +267,29 @@ async fn run_bus_loop(
                         should_refresh |= is_relevant_signal(&queued);
                     }
                 }
-                if should_refresh && refresh_all(&session, &hw_bus, &snapshot).await {
+                if should_refresh && refresh_all(&routes, &snapshot).await {
                     on_change();
                 }
             }
         }
     }
+}
+
+async fn subscribe_session_signals(conn: &Connection) {
+    let _ = add_signal_match(conn, "org.freedesktop.DBus.Properties", "PropertiesChanged").await;
+    let _ = add_signal_match(
+        conn,
+        "org.kde.StatusNotifierWatcher",
+        "StatusNotifierItemRegistered",
+    )
+    .await;
+    let _ = add_signal_match(
+        conn,
+        "org.kde.StatusNotifierWatcher",
+        "StatusNotifierItemUnregistered",
+    )
+    .await;
+    let _ = add_signal_match(conn, "org.freedesktop.DBus", "NameOwnerChanged").await;
 }
 
 async fn add_signal_match(conn: &Connection, iface: &str, member: &str) -> zbus::Result<()> {
@@ -213,20 +305,20 @@ async fn add_signal_match(conn: &Connection, iface: &str, member: &str) -> zbus:
 }
 
 async fn handle_command(
-    session: &Connection,
-    hw_bus: &Connection,
+    routes: &BusRoutes,
     snapshot: &Arc<Mutex<SystemSnapshot>>,
     cmd: SysCommand,
 ) {
     match cmd {
         SysCommand::MediaPlayPause | SysCommand::MediaNext | SysCommand::MediaPrevious => {
+            let media_bus = routes.session_for(LiveDomain::Media);
             let player = snapshot
                 .lock()
                 .ok()
                 .map(|g| g.media.player.clone())
                 .unwrap_or_default();
             let target = if player.is_empty() {
-                find_mpris_player(session).await
+                find_mpris_player(media_bus).await
             } else {
                 Some(player)
             };
@@ -237,7 +329,7 @@ async fn handle_command(
                     SysCommand::MediaPrevious => "Previous",
                     _ => return,
                 };
-                let _ = session
+                let _ = media_bus
                     .call_method(
                         Some(dest.as_str()),
                         "/org/mpris/MediaPlayer2",
@@ -249,7 +341,8 @@ async fn handle_command(
             }
         }
         SysCommand::SetWifiEnabled(enabled) => {
-            let _ = hw_bus
+            let net_bus = routes.hw_for(LiveDomain::Net);
+            let _ = net_bus
                 .call_method(
                     Some("org.freedesktop.NetworkManager"),
                     "/org/freedesktop/NetworkManager",
@@ -264,7 +357,8 @@ async fn handle_command(
                 .await;
         }
         SysCommand::SetBluetoothPowered(powered) => {
-            let _ = hw_bus
+            let bt_bus = routes.hw_for(LiveDomain::Bt);
+            let _ = bt_bus
                 .call_method(
                     Some("org.bluez"),
                     "/org/bluez/hci0",
@@ -279,15 +373,14 @@ async fn handle_command(
 }
 
 async fn refresh_all(
-    session: &Connection,
-    hw_bus: &Connection,
+    routes: &BusRoutes,
     snapshot: &Arc<Mutex<SystemSnapshot>>,
 ) -> bool {
-    let media = read_mpris(session).await;
-    let tray = read_sni_tray(session).await;
-    let battery = read_upower(hw_bus).await;
-    let network = read_network_manager(hw_bus).await;
-    let bluetooth = read_bluez(hw_bus).await;
+    let media = read_mpris(routes.session_for(LiveDomain::Media)).await;
+    let tray = read_sni_tray(routes.session_for(LiveDomain::Tray)).await;
+    let battery = read_upower(routes.hw_for(LiveDomain::Power)).await;
+    let network = read_network_manager(routes.hw_for(LiveDomain::Net)).await;
+    let bluetooth = read_bluez(routes.hw_for(LiveDomain::Bt)).await;
 
     if let Ok(mut guard) = snapshot.lock() {
         let mut next = guard.clone();
