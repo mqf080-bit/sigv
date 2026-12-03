@@ -689,7 +689,72 @@ fn build_surfaces_domain(app: &SettingsApp, v2: &V2Tokens) -> Element {
         ),
     ]);
 
-    col().full_w().gap(20.0).children([bar_sec, lock_sec])
+    let tile_span = |k: &str| -> u8 {
+        app.config
+            .controls
+            .tiles
+            .iter()
+            .find_map(|raw| {
+                let t = raw.trim().to_ascii_lowercase();
+                let (id, sp) = match t.split_once(':') {
+                    Some((i, s)) => (i.trim(), s.trim().parse::<u8>().unwrap_or(1)),
+                    None => (t.as_str(), 1),
+                };
+                (id == k).then_some(sp.clamp(1, 2))
+            })
+            .unwrap_or(0)
+    };
+    let has_mic_slider = app
+        .config
+        .controls
+        .sliders
+        .iter()
+        .any(|s| s.eq_ignore_ascii_case("mic"));
+    let tiles_modified = app.is_key_modified("controls.toml", "tiles");
+
+    let mut ctrl_tiles_sec = col().full_w().child(section_kicker(
+        "03",
+        "CONTROL CENTER 4-UNIT GRID (SIGV-CONTROL)",
+        Some("CONTROLS.TOML"),
+        v2,
+    ));
+    for (key, title, desc) in [
+        ("wifi", "Wi-Fi Tile", "Long-press or right-click to open Network settings."),
+        ("bluetooth", "Bluetooth Tile", "Long-press or right-click to open Bluetooth settings."),
+        ("dnd", "Do Not Disturb Tile", "Silences non-critical notification toasts."),
+        ("theme", "Dark / Light Polarity Tile", "Long-press to open Appearance settings."),
+        ("material", "Frosted / Matte Tile", "Toggles Niri compositor blur surface treatment."),
+        ("power_profile", "Power Mode Tile", "Cycles Saver / Balanced / Performance profiles."),
+        ("mic_mute", "Microphone Mute Tile", "Quick source mute toggle (grows panel upward)."),
+    ] {
+        let sp = tile_span(key);
+        ctrl_tiles_sec = ctrl_tiles_sec.child(hairline_row(
+            title,
+            Some(desc),
+            tiles_modified,
+            seg_rail(
+                &[
+                    ("Off", sp == 0, cid(format!("ctrl:tile:{key}:0"))),
+                    ("1×1", sp == 1, cid(format!("ctrl:tile:{key}:1"))),
+                    ("2×1", sp == 2, cid(format!("ctrl:tile:{key}:2"))),
+                ],
+                v2,
+            ),
+            v2,
+        ));
+    }
+    ctrl_tiles_sec = ctrl_tiles_sec.child(hairline_row(
+        "Show Input (Mic) Fader",
+        Some("Adds a 42px microphone gain fader; long-press any audio slider for Audio settings."),
+        app.is_key_modified("controls.toml", "sliders"),
+        switch_0px(has_mic_slider, cid("ctrl:slider:mic"), v2),
+        v2,
+    ));
+
+    col()
+        .full_w()
+        .gap(20.0)
+        .children([bar_sec, lock_sec, ctrl_tiles_sec])
 }
 
 fn build_widgets_domain(app: &SettingsApp, v2: &V2Tokens) -> Element {

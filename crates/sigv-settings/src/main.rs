@@ -12,11 +12,15 @@
 mod state;
 mod ui;
 
+use std::fs;
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
+use std::thread;
 
 use clap::Parser;
-use sigv_config::config_dir;
-use sigv_render::xdg_window::{XdgWindowConfig, run_xdg_window};
+use sigv_config::{config_dir, runtime_dir};
+use sigv_render::xdg_window::{XdgWindowConfig, channel as xdg_channel, run_xdg_window_with_channel};
 
 use crate::state::{DomainId, InspectorMode, SettingsApp};
 
@@ -27,8 +31,8 @@ struct Cli {
     #[arg(long)]
     config_dir: Option<PathBuf>,
 
-    /// Open directly on a specific domain (e.g. appearance, displays, surfaces, widgets, motion).
-    #[arg(long)]
+    /// Open directly on a specific domain (e.g. network, bluetooth, audio, power, appearance, surfaces).
+    #[arg(long, alias = "page")]
     domain: Option<String>,
 
     /// Open with the slide-out Right Contextual Inspector expanded (`stage` or `diff`).
@@ -77,6 +81,34 @@ fn main() {
         return;
     }
 
+    // Single-instance check: if an existing `sigv-settings` instance is already listening on
+    // `$SIGV_RUNTIME_DIR/settings.sock`, forward the requested domain and exit cleanly.
+    let sock_path = runtime_dir().join("settings.sock");
+    if let Ok(mut stream) = UnixStream::connect(&sock_path) {
+        let target = cli.domain.as_deref().unwrap_or("appearance");
+        let _ = writeln!(stream, "{target}");
+        let _ = stream.flush();
+        return;
+    }
+
+    let _ = fs::create_dir_all(runtime_dir());
+    let _ = fs::remove_file(&sock_path);
+    let (ext_tx, ext_rx) = xdg_channel::<String>();
+    if let Ok(listener) = UnixListener::bind(&sock_path) {
+        thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let mut line = String::new();
+                let mut reader = BufReader::new(stream);
+                if reader.read_line(&mut line).is_ok() {
+                    let trimmed = line.trim().to_string();
+                    if !trimmed.is_empty() {
+                        let _ = ext_tx.send(trimmed);
+                    }
+                }
+            }
+        });
+    }
+
     let win_cfg = XdgWindowConfig {
         title: "SIGV Settings".into(),
         app_id: "sigv-settings".into(),
@@ -86,7 +118,9 @@ fn main() {
         min_h: 640,
     };
 
-    if let Err(err) = run_xdg_window(win_cfg, app) {
+    let res = run_xdg_window_with_channel(win_cfg, app, Some(ext_rx));
+    let _ = fs::remove_file(&sock_path);
+    if let Err(err) = res {
         eprintln!("sigv-settings: window exited with error: {err}");
         std::process::exit(1);
     }

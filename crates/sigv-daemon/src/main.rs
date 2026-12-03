@@ -8,6 +8,7 @@
 //! - Native `org.freedesktop.Notifications` + event-driven system D-Bus (`zbus 5` + `async-io`)
 //! - Live `NiriBackend` EventStream + `inotify` config hot-reload + JSON-Lines sockets
 
+mod art;
 mod bar;
 mod control;
 mod dashboard;
@@ -58,7 +59,7 @@ use sigv_render::wayland::{
     BarGeometry, OverlaySpec, ReadyWallpaper, RenderTelemetry, ShellApp, ShellInteraction,
     ShellKeyEvent, WakeSignal, run_wayland_shell,
 };
-use sigv_sys::PlaybackStatus;
+use sigv_sys::{PlaybackStatus, PowerProfile, SystemPowerAction};
 use sigv_sys::bus::{SysCommand, SystemBusClient, spawn_system_bus};
 use sigv_sys::notifications::{
     IncomingNotification, NotificationBusEvent, NotifyUrgency, spawn_notification_daemon,
@@ -395,6 +396,30 @@ impl DaemonState {
                 );
             }
         }
+    }
+
+    fn open_settings_page(&mut self, domain: &str, motion: MotionSpec, now: Instant) {
+        self.control.close(motion, now);
+        self.sync_mapped_flags();
+
+        let sock = self.runtime_dir.join("settings.sock");
+        if let Ok(mut stream) = UnixStream::connect(&sock) {
+            let _ = writeln!(stream, "{domain}");
+            let _ = stream.flush();
+            return;
+        }
+
+        let bin = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|d| d.join("sigv-settings")))
+            .filter(|p| p.is_file())
+            .unwrap_or_else(|| PathBuf::from("sigv-settings"));
+        let mut cmd = std::process::Command::new(bin);
+        cmd.arg("--page")
+            .arg(domain)
+            .arg("--config-dir")
+            .arg(&self.config_dir);
+        let _ = cmd.spawn();
     }
 
     fn close_other_panels(&mut self, keep: Option<&SurfaceId>, motion: MotionSpec, now: Instant) {
@@ -996,6 +1021,7 @@ impl ShellApp for DaemonShellApp {
         }
         changed |= guard.control.tick(motion, now);
         changed |= guard.media.tick(&sys.media, motion, now);
+        changed |= guard.tray.sync_menu(sys.tray_menu.as_ref());
         changed |= guard.tray.tick(motion, now);
         changed |= guard.inbox.tick(motion, now);
         changed |= guard.widgets.tick(motion, now);
@@ -1283,6 +1309,101 @@ impl ShellApp for DaemonShellApp {
                     guard.tray.toggle_pin_edit_mode();
                     true
                 }
+                WidgetId::Custom(ref name) if name == "tray-menu:close" => {
+                    guard.tray.close(motion, now);
+                    guard.sync_mapped_flags();
+                    true
+                }
+                WidgetId::Custom(ref name) if name == "tray-menu:back" => {
+                    guard.tray.leave_submenu()
+                }
+                WidgetId::Custom(ref name) if name == "tray-menu:activate" => {
+                    if let Some(menu) = guard.tray.context_menu().cloned()
+                        && !menu.service.is_empty()
+                    {
+                        guard.sys_bus.send(SysCommand::TrayActivate {
+                            service: menu.service,
+                            object_path: menu.object_path,
+                            x: 0,
+                            y: 0,
+                        });
+                    }
+                    guard.tray.close(motion, now);
+                    guard.sync_mapped_flags();
+                    true
+                }
+                WidgetId::Custom(ref name) if name == "tray-menu:pin" => {
+                    if let Some(menu) = guard.tray.context_menu().cloned() {
+                        let sys = guard.sys_bus.snapshot();
+                        if let Some(item) = sys.tray_items.iter().find(|it| it.id == menu.item_id) {
+                            let _ = crate::tray::toggle_tray_pin(&mut guard.config.bar, item);
+                            let _ = guard.config.save_to_dir(&guard.config_dir);
+                        }
+                    }
+                    guard.tray.close(motion, now);
+                    guard.sync_mapped_flags();
+                    true
+                }
+                WidgetId::Custom(ref name) if name.starts_with("tray-menu:sub:") => {
+                    if let Some(id_str) = name.strip_prefix("tray-menu:sub:")
+                        && let Ok(entry_id) = id_str.parse::<i32>()
+                    {
+                        guard.tray.enter_submenu(entry_id)
+                    } else {
+                        false
+                    }
+                }
+                WidgetId::Custom(ref name) if name.starts_with("tray-menu:item:") => {
+                    if let Some(id_str) = name.strip_prefix("tray-menu:item:")
+                        && let Ok(menu_item_id) = id_str.parse::<i32>()
+                        && let Some(menu) = guard.tray.context_menu().cloned()
+                        && let Some(menu_path) = menu.menu_path
+                    {
+                        guard.sys_bus.send(SysCommand::TrayMenuEvent {
+                            service: menu.service,
+                            menu_path,
+                            menu_item_id,
+                        });
+                    }
+                    guard.tray.close(motion, now);
+                    guard.sync_mapped_flags();
+                    true
+                }
+                WidgetId::Custom(ref name) if name == "media:next-player" => {
+                    let sys = guard.sys_bus.snapshot();
+                    if sys.media.players.len() > 1 {
+                        let cur_idx = sys
+                            .media
+                            .players
+                            .iter()
+                            .position(|p| p.bus_name == sys.media.player)
+                            .unwrap_or(0);
+                        let next_idx = (cur_idx + 1) % sys.media.players.len();
+                        let next_bus = sys.media.players[next_idx].bus_name.clone();
+                        guard.sys_bus.send(SysCommand::MediaSelectPlayer(next_bus));
+                        true
+                    } else {
+                        false
+                    }
+                }
+                WidgetId::Custom(ref name) if name == "ctrl:mic-mute" => {
+                    guard.control.mic_muted = !guard.control.mic_muted;
+                    sigv_sys::audio::set_mic_muted(guard.control.mic_muted);
+                    true
+                }
+                WidgetId::Custom(ref name) if name == "ctrl:power-cancel" => {
+                    guard.control.cancel_power()
+                }
+                WidgetId::Custom(ref name) if name == "ctrl:power-confirm" => {
+                    if let Some(action) = guard.control.confirm_power() {
+                        guard.sys_bus.send(SysCommand::SystemPower(action));
+                        guard.control.close(motion, now);
+                        guard.sync_mapped_flags();
+                        true
+                    } else {
+                        false
+                    }
+                }
                 WidgetId::ControlToggle(id) => match id {
                     0 => {
                         let cur = guard.sys_bus.snapshot().network.wifi_enabled;
@@ -1307,7 +1428,14 @@ impl ShellApp for DaemonShellApp {
                         true
                     }
                     5 => {
-                        guard.control.performance_mode = !guard.control.performance_mode;
+                        let next = guard.sys_bus.snapshot().power_profile.next();
+                        guard.control.performance_mode = next == PowerProfile::Performance;
+                        guard.sys_bus.send(SysCommand::SetPowerProfile(next));
+                        true
+                    }
+                    6 => {
+                        guard.control.mic_muted = !guard.control.mic_muted;
+                        sigv_sys::audio::set_mic_muted(guard.control.mic_muted);
                         true
                     }
                     _ => false,
@@ -1336,15 +1464,12 @@ impl ShellApp for DaemonShellApp {
                         true
                     }
                     1 => {
-                        guard.execute_launcher_action(LauncherAction::ReloadConfig);
+                        guard.control.arm_power(SystemPowerAction::Reboot, now);
                         true
                     }
                     2 => {
-                        // Power off trigger remains a no-op in isolated dev sessions for host safety.
-                        if std::env::var_os("SIGV_ISOLATED").is_none() {
-                            eprintln!("[sigv-control] power slot {slot} requested");
-                        }
-                        false
+                        guard.control.arm_power(SystemPowerAction::PowerOff, now);
+                        true
                     }
                     _ => false,
                 },
@@ -1359,11 +1484,15 @@ impl ShellApp for DaemonShellApp {
                 }
                 WidgetId::MediaOption(id) => match id {
                     0 => {
-                        guard.media.shuffle = !guard.media.shuffle;
+                        let next = !guard.media.shuffle;
+                        guard.media.shuffle = next;
+                        guard.sys_bus.send(SysCommand::MediaSetShuffle(next));
                         true
                     }
                     1 => {
-                        guard.media.repeat = !guard.media.repeat;
+                        let next = guard.media.loop_status.next();
+                        guard.media.loop_status = next;
+                        guard.sys_bus.send(SysCommand::MediaSetLoopStatus(next));
                         true
                     }
                     _ => false,
@@ -1542,7 +1671,9 @@ impl ShellApp for DaemonShellApp {
                         true
                     }
                     3 => {
-                        guard.control.performance_mode = !guard.control.performance_mode;
+                        let next = guard.sys_bus.snapshot().power_profile.next();
+                        guard.control.performance_mode = next == PowerProfile::Performance;
+                        guard.sys_bus.send(SysCommand::SetPowerProfile(next));
                         true
                     }
                     _ => false,
@@ -1575,33 +1706,53 @@ impl ShellApp for DaemonShellApp {
             }
             ShellInteraction::MiddleClick { .. } => false,
             ShellInteraction::SecondaryClick {
-                surface,
+                surface: _,
                 widget: WidgetId::TrayItem(item_id),
             } => {
                 let sys = guard.sys_bus.snapshot();
-                let target = sys
-                    .tray_items
-                    .iter()
-                    .find(|it| it.id == item_id)
-                    .map(|it| (it.service.clone(), it.object_path.clone()))
-                    .or_else(|| Some(sigv_sys::sni::parse_sni_service_and_path(&item_id)));
-                if let Some((service, object_path)) = target
-                    && !service.is_empty()
-                {
-                    guard.sys_bus.send(SysCommand::TraySecondaryActivate {
-                        service,
-                        object_path,
-                        x: 0,
-                        y: 0,
-                    });
-                }
-                if surface == SurfaceId::Tray {
-                    guard.tray.close(motion, now);
+                if let Some(item) = sys.tray_items.iter().find(|it| it.id == item_id).cloned() {
+                    guard.close_other_panels(Some(&SurfaceId::Tray), motion, now);
+                    guard.tray.open_context_menu(&item, motion, now);
                     guard.sync_mapped_flags();
+                    if let Some(menu_path) = item.menu_path.filter(|p| !p.is_empty())
+                        && !item.service.is_empty()
+                    {
+                        guard.sys_bus.send(SysCommand::TrayMenuFetch {
+                            item_id: item.id,
+                            service: item.service,
+                            menu_path,
+                        });
+                    }
+                    true
+                } else {
+                    false
                 }
-                true
             }
-            ShellInteraction::SecondaryClick { .. } => false,
+            ShellInteraction::SecondaryClick {
+                surface: SurfaceId::Control,
+                widget,
+            }
+            | ShellInteraction::LongPress {
+                surface: SurfaceId::Control,
+                widget,
+            } => {
+                let page = match widget {
+                    WidgetId::ControlToggle(0) => Some("network"),
+                    WidgetId::ControlToggle(1) => Some("bluetooth"),
+                    WidgetId::ControlToggle(3 | 4) => Some("appearance"),
+                    WidgetId::ControlToggle(5) => Some("power"),
+                    WidgetId::ControlToggle(6) | WidgetId::ControlSlider(0 | 2) => Some("audio"),
+                    WidgetId::ControlSlider(1) => Some("displays"),
+                    _ => None,
+                };
+                if let Some(domain) = page {
+                    guard.open_settings_page(domain, motion, now);
+                    true
+                } else {
+                    false
+                }
+            }
+            ShellInteraction::SecondaryClick { .. } | ShellInteraction::LongPress { .. } => false,
             ShellInteraction::Drag {
                 surface: _,
                 widget,
@@ -1618,11 +1769,22 @@ impl ShellApp for DaemonShellApp {
                 WidgetId::ControlSlider(1) => {
                     let pct = (fraction_x * 100.0).round().clamp(5.0, 100.0) as u32;
                     guard.control.brightness_pct = pct;
-                    sigv_sys::audio::set_backlight_pct(pct);
+                    guard.sys_bus.send(SysCommand::SetBacklightPct(pct));
+                    true
+                }
+                WidgetId::ControlSlider(2) => {
+                    let pct = (fraction_x * 100.0).round().clamp(0.0, 100.0) as u32;
+                    guard.control.mic_pct = pct;
+                    guard.control.mic_muted = false;
+                    sigv_sys::audio::set_mic_muted(false);
+                    sigv_sys::audio::set_mic_volume_pct(pct);
                     true
                 }
                 WidgetId::MediaSeek | WidgetId::WidgetMediaSeek => {
-                    guard.media.set_seek_fraction(fraction_x);
+                    let sys = guard.sys_bus.snapshot();
+                    if let Some(position_us) = guard.media.scrub_seek(fraction_x, &sys.media, now) {
+                        guard.sys_bus.send(SysCommand::MediaSetPosition { position_us });
+                    }
                     true
                 }
                 _ => false,
@@ -1652,10 +1814,16 @@ impl ShellApp for DaemonShellApp {
                     guard.control.muted = false;
                     sigv_sys::audio::set_audio_volume_pct(next);
                     true
+                } else if slot == 2 {
+                    let next = (guard.control.mic_pct as i32 + step).clamp(0, 100) as u32;
+                    guard.control.mic_pct = next;
+                    guard.control.mic_muted = false;
+                    sigv_sys::audio::set_mic_volume_pct(next);
+                    true
                 } else {
                     let next = (guard.control.brightness_pct as i32 + step).clamp(5, 100) as u32;
                     guard.control.brightness_pct = next;
-                    sigv_sys::audio::set_backlight_pct(next);
+                    guard.sys_bus.send(SysCommand::SetBacklightPct(next));
                     true
                 }
             }
@@ -1703,6 +1871,11 @@ impl ShellApp for DaemonShellApp {
                 if should_submit {
                     changed |= guard.submit_lock_passphrase(now);
                 }
+                guard.sync_mapped_flags();
+                changed
+            }
+            SurfaceId::Tray => {
+                let changed = guard.tray.on_key(event, motion, now);
                 guard.sync_mapped_flags();
                 changed
             }

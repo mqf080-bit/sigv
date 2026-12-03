@@ -295,6 +295,34 @@ fn estimate_label_px(s: &str, font_px: f32) -> f32 {
     w
 }
 
+fn truncate_to_px(s: &str, font_px: f32, max_px: f32) -> String {
+    let ellipsis_px = font_px * 0.85;
+    let mut used = 0.0_f32;
+    let mut out = String::new();
+    for ch in s.chars() {
+        let factor = if is_wide_glyph(ch) {
+            1.05
+        } else if matches!(
+            ch,
+            'i' | 'l' | 't' | 'f' | 'j' | 'I' | '1' | '.' | ',' | ':' | ';' | '\'' | '!' | ' ' | '·'
+        ) {
+            0.38
+        } else if ch.is_ascii_uppercase() {
+            0.68
+        } else {
+            0.57
+        };
+        let cw = font_px * factor;
+        if used + cw > (max_px - ellipsis_px).max(font_px) {
+            let trimmed = out.trim_end().to_string();
+            return format!("{trimmed}…");
+        }
+        used += cw;
+        out.push(ch);
+    }
+    out
+}
+
 fn estimate_media_content_w(title: &str, artist: &str) -> f32 {
     let title_str = if title.is_empty() { "Media" } else { title };
     let tw = estimate_label_px(title_str, 12.0);
@@ -1048,17 +1076,14 @@ pub fn build_sigv_bar(
         unit
     };
 
-    let media_text_el = if media_overflows {
-        let mut strip = row()
+    let media_text_el = if marquee_loop {
+        let strip = row()
             .align_center()
             .shrink(0.0)
             .margin_left(-marquee_offset)
+            .child(build_track_unit(Some(media_unit_w)))
+            .child(row().w(MARQUEE_GAP_PX).h(1.0).shrink(0.0))
             .child(build_track_unit(Some(media_unit_w)));
-        if marquee_loop {
-            strip = strip
-                .child(row().w(MARQUEE_GAP_PX).h(1.0).shrink(0.0))
-                .child(build_track_unit(Some(media_unit_w)));
-        }
         row()
             .w(MEDIA_TEXT_VIEWPORT_W)
             .h(logical_h)
@@ -1066,6 +1091,45 @@ pub fn build_sigv_bar(
             .clip()
             .shrink(0.0)
             .child(strip)
+    } else if media_overflows {
+        // When paused/resting with an overflowing title, ellipsize cleanly instead of hard-slicing glyphs.
+        let mut paused_unit = row().align_center().gap(8.0).shrink(0.0);
+        let max_title_px = if media_artist_raw.is_empty() {
+            MEDIA_TEXT_VIEWPORT_W - 8.0
+        } else {
+            MEDIA_TEXT_VIEWPORT_W - 76.0
+        };
+        let title_el = text(
+            truncate_to_px(media_title_raw, 12.0, max_title_px),
+            FontRole::SansMedium,
+            12.0,
+            v2.text_primary,
+        )
+        .shrink(0.0);
+        paused_unit = paused_unit.child(title_el);
+        if !media_artist_raw.is_empty() {
+            let title_est = estimate_label_px(
+                &truncate_to_px(media_title_raw, 12.0, max_title_px),
+                12.0,
+            );
+            let rem_px = (MEDIA_TEXT_VIEWPORT_W - title_est - 12.0).max(32.0);
+            paused_unit = paused_unit.child(
+                text(
+                    truncate_to_px(media_artist_raw, 11.0, rem_px),
+                    FontRole::SansRegular,
+                    11.0,
+                    v2.text_muted,
+                )
+                .shrink(0.0),
+            );
+        }
+        row()
+            .max_w(MEDIA_TEXT_VIEWPORT_W)
+            .h(logical_h)
+            .align_center()
+            .clip()
+            .shrink(0.0)
+            .child(paused_unit)
     } else {
         build_track_unit(None)
     };

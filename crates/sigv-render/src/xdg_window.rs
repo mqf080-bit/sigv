@@ -8,6 +8,8 @@
 
 use std::time::Instant;
 
+pub use calloop::channel::{Channel, Sender, channel};
+use calloop::channel::Event as ChannelEvent;
 use calloop::{EventLoop, LoopHandle, LoopSignal};
 use calloop_wayland_source::WaylandSource;
 use sigv_chroma::Rgba8;
@@ -70,6 +72,9 @@ pub trait XdgWindowApp {
     fn interaction_colors(&self) -> (Rgba8, Rgba8, Rgba8, bool);
     fn interaction_motion_scale(&self) -> f32 {
         1.0
+    }
+    fn on_external_message(&mut self, _msg: String, _now: Instant) -> bool {
+        false
     }
     fn should_exit(&self) -> bool {
         false
@@ -460,9 +465,11 @@ impl XdgHostState {
 }
 
 /// Launch a blocking event-driven Wayland `xdg-shell` window on the current thread.
-pub fn run_xdg_window<A: XdgWindowApp + 'static>(
+/// Run a native Wayland `xdg-shell` window with an optional event-driven external message channel.
+pub fn run_xdg_window_with_channel<A: XdgWindowApp + 'static>(
     cfg: XdgWindowConfig,
     app: A,
+    ext_rx: Option<Channel<String>>,
 ) -> Result<(), WaylandError> {
     let conn = Connection::connect_to_env().map_err(|e| WaylandError::Connect(e.to_string()))?;
     let (globals, event_queue) = registry_queue_init::<XdgHostState>(&conn)
@@ -533,6 +540,20 @@ pub fn run_xdg_window<A: XdgWindowApp + 'static>(
         conn: conn.clone(),
     };
 
+    if let Some(rx) = ext_rx {
+        let qh_ext = qh.clone();
+        loop_handle
+            .insert_source(rx, move |ev, _, st| {
+                if let ChannelEvent::Msg(msg) = ev
+                    && st.app.on_external_message(msg, Instant::now())
+                {
+                    st.dirty = true;
+                    st.render_if_dirty(&qh_ext);
+                }
+            })
+            .map_err(|e| WaylandError::EventLoop(e.to_string()))?;
+    }
+
     WaylandSource::new(conn, event_queue)
         .insert(loop_handle)
         .map_err(|e| WaylandError::EventLoop(e.to_string()))?;
@@ -546,6 +567,14 @@ pub fn run_xdg_window<A: XdgWindowApp + 'static>(
         .map_err(|e| WaylandError::EventLoop(e.to_string()))?;
 
     Ok(())
+}
+
+/// Run a native Wayland `xdg-shell` window without an external IPC channel.
+pub fn run_xdg_window<A: XdgWindowApp + 'static>(
+    cfg: XdgWindowConfig,
+    app: A,
+) -> Result<(), WaylandError> {
+    run_xdg_window_with_channel(cfg, app, None)
 }
 
 impl WindowHandler for XdgHostState {

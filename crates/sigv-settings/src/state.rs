@@ -608,6 +608,53 @@ impl SettingsApp {
             self.persist_and_refresh(format!("Lock Stage 2 timeout set to {sec}s"));
             return true;
         }
+        if let Some(rest) = action.strip_prefix("ctrl:tile:")
+            && let Some((key, span_s)) = rest.rsplit_once(':')
+            && let Ok(span) = span_s.parse::<u8>()
+        {
+            let msg = {
+                let list = &mut self.config.controls.tiles;
+                let existing = list.iter().position(|raw| {
+                    let id = raw.split(':').next().unwrap_or("").trim();
+                    id.eq_ignore_ascii_case(key)
+                });
+                if span == 0 {
+                    if let Some(pos) = existing
+                        && list.len() > 1
+                    {
+                        list.remove(pos);
+                    }
+                } else {
+                    let entry = format!("{key}:{}", span.clamp(1, 2));
+                    if let Some(pos) = existing {
+                        list[pos] = entry;
+                    } else {
+                        list.push(entry);
+                    }
+                }
+                format!("Updated controls.toml 4-unit grid ({} tiles)", list.len())
+            };
+            self.persist_and_refresh(msg);
+            return true;
+        }
+        if action == "ctrl:slider:mic" {
+            let msg = {
+                let sliders = &mut self.config.controls.sliders;
+                if let Some(pos) = sliders.iter().position(|s| s.eq_ignore_ascii_case("mic")) {
+                    sliders.remove(pos);
+                    "Hid Input (Mic) fader in sigv-control".to_string()
+                } else {
+                    let insert_at = sliders
+                        .iter()
+                        .position(|s| s.eq_ignore_ascii_case("brightness"))
+                        .unwrap_or(sliders.len());
+                    sliders.insert(insert_at, "mic".into());
+                    "Added Input (Mic) fader to sigv-control".to_string()
+                }
+            };
+            self.persist_and_refresh(msg);
+            return true;
+        }
 
         // Desktop Widgets actions
         if let Some(st) = action.strip_prefix("widget:style:") {
@@ -825,6 +872,16 @@ impl XdgWindowApp for SettingsApp {
     fn on_click(&mut self, widget: WidgetId, now: Instant) -> bool {
         if let WidgetId::Custom(action) = widget {
             return self.handle_custom_action(&action, now);
+        }
+        false
+    }
+
+    fn on_external_message(&mut self, msg: String, _now: Instant) -> bool {
+        if let Some(domain) = DomainId::parse(&msg) {
+            self.domain = domain;
+            self.search_focused = false;
+            self.status_banner = Some(format!("Opened {} via control center", domain.meta().name));
+            return true;
         }
         false
     }

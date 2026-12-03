@@ -14,17 +14,70 @@ use sigv_render::SurfaceId;
 use sigv_render::atlas::FontRole;
 use sigv_render::icons::DesktopIconCache;
 use sigv_render::kit::apply_surface_chrome;
-use sigv_render::layout::{Element, WidgetId, col, rgba_image, row, svg_icon, text};
+use sigv_render::layout::{
+    Element, WidgetId, col, rgba_image, row, spacer, square, svg_icon, text,
+};
 use sigv_render::tokens::{V2Metrics, V2Tokens};
 use sigv_render::wayland::{
-    CurtainEdge, LogicalMotionTransform, OverlayAnchor, OverlayLayer, OverlaySpec,
+    CurtainEdge, Keysym, LogicalMotionTransform, OverlayAnchor, OverlayLayer, OverlaySpec,
+    ShellKeyEvent,
 };
-use sigv_sys::TrayItem;
+use sigv_sys::{TrayItem, TrayMenuEntry, TrayMenuSnapshot};
 
 /// Resolved raster icon map (`TrayItem::id -> (atlas_key, width, height, straight_rgba8)`).
 pub type TrayIconMap = HashMap<String, (String, u32, u32, Arc<Vec<u8>>)>;
 
 const TRAY_H: u32 = 46;
+const MENU_W: u32 = 248;
+const MENU_MAX_VISIBLE_ROWS: usize = 16;
+
+/// Active `com.canonical.dbusmenu` popup menu state hosted inside `sigv-tray`.
+#[derive(Debug, Clone)]
+pub struct TrayContextMenu {
+    pub item_id: String,
+    pub item_label: String,
+    pub service: String,
+    pub object_path: String,
+    pub menu_path: Option<String>,
+    pub entries: Vec<TrayMenuEntry>,
+    pub loading: bool,
+    pub submenu_id: Option<i32>,
+    pub last_revision: u64,
+}
+
+impl TrayContextMenu {
+    fn active_entries(&self) -> &[TrayMenuEntry] {
+        if let Some(sub_id) = self.submenu_id
+            && let Some(parent) = self.entries.iter().find(|e| e.id == sub_id)
+        {
+            return &parent.children;
+        }
+        &self.entries
+    }
+
+    fn submenu_title(&self) -> Option<&str> {
+        let sub_id = self.submenu_id?;
+        self.entries
+            .iter()
+            .find(|e| e.id == sub_id)
+            .map(|e| e.label.as_str())
+    }
+
+    fn computed_height(&self) -> u32 {
+        let header_h: u32 = 33; // 32px header + 1px divider
+        let rows = self.active_entries();
+        let rows_h: u32 = if self.loading || rows.is_empty() {
+            28
+        } else {
+            rows.iter()
+                .take(MENU_MAX_VISIBLE_ROWS)
+                .map(|e| if e.is_separator { 9_u32 } else { 28_u32 })
+                .sum()
+        };
+        let footer_h: u32 = if self.submenu_id.is_none() { 31 } else { 0 };
+        (10 + header_h + rows_h + footer_h).clamp(96, 520)
+    }
+}
 
 const ICON_IME_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="#ffffff" stroke-width="1.5" stroke-linecap="square" stroke-linejoin="miter">
   <rect x="2" y="3.5" width="12" height="9"/>
@@ -147,6 +200,7 @@ pub struct TrayController {
     phase_started: Instant,
     selected_id: Option<String>,
     pin_edit_mode: bool,
+    context_menu: Option<TrayContextMenu>,
     icon_cache: DesktopIconCache,
     resolved_icons: TrayIconMap,
     last_sync_fingerprint: u64,
@@ -159,6 +213,7 @@ impl Default for TrayController {
             phase_started: Instant::now(),
             selected_id: None,
             pin_edit_mode: false,
+            context_menu: None,
             icon_cache: DesktopIconCache::new(),
             resolved_icons: HashMap::new(),
             last_sync_fingerprint: 0,
@@ -263,6 +318,7 @@ impl TrayController {
     }
 
     pub fn open(&mut self, motion: MotionSpec, now: Instant) {
+        self.context_menu = None;
         self.phase = if motion.enter_ms == 0 {
             TrayPhase::Open
         } else {
@@ -273,6 +329,7 @@ impl TrayController {
 
     pub fn close(&mut self, motion: MotionSpec, now: Instant) {
         self.pin_edit_mode = false;
+        self.context_menu = None;
         if self.phase == TrayPhase::Closed {
             return;
         }
@@ -282,6 +339,87 @@ impl TrayController {
             TrayPhase::Exiting
         };
         self.phase_started = now;
+    }
+
+    /// Open a native `0px` `com.canonical.dbusmenu` context menu for a specific SNI tray item.
+    pub fn open_context_menu(&mut self, item: &TrayItem, motion: MotionSpec, now: Instant) {
+        self.pin_edit_mode = false;
+        self.selected_id = Some(item.id.clone());
+        let has_menu = item.menu_path.as_deref().is_some_and(|p| !p.is_empty());
+        self.context_menu = Some(TrayContextMenu {
+            item_id: item.id.clone(),
+            item_label: item.label.clone(),
+            service: item.service.clone(),
+            object_path: item.object_path.clone(),
+            menu_path: item.menu_path.clone(),
+            entries: Vec::new(),
+            loading: has_menu,
+            submenu_id: None,
+            last_revision: 0,
+        });
+        if matches!(self.phase, TrayPhase::Closed | TrayPhase::Exiting) {
+            self.phase = if motion.enter_ms == 0 {
+                TrayPhase::Open
+            } else {
+                TrayPhase::Entering
+            };
+            self.phase_started = now;
+        }
+    }
+
+    /// Hydrate the active context menu when an async `TrayMenuFetch` finishes on the D-Bus thread.
+    pub fn sync_menu(&mut self, snap: Option<&TrayMenuSnapshot>) -> bool {
+        let Some(menu) = &mut self.context_menu else {
+            return false;
+        };
+        let Some(s) = snap else {
+            return false;
+        };
+        if s.item_id != menu.item_id || s.revision == menu.last_revision {
+            return false;
+        }
+        menu.entries = s.entries.clone();
+        menu.loading = false;
+        menu.last_revision = s.revision;
+        true
+    }
+
+    pub fn context_menu(&self) -> Option<&TrayContextMenu> {
+        self.context_menu.as_ref()
+    }
+
+    pub fn enter_submenu(&mut self, entry_id: i32) -> bool {
+        let Some(menu) = &mut self.context_menu else {
+            return false;
+        };
+        if menu
+            .entries
+            .iter()
+            .any(|e| e.id == entry_id && !e.children.is_empty())
+        {
+            menu.submenu_id = Some(entry_id);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn leave_submenu(&mut self) -> bool {
+        let Some(menu) = &mut self.context_menu else {
+            return false;
+        };
+        menu.submenu_id.take().is_some()
+    }
+
+    pub fn on_key(&mut self, ev: ShellKeyEvent, motion: MotionSpec, now: Instant) -> bool {
+        if ev.keysym == Keysym::Escape {
+            if self.leave_submenu() {
+                return true;
+            }
+            self.close(motion, now);
+            return true;
+        }
+        false
     }
 
     pub fn toggle_pin_edit_mode(&mut self) {
@@ -352,19 +490,24 @@ impl TrayController {
             return None;
         }
 
-        let (pinned, folded) = partition_tray_items(items, &config.bar);
-        let edit_mode = self.effective_pin_edit_mode(items, &config.bar);
-        let width = if pinned.is_empty() && folded.is_empty() {
-            112
-        } else if edit_mode {
-            let p_cnt = pinned.len().min(6) as u32;
-            let f_cnt = folded.len().min(8) as u32;
-            let total = p_cnt + f_cnt;
-            let mid_sep = if p_cnt > 0 && f_cnt > 0 { 5 } else { 0 };
-            (52 + total * 42 + mid_sep).max(112)
+        let (width, height, keyboard_exclusive) = if let Some(menu) = &self.context_menu {
+            (MENU_W, menu.computed_height(), true)
         } else {
-            let f_cnt = folded.len().clamp(1, 8) as u32;
-            (52 + f_cnt * 42).max(112)
+            let (pinned, folded) = partition_tray_items(items, &config.bar);
+            let edit_mode = self.effective_pin_edit_mode(items, &config.bar);
+            let w = if pinned.is_empty() && folded.is_empty() {
+                112
+            } else if edit_mode {
+                let p_cnt = pinned.len().min(6) as u32;
+                let f_cnt = folded.len().min(8) as u32;
+                let total = p_cnt + f_cnt;
+                let mid_sep = if p_cnt > 0 && f_cnt > 0 { 5 } else { 0 };
+                (52 + total * 42 + mid_sep).max(112)
+            } else {
+                let f_cnt = folded.len().clamp(1, 8) as u32;
+                (52 + f_cnt * 42).max(112)
+            };
+            (w, TRAY_H, false)
         };
 
         let gap = V2Metrics::POPOVER_GAP_PX;
@@ -421,8 +564,8 @@ impl TrayController {
             anchor,
             margin,
             width,
-            height: TRAY_H,
-            keyboard_exclusive: false,
+            height,
+            keyboard_exclusive,
             blur_enabled: config.theme.material == Material::Blur,
             blur_rects: Vec::new(),
             input_rects: Vec::new(),
@@ -464,6 +607,19 @@ impl TrayController {
         } else {
             tokens.sig_soft.with_alpha_f32(0.66)
         };
+
+        if let Some(menu) = &self.context_menu {
+            return self.build_context_menu_element(
+                config,
+                tokens,
+                &v2,
+                items,
+                menu,
+                elev_sub,
+                logical_w,
+                logical_h,
+            );
+        }
 
         let mut strip = apply_surface_chrome(
             row()
@@ -578,6 +734,241 @@ impl TrayController {
 
         strip
     }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_context_menu_element(
+        &self,
+        config: &SigvConfig,
+        tokens: &PolarityTokens,
+        v2: &V2Tokens,
+        items: &[TrayItem],
+        menu: &TrayContextMenu,
+        elev_sub: Rgba8,
+        logical_w: f32,
+        logical_h: f32,
+    ) -> Element {
+        let target_item = items.iter().find(|it| it.id == menu.item_id);
+        let is_pinned = target_item.is_some_and(|it| {
+            config
+                .bar
+                .pinned_tray_items
+                .iter()
+                .any(|p| matches_tray_key(it, p))
+        });
+
+        let mut panel = col()
+            .w(logical_w)
+            .h(logical_h)
+            .py(5.0)
+            .clip();
+
+        // Header row (app identity or submenu Back navigation)
+        let header = if let Some(sub_title) = menu.submenu_title() {
+            row()
+                .full_w()
+                .h(32.0)
+                .px(12.0)
+                .align_center()
+                .gap(8.0)
+                .hover_bg(elev_sub)
+                .id(WidgetId::Custom("tray-menu:back".into()))
+                .children([
+                    text("‹", FontRole::Mono, 13.0, tokens.sig_vivid),
+                    text(
+                        truncate_menu_label(sub_title, 22),
+                        FontRole::Mono,
+                        10.5,
+                        tokens.text_primary,
+                    ),
+                    spacer(),
+                    text("BACK", FontRole::Mono, 9.0, tokens.text_muted),
+                ])
+        } else {
+            let mut h = row()
+                .full_w()
+                .h(32.0)
+                .px(12.0)
+                .align_center()
+                .gap(8.0);
+            if let Some(it) = target_item {
+                h = h.child(render_tray_icon(
+                    it,
+                    &self.resolved_icons,
+                    14.0,
+                    tokens.text_primary,
+                ));
+            }
+            h.children([
+                text(
+                    truncate_menu_label(&menu.item_label, 20).to_ascii_uppercase(),
+                    FontRole::Mono,
+                    10.0,
+                    tokens.text_secondary,
+                ),
+                spacer(),
+                row()
+                    .w(20.0)
+                    .h(20.0)
+                    .align_center()
+                    .justify_center()
+                    .hover_bg(elev_sub)
+                    .id(WidgetId::Custom("tray-menu:close".into()))
+                    .child(text("×", FontRole::Mono, 12.0, tokens.text_muted)),
+            ])
+        };
+
+        panel = panel
+            .child(header)
+            .child(row().full_w().h(1.0).bg(v2.border_hairline).shrink(0.0));
+
+        // Body rows
+        let entries = menu.active_entries();
+        if menu.loading {
+            panel = panel.child(
+                row()
+                    .full_w()
+                    .h(28.0)
+                    .px(12.0)
+                    .align_center()
+                    .child(text("LOADING MENU…", FontRole::Mono, 10.0, tokens.text_muted)),
+            );
+        } else if entries.is_empty() {
+            panel = panel.child(
+                row()
+                    .full_w()
+                    .h(28.0)
+                    .px(12.0)
+                    .align_center()
+                    .gap(8.0)
+                    .hover_bg(elev_sub)
+                    .id(WidgetId::Custom("tray-menu:activate".into()))
+                    .children([
+                        row().w(12.0).h(12.0).shrink(0.0),
+                        text("Open / Activate", FontRole::SansRegular, 12.0, tokens.text_primary),
+                    ]),
+            );
+        } else {
+            for entry in entries.iter().take(MENU_MAX_VISIBLE_ROWS) {
+                if entry.is_separator {
+                    panel = panel.child(
+                        row()
+                            .full_w()
+                            .h(9.0)
+                            .px(10.0)
+                            .align_center()
+                            .shrink(0.0)
+                            .child(row().full_w().h(1.0).bg(v2.border_hairline)),
+                    );
+                    continue;
+                }
+
+                let mut indicator = row()
+                    .w(12.0)
+                    .h(12.0)
+                    .align_center()
+                    .justify_center()
+                    .shrink(0.0);
+                if entry.toggle_type.is_some() || entry.toggle_state >= 0 {
+                    let mut box_el = row()
+                        .w(9.0)
+                        .h(9.0)
+                        .align_center()
+                        .justify_center()
+                        .border_all(
+                            1.0,
+                            if entry.toggle_state == 1 {
+                                tokens.sig_vivid
+                            } else {
+                                v2.border_hairline
+                            },
+                        );
+                    if entry.toggle_state == 1 {
+                        box_el = box_el.child(square(5.0, tokens.sig_vivid));
+                    }
+                    indicator = indicator.child(box_el);
+                }
+
+                let label_col = if entry.enabled {
+                    tokens.text_primary
+                } else {
+                    tokens.text_muted
+                };
+                let mut item_row = row()
+                    .full_w()
+                    .h(28.0)
+                    .px(12.0)
+                    .align_center()
+                    .gap(8.0)
+                    .shrink(0.0)
+                    .children([
+                        indicator,
+                        text(
+                            truncate_menu_label(&entry.label, 24),
+                            FontRole::SansRegular,
+                            12.0,
+                            label_col,
+                        ),
+                        spacer(),
+                    ]);
+                if entry.has_submenu && !entry.children.is_empty() {
+                    item_row = item_row.child(text("›", FontRole::Mono, 12.0, tokens.text_muted));
+                    if entry.enabled {
+                        item_row = item_row
+                            .hover_bg(elev_sub)
+                            .id(WidgetId::Custom(format!("tray-menu:sub:{}", entry.id)));
+                    }
+                } else if entry.enabled {
+                    item_row = item_row
+                        .hover_bg(elev_sub)
+                        .id(WidgetId::Custom(format!("tray-menu:item:{}", entry.id)));
+                }
+                panel = panel.child(item_row);
+            }
+        }
+
+        // SIGV Footer: Pin to Bar / Unpin to Drawer (always available at top-level)
+        if menu.submenu_id.is_none() {
+            let (pin_label, pin_col) = if is_pinned {
+                ("Unpin to Drawer", tokens.text_secondary)
+            } else {
+                ("Pin to Bar", tokens.sig_vivid)
+            };
+            panel = panel
+                .child(row().full_w().h(1.0).bg(v2.border_hairline).shrink(0.0))
+                .child(
+                    row()
+                        .full_w()
+                        .h(30.0)
+                        .px(12.0)
+                        .align_center()
+                        .gap(8.0)
+                        .hover_bg(elev_sub)
+                        .shrink(0.0)
+                        .id(WidgetId::Custom("tray-menu:pin".into()))
+                        .children([
+                            svg_icon("tray-menu-pin", ICON_PIN_SVG, 12.0, pin_col),
+                            text(pin_label, FontRole::SansMedium, 11.5, pin_col),
+                        ]),
+                );
+        }
+
+        apply_surface_chrome(
+            panel,
+            v2,
+            V2Metrics::CORNER_TICK_PX,
+            config.theme.outline_1px,
+        )
+    }
+}
+
+fn truncate_menu_label(s: &str, max_chars: usize) -> String {
+    let mut chars = s.chars();
+    let head: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{head}…")
+    } else {
+        head
+    }
 }
 
 /// Render a real rasterized SNI icon (`IconName` / `IconPixmap`), falling back to a crisp
@@ -677,5 +1068,150 @@ mod tests {
         assert_eq!(pinned.len(), 1);
         assert_eq!(folded.len(), 2);
         assert!(!folded.iter().any(|i| i.app_key == "steam"));
+    }
+
+    #[test]
+    fn renders_dbusmenu_popup_and_submenu_png() {
+        let mut tray = TrayController::default();
+        let item = TrayItem {
+            id: ":1.42/StatusNotifierItem".into(),
+            app_key: "fcitx".into(),
+            service: ":1.42".into(),
+            object_path: "/StatusNotifierItem".into(),
+            label: "Fcitx5".into(),
+            icon_name: Some("fcitx".into()),
+            icon_theme_path: None,
+            icon_rgba: None,
+            menu_path: Some("/MenuBar".into()),
+            active: true,
+        };
+        let items = vec![item.clone()];
+        let motion = MotionSpec::default();
+        let now = Instant::now();
+        tray.sync_icons(&items, 1.25);
+        tray.open_context_menu(&item, motion, now);
+        assert!(tray.sync_menu(Some(&TrayMenuSnapshot {
+            item_id: item.id.clone(),
+            service: item.service.clone(),
+            menu_path: "/MenuBar".into(),
+            revision: 1,
+            entries: vec![
+                TrayMenuEntry {
+                    id: 1,
+                    label: "Keyboard - English (US)".into(),
+                    enabled: true,
+                    is_separator: false,
+                    toggle_type: Some("radio".into()),
+                    toggle_state: 1,
+                    has_submenu: false,
+                    children: Vec::new(),
+                },
+                TrayMenuEntry {
+                    id: 2,
+                    label: "Pinyin (中文)".into(),
+                    enabled: true,
+                    is_separator: false,
+                    toggle_type: Some("radio".into()),
+                    toggle_state: 0,
+                    has_submenu: false,
+                    children: Vec::new(),
+                },
+                TrayMenuEntry {
+                    id: 3,
+                    label: String::new(),
+                    enabled: false,
+                    is_separator: true,
+                    toggle_type: None,
+                    toggle_state: -1,
+                    has_submenu: false,
+                    children: Vec::new(),
+                },
+                TrayMenuEntry {
+                    id: 4,
+                    label: "Input Method Options".into(),
+                    enabled: true,
+                    is_separator: false,
+                    toggle_type: None,
+                    toggle_state: -1,
+                    has_submenu: true,
+                    children: vec![
+                        TrayMenuEntry {
+                            id: 41,
+                            label: "Full Width Punctuation".into(),
+                            enabled: true,
+                            is_separator: false,
+                            toggle_type: Some("checkmark".into()),
+                            toggle_state: 1,
+                            has_submenu: false,
+                            children: Vec::new(),
+                        },
+                        TrayMenuEntry {
+                            id: 42,
+                            label: "Simplified Chinese".into(),
+                            enabled: true,
+                            is_separator: false,
+                            toggle_type: Some("checkmark".into()),
+                            toggle_state: 1,
+                            has_submenu: false,
+                            children: Vec::new(),
+                        },
+                    ],
+                },
+                TrayMenuEntry {
+                    id: 5,
+                    label: "Configure...".into(),
+                    enabled: true,
+                    is_separator: false,
+                    toggle_type: None,
+                    toggle_state: -1,
+                    has_submenu: false,
+                    children: Vec::new(),
+                },
+                TrayMenuEntry {
+                    id: 6,
+                    label: "Restart (Busy)".into(),
+                    enabled: false,
+                    is_separator: false,
+                    toggle_type: None,
+                    toggle_state: -1,
+                    has_submenu: false,
+                    children: Vec::new(),
+                },
+            ],
+        })));
+
+        let mut cfg = SigvConfig::default();
+        cfg.theme.material = Material::Matte;
+        let tokens = sigv_chroma::static_preset(sigv_chroma::ChromaScheme::Obsidian)
+            .for_polarity(sigv_chroma::ChromaPolarity::Dark)
+            .clone();
+        let top_h = tray.context_menu().unwrap().computed_height() as f32;
+        let top_el = tray.build_element(&cfg, &tokens, &items, MENU_W as f32, top_h);
+
+        assert!(tray.enter_submenu(4));
+        let sub_h = tray.context_menu().unwrap().computed_height() as f32;
+        let sub_el = tray.build_element(&cfg, &tokens, &items, MENU_W as f32, sub_h);
+        assert!(tray.leave_submenu());
+
+        if let Ok(mut renderer) = sigv_render::snapshot::OffscreenRenderer::new() {
+            let sheet = row()
+                .w(540.0)
+                .h(300.0)
+                .p(20.0)
+                .gap(20.0)
+                .children([top_el, sub_el]);
+            let out = std::path::PathBuf::from("/tmp/sigv-dbusmenu-check.png");
+            renderer
+                .render_element_to_png(
+                    sheet,
+                    540,
+                    300,
+                    1.25,
+                    Rgba8::rgb(12, 14, 18),
+                    sigv_render::layout::SceneInteraction::default(),
+                    &out,
+                )
+                .expect("render dbusmenu png");
+        }
     }
 }

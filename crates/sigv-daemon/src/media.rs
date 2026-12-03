@@ -8,7 +8,6 @@
 //!   when Paused/Stopped or unmapped!)
 //! - Linear seekbar + transport bar + Shuffle/Repeat quick toggles
 
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -21,19 +20,18 @@ use sigv_motion::MotionSpec;
 use sigv_render::atlas::FontRole;
 use sigv_render::kit::apply_surface_chrome;
 use sigv_render::layout::{
-    Element, PaintCmd, WidgetId, canvas, col, row, square, svg_icon, text,
+    Element, PaintCmd, WidgetId, canvas, col, row, square, svg_icon, text, text_lh,
 };
 use sigv_render::tokens::{V2Metrics, V2Tokens};
-use sigv_render::wallpaper::decode_wallpaper_image;
 use sigv_render::wayland::{
     CurtainEdge, LogicalMotionTransform, OverlayAnchor, OverlayLayer, OverlaySpec,
 };
 use sigv_render::{LogicalRect, PhysicalRect, SurfaceId, snap_hairline_px};
-use sigv_sys::{MediaSnapshot, PlaybackStatus};
+use sigv_sys::{LoopStatus, MediaSnapshot, PlaybackStatus};
 
 const MEDIA_W: u32 = 388;
 const COVER_DIM: u32 = MEDIA_W;
-const MEDIA_H: u32 = COVER_DIM + 236;
+const MEDIA_H: u32 = COVER_DIM + 258;
 const FFT_BANDS: usize = 32;
 
 const ICON_PREV_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="#ffffff">
@@ -88,11 +86,15 @@ pub struct MediaController {
     phase_started: Instant,
     epoch: Instant,
     cached_cover: Option<CachedCover>,
+    last_art_key: (Option<String>, Option<String>),
     peaks: [f32; FFT_BANDS],
     last_fft_tick: Instant,
     local_seek_override: Option<f32>,
+    last_seek_cmd_at: Option<Instant>,
+    last_position_seq: u64,
+    last_position_instant: Instant,
     pub shuffle: bool,
-    pub repeat: bool,
+    pub loop_status: LoopStatus,
 }
 
 impl Default for MediaController {
@@ -103,11 +105,15 @@ impl Default for MediaController {
             phase_started: now,
             epoch: now,
             cached_cover: None,
+            last_art_key: (None, None),
             peaks: [0.0; FFT_BANDS],
             last_fft_tick: now,
             local_seek_override: None,
+            last_seek_cmd_at: None,
+            last_position_seq: 0,
+            last_position_instant: now,
             shuffle: false,
-            repeat: true,
+            loop_status: LoopStatus::None,
         }
     }
 }
@@ -152,15 +158,56 @@ impl MediaController {
         self.phase_started = now;
     }
 
-    pub fn set_seek_fraction(&mut self, frac: f32) {
-        self.local_seek_override = Some(frac.clamp(0.0, 1.0));
+    /// Apply an interactive seekbar scrub and return a throttled MPRIS2 target position in microseconds.
+    pub fn scrub_seek(
+        &mut self,
+        frac: f32,
+        media: &MediaSnapshot,
+        now: Instant,
+    ) -> Option<i64> {
+        let clamped = frac.clamp(0.0, 1.0);
+        self.local_seek_override = Some(clamped);
+        if media.length_us == 0 {
+            return None;
+        }
+        let should_send = self
+            .last_seek_cmd_at
+            .is_none_or(|t| now.saturating_duration_since(t).as_millis() >= 120);
+        if should_send {
+            self.last_seek_cmd_at = Some(now);
+            let pos_us = ((media.length_us as f64) * f64::from(clamped)).round() as i64;
+            Some(pos_us.max(0))
+        } else {
+            None
+        }
+    }
+
+    /// Interpolated playback position in microseconds (advances smoothly while Playing without D-Bus polling).
+    pub fn effective_position_us(&self, media: &MediaSnapshot, now: Instant) -> u64 {
+        if let Some(frac) = self.local_seek_override {
+            return ((media.length_us as f64) * f64::from(frac)).round() as u64;
+        }
+        if media.status == PlaybackStatus::Playing {
+            let elapsed_us = now
+                .saturating_duration_since(self.last_position_instant)
+                .as_micros() as u64;
+            let advanced = media.position_us.saturating_add(elapsed_us);
+            if media.length_us > 0 {
+                advanced.min(media.length_us)
+            } else {
+                advanced
+            }
+        } else {
+            media.position_us
+        }
     }
 
     /// Current seek progress `0.0..=1.0`, honoring any active local scrub override.
     pub fn seek_fraction(&self, media: &MediaSnapshot) -> f32 {
         self.local_seek_override.unwrap_or_else(|| {
             if media.length_us > 0 {
-                (media.position_us as f32 / media.length_us as f32).clamp(0.0, 1.0)
+                (self.effective_position_us(media, Instant::now()) as f64 / media.length_us as f64)
+                    .clamp(0.0, 1.0) as f32
             } else {
                 0.0
             }
@@ -218,31 +265,57 @@ impl MediaController {
         (levels, peaks)
     }
 
-    /// Synchronize Per-Track Album Chroma & decoded RGBA cover artwork whenever `art_url` changes.
+    /// Synchronize Per-Track Album Chroma, cover artwork, and live playback position baseline.
     pub fn sync_album_art(&mut self, media: &MediaSnapshot) {
-        let Some(url) = media.art_url.as_deref().filter(|s| !s.is_empty()) else {
-            self.cached_cover = None;
-            return;
-        };
-        if self
-            .cached_cover
-            .as_ref()
-            .is_some_and(|c| c.art_url == url)
-        {
+        let now = Instant::now();
+        if media.position_seq != self.last_position_seq {
+            self.last_position_seq = media.position_seq;
+            self.last_position_instant = now;
+            if self
+                .last_seek_cmd_at
+                .is_none_or(|t| now.saturating_duration_since(t).as_millis() >= 350)
+            {
+                self.local_seek_override = None;
+            }
+        }
+        if !media.player.is_empty() {
+            self.shuffle = media.shuffle;
+            self.loop_status = media.loop_status;
+        }
+
+        let art_opt = media
+            .art_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let track_opt = media
+            .track_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let next_key = (art_opt.clone(), track_opt.clone());
+        if next_key == self.last_art_key {
             return;
         }
+        self.last_art_key = next_key;
         self.local_seek_override = None;
 
-        let local_path = url.strip_prefix("file://").map(PathBuf::from);
-        let Some(path) = local_path.filter(|p| p.exists()) else {
+        if art_opt.is_none() && track_opt.is_none() {
             self.cached_cover = None;
             return;
-        };
+        }
 
-        let Ok(img) = decode_wallpaper_image(&path) else {
+        let Some(img) = crate::art::resolve_local_album_art(
+            art_opt.as_deref(),
+            track_opt.as_deref(),
+        ) else {
+            self.cached_cover = None;
             return;
         };
         let Ok(extraction) = extract_from_dynamic_image(&img, ChromaTuning::default()) else {
+            self.cached_cover = None;
             return;
         };
         let square_thumb = img
@@ -252,8 +325,11 @@ impl MediaController {
                 image::imageops::FilterType::Triangle,
             )
             .to_rgba8();
+        let cache_id = art_opt
+            .or(track_opt)
+            .unwrap_or_else(|| "embedded".into());
         self.cached_cover = Some(CachedCover {
-            art_url: url.to_string(),
+            art_url: cache_id,
             extraction,
             rgba_square: Arc::new(square_thumb.into_raw()),
         });
@@ -448,11 +524,47 @@ impl MediaController {
         let hair = tokens.border_hairline;
 
         // 1. Top 388x388 Strictly Square Full-Bleed Cover Artwork Sleeve with Floating Corner Badges
-        let status_label = match media.status {
-            PlaybackStatus::Playing => "MPRIS2 · PLAYING",
-            PlaybackStatus::Paused => "MPRIS2 · PAUSED",
-            PlaybackStatus::Stopped => "MPRIS2 · STOPPED",
+        let player_name = if !media.player_label.is_empty() {
+            media.player_label.to_ascii_uppercase()
+        } else {
+            "MPRIS2".to_string()
         };
+        let status_word = match media.status {
+            PlaybackStatus::Playing => "PLAYING",
+            PlaybackStatus::Paused => "PAUSED",
+            PlaybackStatus::Stopped => "STOPPED",
+        };
+        let multi_players = media.players.len() > 1;
+        let status_label = if multi_players {
+            let active_idx = media
+                .players
+                .iter()
+                .position(|p| p.bus_name == media.player)
+                .unwrap_or(0);
+            format!(
+                "{player_name} · {status_word} · {}/{} ↻",
+                active_idx + 1,
+                media.players.len()
+            )
+        } else {
+            format!("{player_name} · {status_word}")
+        };
+        let mut status_badge = row()
+            .px(10.0)
+            .py(4.0)
+            .align_center()
+            .gap(7.0)
+            .bg(Rgba8::rgba(9, 10, 12, 184))
+            .children([
+                square(5.0, tokens.sig_vivid),
+                text(status_label, FontRole::Mono, 9.5, Rgba8::rgb(242, 244, 248)),
+            ]);
+        if multi_players {
+            status_badge = status_badge
+                .hover_bg(Rgba8::rgba(28, 32, 42, 224))
+                .id(WidgetId::Custom("media:next-player".into()));
+        }
+
         let sleeve_side = logical_w;
         let mut sleeve = col()
             .w(sleeve_side)
@@ -461,16 +573,7 @@ impl MediaController {
             .px(18.0)
             .py(16.0)
             .children([row().full_w().align_center().justify_between().children([
-                row()
-                    .px(10.0)
-                    .py(4.0)
-                    .align_center()
-                    .gap(7.0)
-                    .bg(Rgba8::rgba(9, 10, 12, 184))
-                    .children([
-                        square(5.0, tokens.sig_vivid),
-                        text(status_label, FontRole::Mono, 9.5, Rgba8::rgb(242, 244, 248)),
-                    ]),
+                status_badge,
                 row()
                     .p(4.0)
                     .align_center()
@@ -540,11 +643,35 @@ impl MediaController {
             &media.album
         };
 
-        let meta_col = col().full_w().gap(3.0).clip().children([
-            text(truncate(title, 28), FontRole::SansLight, 26.0, tokens.text_primary),
-            text(truncate(artist, 42), FontRole::SansMedium, 13.0, tokens.text_secondary),
-            text(truncate(album, 46), FontRole::SansRegular, 11.0, tokens.text_muted),
-        ]);
+        // Cap metadata inside flex-grow region with explicit clipping so 2-line Latin/CJK titles
+        // never push the bottom transport row outside the surface bounds.
+        let meta_col = col()
+            .full_w()
+            .grow(1.0)
+            .min_h(0.0)
+            .gap(3.0)
+            .clip()
+            .children([
+                text_lh(
+                    truncate_display_width(title, 36.0),
+                    FontRole::SansLight,
+                    21.0,
+                    26.0,
+                    tokens.text_primary,
+                ),
+                text(
+                    truncate_display_width(artist, 40.0),
+                    FontRole::SansMedium,
+                    12.5,
+                    tokens.text_secondary,
+                ),
+                text(
+                    truncate_display_width(album, 44.0),
+                    FontRole::SansRegular,
+                    10.5,
+                    tokens.text_muted,
+                ),
+            ]);
 
         // 3. Layer 1: Edge-Snapped 100%-Width 32-Band FFT Visualizer + Gravity Peak Caps
         let playing = media.status == PlaybackStatus::Playing;
@@ -611,12 +738,14 @@ impl MediaController {
             },
         ))
         .full_w()
-        .h(32.0);
+        .h(28.0)
+        .shrink(0.0);
 
         // 4. Layer 2: Dedicated Clean Linear MPRIS2 Seekbar
+        let eff_pos_us = self.effective_position_us(media, now);
         let seek_frac = self.local_seek_override.unwrap_or_else(|| {
             if media.length_us > 0 {
-                (media.position_us as f64 / media.length_us as f64).clamp(0.0, 1.0) as f32
+                (eff_pos_us as f64 / media.length_us as f64).clamp(0.0, 1.0) as f32
             } else {
                 0.0
             }
@@ -722,34 +851,56 @@ impl MediaController {
                         14.0,
                         if self.shuffle { tokens.sig_vivid } else { tokens.text_muted },
                     )),
-                row()
-                    .w(30.0)
-                    .h(30.0)
-                    .align_center()
-                    .justify_center()
-                    .bg(if self.repeat { tint } else { Rgba8::rgba(0, 0, 0, 0) })
-                    .hover_bg(elev_sub)
-                    .id(WidgetId::MediaOption(1))
-                    .child(svg_icon(
-                        "mp-rep",
-                        ICON_REPEAT_SVG,
-                        14.0,
-                        if self.repeat { tokens.sig_vivid } else { tokens.text_muted },
-                    )),
+                {
+                    let loop_active = self.loop_status != LoopStatus::None;
+                    let loop_col = if loop_active {
+                        tokens.sig_vivid
+                    } else {
+                        tokens.text_muted
+                    };
+                    let mut rep_btn = row()
+                        .w(if self.loop_status == LoopStatus::Track {
+                            36.0
+                        } else {
+                            30.0
+                        })
+                        .h(30.0)
+                        .align_center()
+                        .justify_center()
+                        .gap(2.0)
+                        .bg(if loop_active {
+                            tint
+                        } else {
+                            Rgba8::rgba(0, 0, 0, 0)
+                        })
+                        .hover_bg(elev_sub)
+                        .id(WidgetId::MediaOption(1))
+                        .child(svg_icon("mp-rep", ICON_REPEAT_SVG, 14.0, loop_col));
+                    if self.loop_status == LoopStatus::Track {
+                        rep_btn = rep_btn.child(text("1", FontRole::Mono, 9.5, tokens.sig_vivid));
+                    }
+                    rep_btn
+                },
             ]),
         ]);
 
         let body = col()
             .full_w()
             .grow(1.0)
-            .px(24.0)
-            .py(16.0)
-            .gap(10.0)
+            .min_h(0.0)
+            .px(22.0)
+            .pt(14.0)
+            .pb(16.0)
+            .gap(8.0)
             .children([
                 meta_col,
                 fft_viz,
-                col().full_w().gap(4.0).children([seekbar, time_row]),
-                trans,
+                col()
+                    .full_w()
+                    .gap(3.0)
+                    .shrink(0.0)
+                    .children([seekbar, time_row]),
+                trans.shrink(0.0),
             ]);
 
         apply_surface_chrome(
@@ -777,12 +928,173 @@ fn fmt_mm_ss(total_secs: u64) -> String {
     format!("{:02}:{:02}", total_secs / 60, total_secs % 60)
 }
 
-fn truncate(s: &str, max_chars: usize) -> String {
-    let mut chars = s.chars();
-    let head: String = chars.by_ref().take(max_chars).collect();
-    if chars.next().is_some() {
-        format!("{head}…")
-    } else {
-        head
+fn truncate_display_width(s: &str, max_units: f32) -> String {
+    let mut used = 0.0_f32;
+    let mut out = String::new();
+    for ch in s.chars() {
+        let w = if is_wide_glyph(ch) {
+            1.75
+        } else if ch.is_whitespace() {
+            0.55
+        } else if matches!(ch, 'i' | 'l' | 'I' | '!' | '|' | '.' | ',' | ':' | ';') {
+            0.5
+        } else {
+            1.0
+        };
+        if used + w > max_units {
+            out = out.trim_end().to_string();
+            out.push('…');
+            return out;
+        }
+        used += w;
+        out.push(ch);
+    }
+    out
+}
+
+fn is_wide_glyph(ch: char) -> bool {
+    let c = ch as u32;
+    matches!(
+        c,
+        0x1100..=0x115F
+            | 0x2E80..=0x303E
+            | 0x3040..=0x33FF
+            | 0x3400..=0x4DBF
+            | 0x4E00..=0x9FFF
+            | 0xAC00..=0xD7A3
+            | 0xF900..=0xFAFF
+            | 0xFE10..=0xFE6F
+            | 0xFF00..=0xFF60
+            | 0xFFE0..=0xFFE6
+            | 0x1F300..=0x1FAFF
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn long_two_line_title_never_clips_bottom_transport_row() {
+        let mut cfg = SigvConfig::default();
+        cfg.theme.material = Material::Matte;
+        let tokens = sigv_chroma::static_preset(sigv_chroma::ChromaScheme::Obsidian)
+            .for_polarity(sigv_chroma::ChromaPolarity::Dark)
+            .clone();
+        let now = Instant::now();
+        let settled = now + std::time::Duration::from_millis(300);
+        let motion = MotionSpec::default();
+        let mut ctrl = MediaController::default();
+        ctrl.open(motion, now);
+        let mut media_en = MediaSnapshot {
+            player: "org.mpris.MediaPlayer2.firefox".into(),
+            player_label: "Firefox".into(),
+            status: PlaybackStatus::Paused,
+            title: "How I Invented the Obama Algorithm".into(),
+            artist: "Spu7Nix".into(),
+            album: String::new(),
+            art_url: None,
+            length_us: 1_025_000_000,
+            position_us: 1_000_000,
+            ..Default::default()
+        };
+        ctrl.tick(&media_en, motion, settled);
+
+        let mut engine = sigv_render::atlas::TextAndAtlasEngine::new();
+        let el_en = ctrl.build_element(
+            &cfg,
+            &tokens,
+            &media_en,
+            MEDIA_W as f32,
+            MEDIA_H as f32,
+            settled,
+        );
+        let scene = sigv_render::layout::compute_scene(
+            el_en,
+            Some(MEDIA_W as f32),
+            Some(MEDIA_H as f32),
+            1.25,
+            None,
+            &mut engine,
+        );
+        let play_hit = scene
+            .hits
+            .iter()
+            .find(|h| h.id == WidgetId::MediaTransport(1))
+            .expect("play button hit rect");
+        assert!(
+            play_hit.rect.y + play_hit.rect.h <= MEDIA_H as f32 - 8.0,
+            "play button clipped at bottom: {:?} vs MEDIA_H={MEDIA_H}",
+            play_hit.rect
+        );
+
+        media_en.title = "【自然環境音】海の波音・波打ち際のちゃぷちゃぷ優しい水の音".into();
+        media_en.artist = "Sound Art of Nature".into();
+        let el_jp = ctrl.build_element(
+            &cfg,
+            &tokens,
+            &media_en,
+            MEDIA_W as f32,
+            MEDIA_H as f32,
+            settled,
+        );
+        let scene_jp = sigv_render::layout::compute_scene(
+            el_jp,
+            Some(MEDIA_W as f32),
+            Some(MEDIA_H as f32),
+            1.25,
+            None,
+            &mut engine,
+        );
+        let play_hit_jp = scene_jp
+            .hits
+            .iter()
+            .find(|h| h.id == WidgetId::MediaTransport(1))
+            .expect("jp play button hit rect");
+        assert!(
+            play_hit_jp.rect.y + play_hit_jp.rect.h <= MEDIA_H as f32 - 8.0,
+            "jp play button clipped at bottom: {:?} vs MEDIA_H={MEDIA_H}",
+            play_hit_jp.rect
+        );
+
+        if let Ok(mut renderer) = sigv_render::snapshot::OffscreenRenderer::new() {
+            let mut m1 = media_en.clone();
+            m1.title = "How I Invented the Obama Algorithm".into();
+            m1.artist = "Spu7Nix".into();
+            m1.players = vec![
+                sigv_sys::MprisPlayerInfo {
+                    bus_name: "org.mpris.MediaPlayer2.firefox".into(),
+                    label: "Firefox".into(),
+                    status: PlaybackStatus::Paused,
+                },
+                sigv_sys::MprisPlayerInfo {
+                    bus_name: "org.mpris.MediaPlayer2.spotify".into(),
+                    label: "Spotify".into(),
+                    status: PlaybackStatus::Paused,
+                },
+            ];
+            let c1 = ctrl.build_element(&cfg, &tokens, &m1, MEDIA_W as f32, MEDIA_H as f32, settled);
+            ctrl.loop_status = LoopStatus::Track;
+            ctrl.shuffle = true;
+            let c2 = ctrl.build_element(&cfg, &tokens, &media_en, MEDIA_W as f32, MEDIA_H as f32, settled);
+            let sheet = row()
+                .w(836.0)
+                .h(MEDIA_H as f32 + 40.0)
+                .p(20.0)
+                .gap(20.0)
+                .children([c1, c2]);
+            let out = std::path::PathBuf::from("/tmp/sigv-media-long-title-check.png");
+            renderer
+                .render_element_to_png(
+                    sheet,
+                    836,
+                    MEDIA_H + 40,
+                    1.25,
+                    Rgba8::rgb(12, 14, 18),
+                    sigv_render::layout::SceneInteraction::default(),
+                    &out,
+                )
+                .expect("render media long-title png");
+        }
     }
 }

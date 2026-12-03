@@ -23,12 +23,132 @@ use sigv_render::wayland::{
     CurtainEdge, LogicalMotionTransform, OverlayAnchor, OverlayLayer, OverlaySpec,
 };
 use sigv_render::{LogicalRect, PhysicalRect, SurfaceId, snap_hairline_px};
-use sigv_sys::SystemSnapshot;
 use sigv_sys::proc_metrics::CpuMemSampler;
+use sigv_sys::{PowerProfile, SystemPowerAction, SystemSnapshot};
 
 const CTRL_W: u32 = 396;
-const CTRL_H: u32 = 496;
+const HERO_ROW_H: u32 = 74;
+const TOGGLE_ROW_H: u32 = 58;
+const GRID_UNITS_PER_ROW: u8 = 4;
 const SAMPLE_INTERVAL_MS: u64 = 1000;
+const POWER_CONFIRM_SECS: u64 = 5;
+
+const ICON_MIC_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="#ffffff" stroke-width="1.5" stroke-linecap="square" stroke-linejoin="miter">
+  <rect x="6" y="2" width="4" height="7"/>
+  <path d="M3.5 7.5 V9 A4.5 4.5 0 0 0 12.5 9 V7.5"/>
+  <line x1="8" y1="13.5" x2="8" y2="15"/>
+</svg>"##;
+
+const ICON_MIC_MUTE_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="#ffffff" stroke-width="1.5" stroke-linecap="square" stroke-linejoin="miter">
+  <rect x="6" y="2" width="4" height="7"/>
+  <line x1="2.5" y1="2.5" x2="13.5" y2="13.5"/>
+  <line x1="8" y1="13.5" x2="8" y2="15"/>
+</svg>"##;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TileKind {
+    Wifi,
+    Bluetooth,
+    Dnd,
+    Theme,
+    Material,
+    PowerProfile,
+    MicMute,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TileSpec {
+    kind: TileKind,
+    span: u8, // 1 = 1x1 toggle, 2 = 2x1 hero
+}
+
+fn parse_tile_spec(raw: &str) -> Option<TileSpec> {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let (id_part, span_part) = match trimmed.split_once(':') {
+        Some((id, sp)) => (id.trim(), sp.trim().parse::<u8>().ok()),
+        None => (trimmed.as_str(), None),
+    };
+    let (kind, default_span) = match id_part {
+        "wifi" => (TileKind::Wifi, 2),
+        "bluetooth" | "bt" => (TileKind::Bluetooth, 2),
+        "dnd" => (TileKind::Dnd, 1),
+        "theme" | "polarity" => (TileKind::Theme, 1),
+        "material" | "blur" => (TileKind::Material, 1),
+        "power_profile" | "power" | "perf" => (TileKind::PowerProfile, 1),
+        "mic_mute" | "mic" => (TileKind::MicMute, 1),
+        _ => return None,
+    };
+    let span = span_part.unwrap_or(default_span).clamp(1, 2);
+    Some(TileSpec { kind, span })
+}
+
+/// Pack ordered tiles greedily into 4-unit rows (`2x1` Hero + `1x1` Toggle can freely mix on any row).
+fn pack_tile_rows(raw_tiles: &[String]) -> Vec<Vec<TileSpec>> {
+    let mut specs: Vec<TileSpec> = raw_tiles
+        .iter()
+        .filter_map(|s| parse_tile_spec(s))
+        .take(16)
+        .collect();
+    if specs.is_empty() {
+        specs = vec![
+            TileSpec { kind: TileKind::Wifi, span: 2 },
+            TileSpec { kind: TileKind::Bluetooth, span: 2 },
+            TileSpec { kind: TileKind::Dnd, span: 1 },
+            TileSpec { kind: TileKind::Theme, span: 1 },
+            TileSpec { kind: TileKind::Material, span: 1 },
+            TileSpec { kind: TileKind::PowerProfile, span: 1 },
+        ];
+    }
+
+    let mut rows: Vec<Vec<TileSpec>> = Vec::new();
+    let mut cur: Vec<TileSpec> = Vec::new();
+    let mut used: u8 = 0;
+
+    for tile in specs {
+        if used + tile.span > GRID_UNITS_PER_ROW && !cur.is_empty() {
+            rows.push(cur);
+            cur = Vec::new();
+            used = 0;
+        }
+        used += tile.span;
+        cur.push(tile);
+    }
+    if !cur.is_empty() {
+        rows.push(cur);
+    }
+    rows
+}
+
+fn row_height_px(row_tiles: &[TileSpec]) -> u32 {
+    if row_tiles.iter().any(|t| t.span >= 2) {
+        HERO_ROW_H
+    } else {
+        TOGGLE_ROW_H
+    }
+}
+
+fn resolve_sliders(raw: &[String]) -> Vec<&'static str> {
+    let mut out = Vec::new();
+    for s in raw {
+        let key = match s.trim().to_ascii_lowercase().as_str() {
+            "volume" | "output" => "volume",
+            "mic" | "input" => "mic",
+            "brightness" | "display" => "brightness",
+            _ => continue,
+        };
+        if !out.contains(&key) {
+            out.push(key);
+        }
+    }
+    if out.is_empty() {
+        out.push("volume");
+        out.push("brightness");
+    }
+    out
+}
 
 const ICON_WIFI_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="#ffffff" stroke-width="1.5" stroke-linecap="square" stroke-linejoin="miter">
   <path d="M2 6.5 L8 2.5 L14 6.5"/>
@@ -115,10 +235,13 @@ pub struct ControlController {
     phase_started: Instant,
     sampler: CpuMemSampler,
     last_sampled: Instant,
+    armed_power: Option<(SystemPowerAction, Instant)>,
     pub dnd_enabled: bool,
     pub performance_mode: bool,
     pub volume_pct: u32,
     pub muted: bool,
+    pub mic_pct: u32,
+    pub mic_muted: bool,
     pub brightness_pct: u32,
 }
 
@@ -126,16 +249,20 @@ impl Default for ControlController {
     fn default() -> Self {
         let now = Instant::now();
         let (vol, muted) = sigv_sys::audio::read_audio_volume().unwrap_or((68, false));
+        let (mic, mic_muted) = sigv_sys::audio::read_mic_volume().unwrap_or((80, false));
         let bri = sigv_sys::audio::read_backlight_pct().unwrap_or(76);
         Self {
             phase: PanelPhase::Closed,
             phase_started: now,
             sampler: CpuMemSampler::default(),
             last_sampled: now,
+            armed_power: None,
             dnd_enabled: false,
             performance_mode: false,
             volume_pct: vol.min(100),
             muted,
+            mic_pct: mic.min(100),
+            mic_muted,
             brightness_pct: bri.min(100),
         }
     }
@@ -170,6 +297,7 @@ impl ControlController {
     }
 
     pub fn close(&mut self, motion: MotionSpec, now: Instant) {
+        self.armed_power = None;
         if self.phase == PanelPhase::Closed {
             return;
         }
@@ -179,6 +307,18 @@ impl ControlController {
             PanelPhase::Exiting
         };
         self.phase_started = now;
+    }
+
+    pub fn arm_power(&mut self, action: SystemPowerAction, now: Instant) {
+        self.armed_power = Some((action, now));
+    }
+
+    pub fn cancel_power(&mut self) -> bool {
+        self.armed_power.take().is_some()
+    }
+
+    pub fn confirm_power(&mut self) -> Option<SystemPowerAction> {
+        self.armed_power.take().map(|(a, _)| a)
     }
 
     pub fn is_animating(&self, motion: MotionSpec, now: Instant) -> bool {
@@ -213,6 +353,13 @@ impl ControlController {
                 }
             }
             PanelPhase::Open => {
+                if let Some((_, armed_at)) = self.armed_power
+                    && now.saturating_duration_since(armed_at)
+                        >= Duration::from_secs(POWER_CONFIRM_SECS)
+                {
+                    self.armed_power = None;
+                    changed = true;
+                }
                 if now.saturating_duration_since(self.last_sampled)
                     >= Duration::from_millis(SAMPLE_INTERVAL_MS)
                 {
@@ -249,6 +396,20 @@ impl ControlController {
             return None;
         }
         Some(self.telemetry_deadline_ms(now))
+    }
+
+    /// Compute dynamic panel height from packed 4-unit tile rows, sliders, and power confirm state.
+    /// Anchored to the bottom bar so extra rows grow cleanly upward.
+    pub fn computed_height(&self, config: &SigvConfig) -> u32 {
+        let rows = pack_tile_rows(&config.controls.tiles);
+        let tiles_h: u32 = rows.iter().map(|r| row_height_px(r)).sum::<u32>()
+            + (rows.len().saturating_sub(1) as u32) * 6;
+        let sliders = resolve_sliders(&config.controls.sliders);
+        let sliders_h: u32 = (sliders.len() as u32) * 42
+            + (sliders.len().saturating_sub(1) as u32) * 6;
+        let confirm_h: u32 = if self.armed_power.is_some() { 40 } else { 0 };
+        // Header (36) + top padding & section gaps (56) + telemetry perf_zone (134) + footer (42) = 268
+        (268 + tiles_h + sliders_h + confirm_h).clamp(380, 740)
     }
 
     pub fn overlay_spec(
@@ -310,13 +471,14 @@ impl ControlController {
         };
 
         let rem = 1.0 - progress;
+        let height = self.computed_height(config);
         Some(OverlaySpec {
             id: SurfaceId::Control,
             layer: OverlayLayer::Overlay,
             anchor,
             margin,
             width: CTRL_W,
-            height: CTRL_H,
+            height,
             keyboard_exclusive: false,
             blur_enabled: config.theme.material == Material::Blur,
             blur_rects: Vec::new(),
@@ -408,7 +570,7 @@ impl ControlController {
                         .align_center()
                         .justify_center()
                         .hover_bg(elev_sub)
-                        .id(WidgetId::ControlPower(2))
+                        .id(WidgetId::ControlPower(1))
                         .child(svg_icon("ctrl-reload", ICON_RELOAD_SVG, 13.5, tokens.text_muted)),
                     row()
                         .w(28.0)
@@ -416,115 +578,104 @@ impl ControlController {
                         .align_center()
                         .justify_center()
                         .hover_bg(ttint)
-                        .id(WidgetId::ControlPower(1))
+                        .id(WidgetId::ControlPower(2))
                         .child(svg_icon("ctrl-pwr", ICON_POWER_SVG, 13.5, tokens.sig_tertiary)),
                 ]),
             ]),
         ]);
 
-        // 2. C2 Bento Top Row: 1.56fr Wi-Fi Hero + 1fr Bluetooth
+        // 2. Upward-Growing 4-Unit Architectural Tile Grid (`2x1` Hero + `1x1` Toggle, arbitrary mixing)
         let wifi_on = sys.network.wifi_enabled;
-        let wifi_v = tokens.sig_vivid;
-        let wifi_bars = canvas(Arc::new(
-            move |rect: LogicalRect, scale: f32, cmds: &mut Vec<PaintCmd>| {
-                let phys = rect.snap_physical(scale);
-                let bw = snap_hairline_px(2.5, scale);
-                let gap = snap_hairline_px(2.0, scale);
-                for (i, h_frac) in [0.35_f32, 0.55, 0.78, 1.0].iter().enumerate() {
-                    let bh = ((phys.h as f32) * h_frac).round().max(2.0) as i32;
-                    let bx = phys.x + (i as i32) * (bw + gap);
-                    cmds.push(PaintCmd::SolidQuad {
-                        rect: PhysicalRect {
-                            x: bx,
-                            y: phys.y + phys.h - bh,
-                            w: bw,
-                            h: bh,
-                        },
-                        color: if wifi_on { wifi_v } else { hair },
-                    });
-                }
-            },
-        ))
-        .w(20.0)
-        .h(12.0);
-
-        let wifi_tile = col()
-            .grow(1.56)
-            .h(76.0)
-            .p(12.0)
-            .justify_between()
-            .bg(if wifi_on { tint } else { elev_sub })
-            .hover_bg(if wifi_on { tint } else { zone_hi })
-            .id(WidgetId::ControlToggle(0))
-            .children([
-                row().full_w().align_center().justify_between().children([
-                    svg_icon(
-                        "ctrl-wifi",
-                        ICON_WIFI_SVG,
-                        16.0,
-                        if wifi_on { tokens.sig_vivid } else { tokens.text_muted },
-                    ),
-                    wifi_bars,
-                ]),
-                col().gap(1.0).children([
-                    text(
-                        "Wi-Fi",
-                        if wifi_on { FontRole::SansMedium } else { FontRole::SansRegular },
-                        13.0,
-                        if wifi_on { tokens.text_primary } else { tokens.text_secondary },
-                    ),
-                    text(
-                        &sys.network.label,
-                        FontRole::SansRegular,
-                        11.0,
-                        if wifi_on { tokens.text_secondary } else { tokens.text_muted },
-                    ),
-                ]),
-            ]);
-
         let bt_on = sys.bluetooth.powered;
-        let bt_tile = col()
-            .grow(1.0)
-            .h(76.0)
-            .p(12.0)
-            .justify_between()
-            .bg(if bt_on { tint } else { elev_sub })
-            .hover_bg(if bt_on { tint } else { zone_hi })
-            .id(WidgetId::ControlToggle(1))
-            .children([
-                row().full_w().align_center().justify_between().children([
-                    svg_icon(
-                        "ctrl-bt",
-                        ICON_BT_SVG,
-                        16.0,
-                        if bt_on { tokens.sig_vivid } else { tokens.text_muted },
-                    ),
-                    if bt_on {
-                        square(5.0, tokens.sig_vivid)
+        let pprof = sys.power_profile;
+        let perf_active = pprof != PowerProfile::Balanced;
+
+        let build_tile = |spec: TileSpec, row_h: f32| -> Element {
+            let (id, icon_k, svg, title, sub, short_lbl, on, alert) = match spec.kind {
+                TileKind::Wifi => (
+                    0_u8,
+                    "ctrl-wifi",
+                    ICON_WIFI_SVG,
+                    "Wi-Fi",
+                    sys.network.label.as_str(),
+                    "Wi-Fi",
+                    wifi_on,
+                    false,
+                ),
+                TileKind::Bluetooth => (
+                    1_u8,
+                    "ctrl-bt",
+                    ICON_BT_SVG,
+                    "Bluetooth",
+                    if bt_on { sys.bluetooth.alias.as_str() } else { "Off" },
+                    "BT",
+                    bt_on,
+                    false,
+                ),
+                TileKind::Dnd => (
+                    2_u8,
+                    "ctrl-dnd",
+                    ICON_DND_SVG,
+                    "Do Not Disturb",
+                    if self.dnd_enabled { "Silenced" } else { "Allow All" },
+                    "DND",
+                    self.dnd_enabled,
+                    self.dnd_enabled,
+                ),
+                TileKind::Theme => (
+                    3_u8,
+                    "ctrl-pol",
+                    ICON_THEME_SVG,
+                    "Polarity",
+                    if dark { "Dark Mode" } else { "Light Mode" },
+                    if dark { "Dark" } else { "Light" },
+                    !dark,
+                    false,
+                ),
+                TileKind::Material => (
+                    4_u8,
+                    "ctrl-mat",
+                    ICON_BLUR_SVG,
+                    "Surface",
+                    if config.theme.material == Material::Blur {
+                        "Frosted Blur"
                     } else {
-                        row().w(5.0).h(5.0)
+                        "Matte Solid"
                     },
-                ]),
-                col().gap(1.0).children([
-                    text(
-                        "Bluetooth",
-                        if bt_on { FontRole::SansMedium } else { FontRole::SansRegular },
-                        13.0,
-                        if bt_on { tokens.text_primary } else { tokens.text_secondary },
-                    ),
-                    text(
-                        if bt_on { sys.bluetooth.alias.as_str() } else { "Off" },
-                        FontRole::SansRegular,
-                        11.0,
-                        if bt_on { tokens.text_secondary } else { tokens.text_muted },
-                    ),
-                ]),
-            ]);
+                    if config.theme.material == Material::Blur {
+                        "Frosted"
+                    } else {
+                        "Matte"
+                    },
+                    config.theme.material == Material::Blur,
+                    false,
+                ),
+                TileKind::PowerProfile => (
+                    5_u8,
+                    "ctrl-perf",
+                    ICON_PERF_SVG,
+                    "Power Mode",
+                    pprof.short_label(),
+                    pprof.short_label(),
+                    perf_active,
+                    pprof == PowerProfile::Performance,
+                ),
+                TileKind::MicMute => (
+                    6_u8,
+                    if self.mic_muted { "ctrl-mic-m" } else { "ctrl-mic" },
+                    if self.mic_muted {
+                        ICON_MIC_MUTE_SVG
+                    } else {
+                        ICON_MIC_SVG
+                    },
+                    "Microphone",
+                    if self.mic_muted { "Muted" } else { "Live Input" },
+                    if self.mic_muted { "Muted" } else { "Mic" },
+                    self.mic_muted,
+                    self.mic_muted,
+                ),
+            };
 
-        let bento_top = row().full_w().gap(6.0).children([wifi_tile, bt_tile]);
-
-        // 3. 4-Column Quick Toggles (DND, Dark/Light, Frosted/Matte, Perf)
-        let mk_sq = |id: u8, icon_k: &str, svg: &'static str, lbl: &str, on: bool, alert: bool| {
             let bg = if alert {
                 ttint
             } else if on {
@@ -539,66 +690,131 @@ impl ControlController {
             } else {
                 tokens.text_muted
             };
-            col()
-                .grow(1.0)
-                .h(58.0)
-                .p(8.0)
-                .align_center()
-                .justify_center()
-                .gap(5.0)
-                .bg(bg)
-                .hover_bg(if on || alert { bg } else { zone_hi })
-                .id(WidgetId::ControlToggle(id))
-                .children([
-                    svg_icon(icon_k, svg, 15.0, accent),
-                    text(
-                        lbl,
-                        if on || alert { FontRole::SansMedium } else { FontRole::SansRegular },
-                        10.5,
-                        if alert {
-                            tokens.sig_tertiary
-                        } else if on {
-                            tokens.text_primary
-                        } else {
-                            tokens.text_secondary
+
+            if spec.span >= 2 {
+                // 2x1 Hero Tile
+                let badge: Element = if spec.kind == TileKind::Wifi {
+                    let wifi_v = tokens.sig_vivid;
+                    canvas(Arc::new(
+                        move |rect: LogicalRect, scale: f32, cmds: &mut Vec<PaintCmd>| {
+                            let phys = rect.snap_physical(scale);
+                            let bw = snap_hairline_px(2.5, scale);
+                            let gap = snap_hairline_px(2.0, scale);
+                            for (i, h_frac) in [0.35_f32, 0.55, 0.78, 1.0].iter().enumerate() {
+                                let bh = ((phys.h as f32) * h_frac).round().max(2.0) as i32;
+                                let bx = phys.x + (i as i32) * (bw + gap);
+                                cmds.push(PaintCmd::SolidQuad {
+                                    rect: PhysicalRect {
+                                        x: bx,
+                                        y: phys.y + phys.h - bh,
+                                        w: bw,
+                                        h: bh,
+                                    },
+                                    color: if wifi_on { wifi_v } else { hair },
+                                });
+                            }
                         },
-                    ),
-                ])
+                    ))
+                    .w(20.0)
+                    .h(12.0)
+                } else if on || alert {
+                    square(5.0, accent)
+                } else {
+                    row().w(5.0).h(5.0)
+                };
+
+                col()
+                    .grow(2.0)
+                    .basis(0.0)
+                    .min_w(0.0)
+                    .h(row_h)
+                    .p(12.0)
+                    .justify_between()
+                    .bg(bg)
+                    .hover_bg(if on || alert { bg } else { zone_hi })
+                    .id(WidgetId::ControlToggle(id))
+                    .children([
+                        row().full_w().align_center().justify_between().children([
+                            svg_icon(icon_k, svg, 16.0, accent),
+                            badge,
+                        ]),
+                        col().gap(1.0).clip().children([
+                            text(
+                                title,
+                                if on || alert {
+                                    FontRole::SansMedium
+                                } else {
+                                    FontRole::SansRegular
+                                },
+                                13.0,
+                                if alert {
+                                    tokens.sig_tertiary
+                                } else if on {
+                                    tokens.text_primary
+                                } else {
+                                    tokens.text_secondary
+                                },
+                            ),
+                            text(
+                                sub,
+                                FontRole::SansRegular,
+                                11.0,
+                                if on {
+                                    tokens.text_secondary
+                                } else {
+                                    tokens.text_muted
+                                },
+                            ),
+                        ]),
+                    ])
+            } else {
+                // 1x1 Toggle Tile (stretches vertically if paired on the same row as a 2x1 Hero)
+                col()
+                    .grow(1.0)
+                    .basis(0.0)
+                    .min_w(0.0)
+                    .h(row_h)
+                    .p(8.0)
+                    .align_center()
+                    .justify_center()
+                    .gap(5.0)
+                    .bg(bg)
+                    .hover_bg(if on || alert { bg } else { zone_hi })
+                    .id(WidgetId::ControlToggle(id))
+                    .children([
+                        svg_icon(icon_k, svg, 15.0, accent),
+                        text(
+                            short_lbl,
+                            if on || alert {
+                                FontRole::SansMedium
+                            } else {
+                                FontRole::SansRegular
+                            },
+                            10.5,
+                            if alert {
+                                tokens.sig_tertiary
+                            } else if on {
+                                tokens.text_primary
+                            } else {
+                                tokens.text_secondary
+                            },
+                        ),
+                    ])
+            }
         };
 
-        let bento_row4 = row().full_w().gap(6.0).children([
-            mk_sq(2, "ctrl-dnd", ICON_DND_SVG, "DND", self.dnd_enabled, self.dnd_enabled),
-            mk_sq(
-                3,
-                "ctrl-pol",
-                ICON_THEME_SVG,
-                if dark { "Dark" } else { "Light" },
-                !dark,
-                false,
-            ),
-            mk_sq(
-                4,
-                "ctrl-mat",
-                ICON_BLUR_SVG,
-                if config.theme.material == Material::Blur {
-                    "Frosted"
-                } else {
-                    "Matte"
-                },
-                config.theme.material == Material::Blur,
-                false,
-            ),
-            mk_sq(
-                5,
-                "ctrl-perf",
-                ICON_PERF_SVG,
-                if self.performance_mode { "Perf" } else { "Auto" },
-                self.performance_mode,
-                false,
-            ),
-        ]);
+        let packed_rows = pack_tile_rows(&config.controls.tiles);
+        let mut tiles_grid = col().full_w().gap(6.0);
+        for row_specs in packed_rows {
+            let rh = row_height_px(&row_specs) as f32;
+            let mut row_el = row().full_w().gap(6.0);
+            for spec in row_specs {
+                row_el = row_el.child(build_tile(spec, rh));
+            }
+            tiles_grid = tiles_grid.child(row_el);
+        }
 
-        // 4. Dual Full-Bleed 42px Recessed Draggable Meter Faders (1:1 Stage 2 `.mf`)
+        // 3. Configurable Full-Bleed 42px Recessed Meter Faders (`volume`, optional `mic`, `brightness`)
         let vol_over = !self.muted && self.volume_pct > config.controls.overdrive_threshold_pct;
         let vol_blade = if self.muted || vol_over {
             tokens.sig_tertiary
@@ -615,66 +831,153 @@ impl ControlController {
         } else {
             (self.volume_pct as f32 / 100.0).clamp(0.0, 1.0)
         };
-        let vol_fader = build_full_bleed_fader(
-            WidgetId::ControlSlider(0),
-            Some(WidgetId::ControlMuteToggle),
-            if self.muted { "ctrl-mute" } else { "ctrl-vol" },
-            if self.muted { ICON_MUTE_SVG } else { ICON_VOL_SVG },
-            if self.muted {
-                "Muted"
-            } else if vol_over {
-                "Overdrive"
-            } else {
-                "Output"
-            },
-            if self.muted {
-                "MUTE".into()
-            } else {
-                format!("{}%", self.volume_pct)
-            },
-            vol_frac,
-            self.muted,
-            vol_blade,
-            vol_fill,
-            if self.muted { ttint } else { zone_deep },
-            hair,
-            if self.muted || vol_over {
-                tokens.sig_tertiary
-            } else {
-                tokens.text_primary
-            },
-            tokens.text_secondary,
-        );
 
-        let bri_frac = (self.brightness_pct as f32 / 100.0).clamp(0.0, 1.0);
-        let bri_fader = build_full_bleed_fader(
-            WidgetId::ControlSlider(1),
-            None,
-            "ctrl-bri",
-            ICON_BRI_SVG,
-            "Display",
-            format!("{}%", self.brightness_pct),
-            bri_frac,
-            false,
-            tokens.sig_secondary,
-            tokens.sig_secondary.with_alpha_f32(if dark { 0.22 } else { 0.16 }),
-            zone_deep,
-            hair,
-            tokens.text_primary,
-            tokens.text_secondary,
-        );
+        let mut sliders_col = col().full_w().gap(6.0);
+        for slider_key in resolve_sliders(&config.controls.sliders) {
+            let fader = match slider_key {
+                "mic" => {
+                    let mic_blade = if self.mic_muted {
+                        tokens.sig_tertiary
+                    } else {
+                        tokens.sig_vivid
+                    };
+                    let mic_fill = if self.mic_muted {
+                        ttint
+                    } else {
+                        tokens.sig_vivid.with_alpha_f32(if dark { 0.20 } else { 0.16 })
+                    };
+                    let mic_frac = if self.mic_muted {
+                        0.0
+                    } else {
+                        (self.mic_pct as f32 / 100.0).clamp(0.0, 1.0)
+                    };
+                    build_full_bleed_fader(
+                        WidgetId::ControlSlider(2),
+                        Some(WidgetId::Custom("ctrl:mic-mute".into())),
+                        if self.mic_muted {
+                            "ctrl-mic-mute"
+                        } else {
+                            "ctrl-mic"
+                        },
+                        if self.mic_muted {
+                            ICON_MIC_MUTE_SVG
+                        } else {
+                            ICON_MIC_SVG
+                        },
+                        if self.mic_muted { "Mic Muted" } else { "Input" },
+                        if self.mic_muted {
+                            "MUTE".into()
+                        } else {
+                            format!("{}%", self.mic_pct)
+                        },
+                        mic_frac,
+                        self.mic_muted,
+                        mic_blade,
+                        mic_fill,
+                        if self.mic_muted { ttint } else { zone_deep },
+                        hair,
+                        if self.mic_muted {
+                            tokens.sig_tertiary
+                        } else {
+                            tokens.text_primary
+                        },
+                        tokens.text_secondary,
+                    )
+                }
+                "brightness" => {
+                    let bri_frac = (self.brightness_pct as f32 / 100.0).clamp(0.0, 1.0);
+                    build_full_bleed_fader(
+                        WidgetId::ControlSlider(1),
+                        None,
+                        "ctrl-bri",
+                        ICON_BRI_SVG,
+                        "Display",
+                        format!("{}%", self.brightness_pct),
+                        bri_frac,
+                        false,
+                        tokens.sig_secondary,
+                        tokens.sig_secondary.with_alpha_f32(if dark { 0.22 } else { 0.16 }),
+                        zone_deep,
+                        hair,
+                        tokens.text_primary,
+                        tokens.text_secondary,
+                    )
+                }
+                _ => build_full_bleed_fader(
+                    WidgetId::ControlSlider(0),
+                    Some(WidgetId::ControlMuteToggle),
+                    if self.muted { "ctrl-mute" } else { "ctrl-vol" },
+                    if self.muted { ICON_MUTE_SVG } else { ICON_VOL_SVG },
+                    if self.muted {
+                        "Muted"
+                    } else if vol_over {
+                        "Overdrive"
+                    } else {
+                        "Output"
+                    },
+                    if self.muted {
+                        "MUTE".into()
+                    } else {
+                        format!("{}%", self.volume_pct)
+                    },
+                    vol_frac,
+                    self.muted,
+                    vol_blade,
+                    vol_fill,
+                    if self.muted { ttint } else { zone_deep },
+                    hair,
+                    if self.muted || vol_over {
+                        tokens.sig_tertiary
+                    } else {
+                        tokens.text_primary
+                    },
+                    tokens.text_secondary,
+                ),
+            };
+            sliders_col = sliders_col.child(fader);
+        }
 
-        let top_zone = col()
+        let mut top_zone = col()
             .full_w()
             .px(22.0)
             .py(18.0)
             .gap(10.0)
-            .children([
-                header,
-                bento_top,
-                bento_row4,
-                col().full_w().gap(6.0).children([vol_fader, bri_fader]),
-            ]);
+            .child(header);
+        if let Some((action, _)) = self.armed_power {
+            let prompt = match action {
+                SystemPowerAction::Reboot => "CONFIRM REBOOT?",
+                SystemPowerAction::PowerOff => "CONFIRM POWER OFF?",
+            };
+            let confirm_bar = row()
+                .full_w()
+                .h(30.0)
+                .px(10.0)
+                .align_center()
+                .justify_between()
+                .bg(ttint)
+                .border_all(1.0, tokens.sig_tertiary)
+                .children([
+                    text(prompt, FontRole::Mono, 10.0, tokens.sig_tertiary),
+                    row().align_center().gap(6.0).children([
+                        row()
+                            .h(22.0)
+                            .px(8.0)
+                            .align_center()
+                            .hover_bg(elev_sub)
+                            .id(WidgetId::Custom("ctrl:power-cancel".into()))
+                            .child(text("CANCEL", FontRole::Mono, 9.5, tokens.text_secondary)),
+                        row()
+                            .h(22.0)
+                            .px(8.0)
+                            .align_center()
+                            .bg(tokens.sig_tertiary)
+                            .id(WidgetId::Custom("ctrl:power-confirm".into()))
+                            .child(text("CONFIRM", FontRole::Mono, 9.5, tokens.on_vivid)),
+                    ]),
+                ]);
+            top_zone = top_zone.child(confirm_bar);
+        }
+        top_zone = top_zone.children([tiles_grid, sliders_col]);
 
         // 5. Zero-Poll Performance Monitor (Full-Panel 16x16 Graticule + Live CPU & MEM)
         let tel = self.sampler.snapshot().clone();
@@ -1012,4 +1315,88 @@ fn build_full_bleed_fader(
                 head_col,
             ),
         ])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn renders_editable_tiles_and_power_confirm_guard_png() {
+        let now = Instant::now();
+        let settled = now + Duration::from_millis(300);
+        let motion = MotionSpec::default();
+        let tokens = sigv_chroma::static_preset(sigv_chroma::ChromaScheme::Obsidian)
+            .for_polarity(sigv_chroma::ChromaPolarity::Dark)
+            .clone();
+
+        let mut sys = SystemSnapshot::default();
+        sys.network.label = "HomeFiber-5G".into();
+        sys.bluetooth.alias = "WH-1000XM5".into();
+        sys.power_profile = PowerProfile::Performance;
+
+        let mut ctrl = ControlController::default();
+        ctrl.open(motion, now);
+        ctrl.tick(motion, settled);
+
+        // Armed PowerOff state grows height cleanly and confirms once
+        let base_h = ctrl.computed_height(&SigvConfig::default());
+        assert_eq!(base_h, 496);
+        ctrl.arm_power(SystemPowerAction::PowerOff, settled);
+        let armed_spec = ctrl
+            .overlay_spec(&SigvConfig::default(), motion, settled)
+            .expect("armed spec");
+        assert_eq!(armed_spec.height, base_h + 40);
+
+        let mut cfg_default = SigvConfig::default();
+        cfg_default.theme.material = Material::Matte;
+        let el_armed = ctrl.build_element(
+            &cfg_default,
+            &tokens,
+            &sys,
+            CTRL_W as f32,
+            armed_spec.height as f32,
+        );
+        assert_eq!(ctrl.confirm_power(), Some(SystemPowerAction::PowerOff));
+        assert_eq!(ctrl.confirm_power(), None);
+
+        // Upward-growing 3-row mixed 4-unit grid (2+1+1, 2+2, 1+1) + 3rd Mic fader
+        let mut cfg_custom = cfg_default.clone();
+        cfg_custom.controls.tiles = vec![
+            "wifi:2".into(),
+            "dnd:1".into(),
+            "theme:1".into(),
+            "bluetooth:2".into(),
+            "power_profile:2".into(),
+            "material:1".into(),
+            "mic_mute:1".into(),
+        ];
+        cfg_custom.controls.sliders = vec!["volume".into(), "mic".into(), "brightness".into()];
+        let grown_h = ctrl.computed_height(&cfg_custom);
+        assert!(grown_h > base_h + 100, "expected upward growth: {grown_h} vs {base_h}");
+        let el_custom =
+            ctrl.build_element(&cfg_custom, &tokens, &sys, CTRL_W as f32, grown_h as f32);
+
+        if let Ok(mut renderer) = sigv_render::snapshot::OffscreenRenderer::new() {
+            let canvas_h = grown_h.max(armed_spec.height) + 40;
+            let sheet = row()
+                .w(852.0)
+                .h(canvas_h as f32)
+                .p(20.0)
+                .gap(20.0)
+                .children([el_armed, el_custom]);
+            let out = std::path::PathBuf::from("/tmp/sigv-control-s1-check.png");
+            renderer
+                .render_element_to_png(
+                    sheet,
+                    852,
+                    canvas_h,
+                    1.25,
+                    Rgba8::rgb(12, 14, 18),
+                    sigv_render::layout::SceneInteraction::default(),
+                    &out,
+                )
+                .expect("render control s1 png");
+        }
+    }
 }

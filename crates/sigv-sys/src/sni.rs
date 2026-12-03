@@ -205,8 +205,12 @@ async fn hydrate_sni_item(session: &Connection, raw_id: String) -> TrayItem {
     let menu_path = map
         .get("Menu")
         .and_then(|v| v.try_clone().ok())
-        .and_then(|v| OwnedObjectPath::try_from(v).ok())
-        .map(|p| p.as_str().to_string())
+        .and_then(|v| {
+            OwnedObjectPath::try_from(v.try_clone().ok()?)
+                .map(|p| p.as_str().to_string())
+                .or_else(|_| String::try_from(v))
+                .ok()
+        })
         .filter(|p| !p.is_empty() && p != "/");
 
     TrayItem {

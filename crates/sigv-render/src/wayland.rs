@@ -318,6 +318,11 @@ pub enum ShellInteraction {
         surface: SurfaceId,
         widget: WidgetId,
     },
+    /// Sustained primary press (`>= 420ms` without dragging) on a control tile or meter fader.
+    LongPress {
+        surface: SurfaceId,
+        widget: WidgetId,
+    },
     Drag {
         surface: SurfaceId,
         widget: WidgetId,
@@ -565,6 +570,8 @@ struct HostState {
     bar_scene: Option<ComputedScene>,
     pointer_pos: (f32, f32),
     active_drag: Option<(SurfaceId, WidgetId, LogicalRect)>,
+    pending_long_press: Option<PendingLongPress>,
+    next_long_press_id: u64,
     bar_c3: Concept3Tracker,
     lock_c3: Concept3Tracker,
     last_applied_bar_blur: Option<Vec<(i32, i32, i32, i32)>>,
@@ -593,6 +600,23 @@ impl Drop for HostState {
             vp.destroy();
         }
     }
+}
+
+const LONG_PRESS_MS: u64 = 420;
+const LONG_PRESS_DRAG_PX: f32 = 6.0;
+
+struct PendingLongPress {
+    id: u64,
+    token: RegistrationToken,
+    surface: SurfaceId,
+    widget: WidgetId,
+    rect: LogicalRect,
+    press_pos: (f32, f32),
+    is_slider: bool,
+}
+
+fn supports_long_press(widget: &WidgetId) -> bool {
+    matches!(widget, WidgetId::ControlToggle(_) | WidgetId::ControlSlider(_))
 }
 
 /// Per-surface Zero-Idle state machine for `Concept 03 · Offset Wireframe Snap` (`LANGUAGE_V2.md §5`).
@@ -1979,6 +2003,8 @@ pub fn run_wayland_shell<A: ShellApp + 'static>(
         bar_scene: None,
         pointer_pos: (0.0, 0.0),
         active_drag: None,
+        pending_long_press: None,
+        next_long_press_id: 1,
         bar_c3: Concept3Tracker::default(),
         lock_c3: Concept3Tracker::default(),
         last_applied_bar_blur: None,
@@ -2557,6 +2583,39 @@ impl PointerHandler for HostState {
 
             match ev.kind {
                 PointerEventKind::Enter { .. } | PointerEventKind::Motion { .. } => {
+                    if let Some(lp) = &self.pending_long_press
+                        && lp.surface == sid
+                    {
+                        let dx = x - lp.press_pos.0;
+                        let dy = y - lp.press_pos.1;
+                        if (dx * dx + dy * dy).sqrt() >= LONG_PRESS_DRAG_PX
+                            && let Some(cancelled) = self.pending_long_press.take()
+                        {
+                            self.loop_handle.remove(cancelled.token);
+                            if cancelled.is_slider {
+                                let frac = ((x - cancelled.rect.x) / cancelled.rect.w.max(1.0))
+                                    .clamp(0.0, 1.0);
+                                self.active_drag = Some((
+                                    cancelled.surface.clone(),
+                                    cancelled.widget.clone(),
+                                    cancelled.rect,
+                                ));
+                                if self.app.on_interaction(ShellInteraction::Drag {
+                                    surface: cancelled.surface.clone(),
+                                    widget: cancelled.widget,
+                                    fraction_x: frac,
+                                }) {
+                                    self.dirty = true;
+                                    if let Some(ov) = self.overlays.get_mut(&cancelled.surface) {
+                                        ov.layout_dirty = true;
+                                        ov.paint_dirty = true;
+                                    }
+                                    needs_sync = true;
+                                }
+                                continue;
+                            }
+                        }
+                    }
                     if let Some((drag_sid, drag_wid, drag_rect)) = self.active_drag.clone()
                         && drag_sid == sid
                     {
@@ -2613,6 +2672,9 @@ impl PointerHandler for HostState {
                 }
                 PointerEventKind::Leave { .. } => {
                     self.active_drag = None;
+                    if let Some(cancelled) = self.pending_long_press.take() {
+                        self.loop_handle.remove(cancelled.token);
+                    }
                     let now = Instant::now();
                     let motion_scale = self.app.interaction_motion_scale();
                     let changed = if sid == SurfaceId::Bar {
@@ -2649,6 +2711,9 @@ impl PointerHandler for HostState {
                     }
                 }
                 PointerEventKind::Press { button: 0x110, .. } => {
+                    if let Some(prev) = self.pending_long_press.take() {
+                        self.loop_handle.remove(prev.token);
+                    }
                     if let Some((widget, rect)) = hit_for(self, &sid, &ev.surface, x, y) {
                         let now = Instant::now();
                         let motion_scale = self.app.interaction_motion_scale();
@@ -2658,7 +2723,52 @@ impl PointerHandler for HostState {
                                 | WidgetId::MediaSeek
                                 | WidgetId::WidgetMediaSeek
                         );
-                        if is_slider {
+                        if supports_long_press(&widget) {
+                            // Provide immediate Concept 03 tactile press feedback on tiles, while
+                            // deferring Click/Drag-tap until release (< 420ms) so holding 420ms
+                            // triggers LongPress without accidentally toggling Wi-Fi/BT or volume.
+                            if !is_slider {
+                                if let Some(ov) = self.overlays.get_mut(&sid) {
+                                    ov.c3.on_press(widget.clone(), now, motion_scale);
+                                    ov.layout_dirty = true;
+                                    ov.paint_dirty = true;
+                                }
+                                needs_sync = true;
+                            }
+                            let lp_id = self.next_long_press_id;
+                            self.next_long_press_id = self.next_long_press_id.wrapping_add(1);
+                            let qh_lp = qh.clone();
+                            if let Ok(token) = self.loop_handle.insert_source(
+                                Timer::from_duration(Duration::from_millis(LONG_PRESS_MS)),
+                                move |_, _, st| {
+                                    if let Some(lp) = st.pending_long_press.take()
+                                        && lp.id == lp_id
+                                    {
+                                        st.active_drag = None;
+                                        if st.app.on_interaction(ShellInteraction::LongPress {
+                                            surface: lp.surface,
+                                            widget: lp.widget,
+                                        }) {
+                                            st.dirty = true;
+                                            st.overlays_dirty = true;
+                                            st.lock_dirty = true;
+                                            st.sync_all_surfaces(&qh_lp, Instant::now());
+                                        }
+                                    }
+                                    TimeoutAction::Drop
+                                },
+                            ) {
+                                self.pending_long_press = Some(PendingLongPress {
+                                    id: lp_id,
+                                    token,
+                                    surface: sid,
+                                    widget,
+                                    rect,
+                                    press_pos: (x, y),
+                                    is_slider,
+                                });
+                            }
+                        } else if is_slider {
                             let frac = ((x - rect.x) / rect.w.max(1.0)).clamp(0.0, 1.0);
                             self.active_drag = Some((sid.clone(), widget.clone(), rect));
                             if self.app.on_interaction(ShellInteraction::Drag {
@@ -2724,6 +2834,33 @@ impl PointerHandler for HostState {
                 }
                 PointerEventKind::Release { button: 0x110, .. } => {
                     self.active_drag = None;
+                    if let Some(lp) = self.pending_long_press.take() {
+                        self.loop_handle.remove(lp.token);
+                        if lp.is_slider {
+                            let frac =
+                                ((x - lp.rect.x) / lp.rect.w.max(1.0)).clamp(0.0, 1.0);
+                            if self.app.on_interaction(ShellInteraction::Drag {
+                                surface: lp.surface.clone(),
+                                widget: lp.widget,
+                                fraction_x: frac,
+                            }) {
+                                self.dirty = true;
+                                if let Some(ov) = self.overlays.get_mut(&lp.surface) {
+                                    ov.layout_dirty = true;
+                                    ov.paint_dirty = true;
+                                }
+                                needs_sync = true;
+                            }
+                        } else if self.app.on_interaction(ShellInteraction::Click {
+                            surface: lp.surface,
+                            widget: lp.widget,
+                        }) {
+                            self.dirty = true;
+                            self.overlays_dirty = true;
+                            self.lock_dirty = true;
+                            needs_sync = true;
+                        }
+                    }
                     let now = Instant::now();
                     let motion_scale = self.app.interaction_motion_scale();
                     if self.bar_c3.on_release(now, motion_scale) {

@@ -175,6 +175,11 @@ pub struct ControlsConfig {
     pub notify_auto_dismiss_ms: u32,
     pub notify_max_visible: u32,
     pub inbox_default_month: bool,
+    /// Ordered 4-unit architectural grid tiles in `sigv-control` (`"<id>:2"` for 2x1 Hero, `"<id>:1"` for 1x1 Toggle).
+    /// Supported IDs: `"wifi"`, `"bluetooth"`, `"dnd"`, `"theme"`, `"material"`, `"power_profile"`, `"mic_mute"`.
+    pub tiles: Vec<String>,
+    /// Ordered recessed meter faders in `sigv-control` (`"volume"`, `"mic"`, `"brightness"`).
+    pub sliders: Vec<String>,
 }
 
 impl Default for ControlsConfig {
@@ -189,6 +194,15 @@ impl Default for ControlsConfig {
             notify_auto_dismiss_ms: 5000,
             notify_max_visible: 3,
             inbox_default_month: false,
+            tiles: vec![
+                "wifi:2".into(),
+                "bluetooth:2".into(),
+                "dnd:1".into(),
+                "theme:1".into(),
+                "material:1".into(),
+                "power_profile:1".into(),
+            ],
+            sliders: vec!["volume".into(), "brightness".into()],
         }
     }
 }

@@ -17,12 +17,14 @@ use zbus::names::InterfaceName;
 use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
 use zbus::{Connection, MatchRule, MessageStream};
 
+use crate::dbusmenu::{TrayMenuSnapshot, fetch_dbus_menu, trigger_dbus_menu_item};
 use crate::isolation::{HardwarePolicy, LiveDomain};
 use crate::sni::{
     activate_sni_item, maybe_host_sni_watcher, prune_vanished_sni_owner, read_all_sni_items,
 };
 use crate::{
-    BluetoothSnapshot, MediaSnapshot, NetworkSnapshot, PlaybackStatus, SystemSnapshot,
+    BluetoothSnapshot, LoopStatus, MediaSnapshot, MprisPlayerInfo, NetworkSnapshot,
+    PlaybackStatus, PowerProfile, SystemPowerAction, SystemSnapshot,
 };
 
 /// Imperative hardware/media control command dispatched from UI clicks into the async D-Bus worker.
@@ -31,8 +33,17 @@ pub enum SysCommand {
     MediaPlayPause,
     MediaNext,
     MediaPrevious,
+    MediaSetPosition {
+        position_us: i64,
+    },
+    MediaSetShuffle(bool),
+    MediaSetLoopStatus(LoopStatus),
+    MediaSelectPlayer(String),
     SetWifiEnabled(bool),
     SetBluetoothPowered(bool),
+    SetBacklightPct(u32),
+    SetPowerProfile(PowerProfile),
+    SystemPower(SystemPowerAction),
     TrayActivate {
         service: String,
         object_path: String,
@@ -44,6 +55,16 @@ pub enum SysCommand {
         object_path: String,
         x: i32,
         y: i32,
+    },
+    TrayMenuFetch {
+        item_id: String,
+        service: String,
+        menu_path: String,
+    },
+    TrayMenuEvent {
+        service: String,
+        menu_path: String,
+        menu_item_id: i32,
     },
     RefreshAll,
 }
@@ -92,6 +113,7 @@ struct BusRoutes {
     host_session: Option<Connection>,
     real_system: Option<Connection>,
     local_sni_watcher: Option<Arc<Mutex<Vec<String>>>>,
+    preferred_player: Mutex<Option<String>>,
 }
 
 impl BusRoutes {
@@ -186,6 +208,7 @@ async fn run_bus_loop(
         host_session,
         real_system,
         local_sni_watcher,
+        preferred_player: Mutex::new(None),
     };
 
     // Initial one-shot hydration of all system services
@@ -220,6 +243,7 @@ async fn run_bus_loop(
         matches!(
             member,
             "PropertiesChanged"
+                | "Seeked"
                 | "StatusNotifierItemRegistered"
                 | "StatusNotifierItemUnregistered"
                 | "NewIcon"
@@ -281,8 +305,8 @@ async fn run_bus_loop(
         match wake {
             Wake::Closed => break,
             Wake::Cmd(cmd) => {
-                handle_command(&routes, &snapshot, cmd).await;
-                if refresh_all(&routes, &snapshot).await {
+                let menu_updated = handle_command(&routes, &snapshot, cmd).await;
+                if menu_updated || refresh_all(&routes, &snapshot).await {
                     on_change();
                 }
             }
@@ -336,6 +360,7 @@ fn maybe_prune_from_signal(store: &Arc<Mutex<Vec<String>>>, msg: &zbus::Message)
 
 async fn subscribe_session_signals(conn: &Connection) {
     let _ = add_signal_match(conn, "org.freedesktop.DBus.Properties", "PropertiesChanged").await;
+    let _ = add_signal_match(conn, "org.mpris.MediaPlayer2.Player", "Seeked").await;
     let _ = add_signal_match(
         conn,
         "org.kde.StatusNotifierWatcher",
@@ -370,7 +395,7 @@ async fn handle_command(
     routes: &BusRoutes,
     snapshot: &Arc<Mutex<SystemSnapshot>>,
     cmd: SysCommand,
-) {
+) -> bool {
     match cmd {
         SysCommand::MediaPlayPause | SysCommand::MediaNext | SysCommand::MediaPrevious => {
             let media_bus = routes.session_for(LiveDomain::Media);
@@ -389,7 +414,7 @@ async fn handle_command(
                     SysCommand::MediaPlayPause => "PlayPause",
                     SysCommand::MediaNext => "Next",
                     SysCommand::MediaPrevious => "Previous",
-                    _ => return,
+                    _ => return false,
                 };
                 let _ = media_bus
                     .call_method(
@@ -400,6 +425,106 @@ async fn handle_command(
                         &(),
                     )
                     .await;
+            }
+        }
+        SysCommand::MediaSetPosition { position_us } => {
+            let media_bus = routes.session_for(LiveDomain::Media);
+            let (player, track_id, cur_pos) = snapshot
+                .lock()
+                .ok()
+                .map(|g| {
+                    (
+                        g.media.player.clone(),
+                        g.media.track_id.clone(),
+                        g.media.position_us as i64,
+                    )
+                })
+                .unwrap_or_default();
+            let target = if player.is_empty() {
+                find_mpris_player(media_bus).await
+            } else {
+                Some(player)
+            };
+            if let Some(dest) = target {
+                let clamped = position_us.max(0);
+                let mut sought = false;
+                if let Some(tid) = track_id
+                    && let Ok(obj_path) = OwnedObjectPath::try_from(tid)
+                {
+                    sought = media_bus
+                        .call_method(
+                            Some(dest.as_str()),
+                            "/org/mpris/MediaPlayer2",
+                            Some("org.mpris.MediaPlayer2.Player"),
+                            "SetPosition",
+                            &(obj_path, clamped),
+                        )
+                        .await
+                        .is_ok();
+                }
+                if !sought {
+                    let delta = clamped - cur_pos;
+                    let _ = media_bus
+                        .call_method(
+                            Some(dest.as_str()),
+                            "/org/mpris/MediaPlayer2",
+                            Some("org.mpris.MediaPlayer2.Player"),
+                            "Seek",
+                            &(delta,),
+                        )
+                        .await;
+                }
+            }
+        }
+        SysCommand::MediaSetShuffle(shuffle) => {
+            let media_bus = routes.session_for(LiveDomain::Media);
+            let player = snapshot
+                .lock()
+                .ok()
+                .map(|g| g.media.player.clone())
+                .unwrap_or_default();
+            if let Some(dest) = (!player.is_empty()).then_some(player) {
+                let _ = media_bus
+                    .call_method(
+                        Some(dest.as_str()),
+                        "/org/mpris/MediaPlayer2",
+                        Some("org.freedesktop.DBus.Properties"),
+                        "Set",
+                        &(
+                            "org.mpris.MediaPlayer2.Player",
+                            "Shuffle",
+                            Value::from(shuffle),
+                        ),
+                    )
+                    .await;
+            }
+        }
+        SysCommand::MediaSetLoopStatus(loop_status) => {
+            let media_bus = routes.session_for(LiveDomain::Media);
+            let player = snapshot
+                .lock()
+                .ok()
+                .map(|g| g.media.player.clone())
+                .unwrap_or_default();
+            if let Some(dest) = (!player.is_empty()).then_some(player) {
+                let _ = media_bus
+                    .call_method(
+                        Some(dest.as_str()),
+                        "/org/mpris/MediaPlayer2",
+                        Some("org.freedesktop.DBus.Properties"),
+                        "Set",
+                        &(
+                            "org.mpris.MediaPlayer2.Player",
+                            "LoopStatus",
+                            Value::from(loop_status.as_mpris_str()),
+                        ),
+                    )
+                    .await;
+            }
+        }
+        SysCommand::MediaSelectPlayer(bus_name) => {
+            if let Ok(mut pref) = routes.preferred_player.lock() {
+                *pref = (!bus_name.is_empty()).then_some(bus_name);
             }
         }
         SysCommand::SetWifiEnabled(enabled) => {
@@ -429,6 +554,102 @@ async fn handle_command(
                     &("org.bluez.Adapter1", "Powered", Value::from(powered)),
                 )
                 .await;
+        }
+        SysCommand::SetBacklightPct(pct) => {
+            if !routes.policy.is_live(LiveDomain::Backlight) {
+                return false;
+            }
+            let clamped = pct.clamp(5, 100);
+            let mut applied = false;
+            if let Some((dev, _, max_raw)) = crate::audio::find_backlight_device()
+                && let Some(sys_bus) = &routes.real_system
+            {
+                let raw_val = ((f64::from(max_raw) * f64::from(clamped)) / 100.0)
+                    .round()
+                    .clamp(1.0, f64::from(max_raw)) as u32;
+                applied = sys_bus
+                    .call_method(
+                        Some("org.freedesktop.login1"),
+                        "/org/freedesktop/login1/session/auto",
+                        Some("org.freedesktop.login1.Session"),
+                        "SetBrightness",
+                        &("backlight", dev.as_str(), raw_val),
+                    )
+                    .await
+                    .is_ok();
+            }
+            if !applied {
+                crate::audio::set_backlight_pct(clamped);
+            }
+        }
+        SysCommand::SetPowerProfile(profile) => {
+            if routes.policy.is_live(LiveDomain::Power) {
+                let mut set_ok = false;
+                if let Some(sys_bus) = &routes.real_system {
+                    for (dest, path, iface) in [
+                        (
+                            "org.freedesktop.UPower.PowerProfiles",
+                            "/org/freedesktop/UPower/PowerProfiles",
+                            "org.freedesktop.UPower.PowerProfiles",
+                        ),
+                        (
+                            "net.hadess.PowerProfiles",
+                            "/net/hadess/PowerProfiles",
+                            "net.hadess.PowerProfiles",
+                        ),
+                    ] {
+                        if sys_bus
+                            .call_method(
+                                Some(dest),
+                                path,
+                                Some("org.freedesktop.DBus.Properties"),
+                                "Set",
+                                &(iface, "ActiveProfile", Value::from(profile.as_dbus_str())),
+                            )
+                            .await
+                            .is_ok()
+                        {
+                            set_ok = true;
+                            break;
+                        }
+                    }
+                }
+                if !set_ok {
+                    let _ = std::process::Command::new("powerprofilesctl")
+                        .args(["set", profile.as_dbus_str()])
+                        .status();
+                }
+            }
+            if let Ok(mut guard) = snapshot.lock()
+                && guard.power_profile != profile
+            {
+                guard.power_profile = profile;
+                return true;
+            }
+        }
+        SysCommand::SystemPower(action) => {
+            // Double guard: NEVER reboot or power off the host from an isolated dev sandbox.
+            if !routes.policy.is_live(LiveDomain::Power)
+                || std::env::var_os("SIGV_ISOLATED").is_some()
+            {
+                eprintln!("[sigv-sys] blocked {action:?} in isolated session");
+                return false;
+            }
+            let method = match action {
+                SystemPowerAction::Reboot => "Reboot",
+                SystemPowerAction::PowerOff => "PowerOff",
+            };
+            if let Some(sys_bus) = &routes.real_system {
+                let _ = sys_bus
+                    .call_method(
+                        Some("org.freedesktop.login1"),
+                        "/org/freedesktop/login1",
+                        Some("org.freedesktop.login1.Manager"),
+                        method,
+                        &(false,),
+                    )
+                    .await;
+            }
         }
         SysCommand::TrayActivate {
             service,
@@ -462,15 +683,65 @@ async fn handle_command(
             )
             .await;
         }
+        SysCommand::TrayMenuFetch {
+            item_id,
+            service,
+            menu_path,
+        } => {
+            let entries = if menu_path.is_empty() {
+                Vec::new()
+            } else {
+                fetch_dbus_menu(routes.session_for(LiveDomain::Tray), &service, &menu_path).await
+            };
+            if let Ok(mut guard) = snapshot.lock() {
+                let next_rev = guard
+                    .tray_menu
+                    .as_ref()
+                    .map_or(1, |m| m.revision.wrapping_add(1));
+                guard.tray_menu = Some(TrayMenuSnapshot {
+                    item_id,
+                    service,
+                    menu_path,
+                    entries,
+                    revision: next_rev,
+                });
+            }
+            return true;
+        }
+        SysCommand::TrayMenuEvent {
+            service,
+            menu_path,
+            menu_item_id,
+        } => {
+            trigger_dbus_menu_item(
+                routes.session_for(LiveDomain::Tray),
+                &service,
+                &menu_path,
+                menu_item_id,
+            )
+            .await;
+        }
         SysCommand::RefreshAll => {}
     }
+    false
 }
 
 async fn refresh_all(
     routes: &BusRoutes,
     snapshot: &Arc<Mutex<SystemSnapshot>>,
 ) -> bool {
-    let media = read_mpris(routes.session_for(LiveDomain::Media)).await;
+    let preferred = routes
+        .preferred_player
+        .lock()
+        .ok()
+        .and_then(|g| g.clone());
+    let prev_media = snapshot.lock().ok().map(|g| g.media.clone());
+    let media = read_mpris(
+        routes.session_for(LiveDomain::Media),
+        preferred.as_deref(),
+        prev_media.as_ref(),
+    )
+    .await;
     let tray = read_all_sni_items(
         routes.session_for(LiveDomain::Tray),
         routes.local_sni_watcher.as_ref(),
@@ -479,6 +750,11 @@ async fn refresh_all(
     let battery = read_upower(routes.hw_for(LiveDomain::Power)).await;
     let network = read_network_manager(routes.hw_for(LiveDomain::Net)).await;
     let bluetooth = read_bluez(routes.hw_for(LiveDomain::Bt)).await;
+    let power_profile = read_power_profile(
+        routes.hw_for(LiveDomain::Power),
+        routes.policy.is_live(LiveDomain::Power),
+    )
+    .await;
 
     if let Ok(mut guard) = snapshot.lock() {
         let mut next = guard.clone();
@@ -496,6 +772,9 @@ async fn refresh_all(
         }
         if let Some(bt) = bluetooth {
             next.bluetooth = bt;
+        }
+        if let Some(pp) = power_profile {
+            next.power_profile = pp;
         }
         if next != *guard {
             *guard = next;
@@ -525,7 +804,29 @@ async fn get_prop(
     reply.body().deserialize::<OwnedValue>().ok()
 }
 
-async fn find_mpris_player(session: &Connection) -> Option<String> {
+fn clean_player_label(bus_name: &str, identity: Option<String>) -> String {
+    if let Some(id) = identity {
+        let t = id.trim();
+        if !t.is_empty() {
+            let short = t
+                .strip_prefix("Mozilla ")
+                .or_else(|| t.strip_suffix(" media player"))
+                .unwrap_or(t);
+            return short.trim().to_string();
+        }
+    }
+    let tail = bus_name
+        .strip_prefix("org.mpris.MediaPlayer2.")
+        .unwrap_or(bus_name);
+    let base = tail.split('.').next().unwrap_or(tail);
+    let mut chars = base.chars();
+    match chars.next() {
+        Some(first) => format!("{}{}", first.to_uppercase(), chars.as_str()),
+        None => "MPRIS2".into(),
+    }
+}
+
+async fn list_mpris_bus_names(session: &Connection) -> Option<Vec<String>> {
     let proxy = zbus::fdo::DBusProxy::new(session).await.ok()?;
     let names = proxy.list_names().await.ok()?;
     let mut candidates: Vec<String> = names
@@ -534,34 +835,89 @@ async fn find_mpris_player(session: &Connection) -> Option<String> {
         .filter(|s| s.starts_with("org.mpris.MediaPlayer2."))
         .collect();
     candidates.sort();
-    candidates.into_iter().next()
+    Some(candidates)
 }
 
-async fn read_mpris(session: &Connection) -> Option<MediaSnapshot> {
-    let player = find_mpris_player(session).await?;
+async fn find_mpris_player(session: &Connection) -> Option<String> {
+    list_mpris_bus_names(session).await?.into_iter().next()
+}
+
+async fn read_mpris(
+    session: &Connection,
+    preferred_player: Option<&str>,
+    prev: Option<&MediaSnapshot>,
+) -> Option<MediaSnapshot> {
+    let bus_names = list_mpris_bus_names(session).await?;
+    if bus_names.is_empty() {
+        return Some(MediaSnapshot::default());
+    }
+
     let path = "/org/mpris/MediaPlayer2";
+    let root_iface = "org.mpris.MediaPlayer2";
     let iface = "org.mpris.MediaPlayer2.Player";
 
-    let status_str = get_prop(session, &player, path, iface, "PlaybackStatus")
-        .await
-        .and_then(|v| String::try_from(v).ok())
-        .unwrap_or_else(|| "Stopped".into());
-    let status = match status_str.as_str() {
-        "Playing" => PlaybackStatus::Playing,
-        "Paused" => PlaybackStatus::Paused,
-        _ => PlaybackStatus::Stopped,
-    };
+    let mut players: Vec<MprisPlayerInfo> = Vec::with_capacity(bus_names.len());
+    for bus_name in &bus_names {
+        let status_str = get_prop(session, bus_name, path, iface, "PlaybackStatus")
+            .await
+            .and_then(|v| String::try_from(v).ok())
+            .unwrap_or_else(|| "Stopped".into());
+        let status = match status_str.as_str() {
+            "Playing" => PlaybackStatus::Playing,
+            "Paused" => PlaybackStatus::Paused,
+            _ => PlaybackStatus::Stopped,
+        };
+        let identity = get_prop(session, bus_name, path, root_iface, "Identity")
+            .await
+            .and_then(|v| String::try_from(v).ok());
+        players.push(MprisPlayerInfo {
+            bus_name: bus_name.clone(),
+            label: clean_player_label(bus_name, identity),
+            status,
+        });
+    }
 
+    // Selection order: explicit user selection -> first Playing -> first Paused -> first available.
+    let active_info = preferred_player
+        .and_then(|pref| players.iter().find(|p| p.bus_name == pref))
+        .or_else(|| players.iter().find(|p| p.status == PlaybackStatus::Playing))
+        .or_else(|| players.iter().find(|p| p.status == PlaybackStatus::Paused))
+        .or_else(|| players.first())?
+        .clone();
+
+    let player = active_info.bus_name.clone();
     let position_us = get_prop(session, &player, path, iface, "Position")
         .await
         .and_then(|v| i64::try_from(v).ok())
         .unwrap_or(0)
         .max(0) as u64;
+    let shuffle = get_prop(session, &player, path, iface, "Shuffle")
+        .await
+        .and_then(|v| bool::try_from(v).ok())
+        .unwrap_or(false);
+    let loop_str = get_prop(session, &player, path, iface, "LoopStatus")
+        .await
+        .and_then(|v| String::try_from(v).ok())
+        .unwrap_or_default();
+    let loop_status = match loop_str.as_str() {
+        "Track" => LoopStatus::Track,
+        "Playlist" => LoopStatus::Playlist,
+        _ => LoopStatus::None,
+    };
+    let can_seek = get_prop(session, &player, path, iface, "CanSeek")
+        .await
+        .and_then(|v| bool::try_from(v).ok())
+        .unwrap_or(true);
 
     let mut snap = MediaSnapshot {
         player: player.clone(),
-        status,
+        player_label: active_info.label,
+        status: active_info.status,
         position_us,
+        shuffle,
+        loop_status,
+        can_seek,
+        players,
         ..Default::default()
     };
 
@@ -589,6 +945,12 @@ async fn read_mpris(session: &Connection) -> Option<MediaSnapshot> {
         {
             snap.art_url = Some(s);
         }
+        if let Some(v) = map.get("xesam:url")
+            && let Ok(s) = String::try_from(v.try_clone().ok()?)
+            && !s.is_empty()
+        {
+            snap.track_url = Some(s);
+        }
         if let Some(v) = map.get("mpris:length") {
             let len = i64::try_from(v.try_clone().ok()?)
                 .ok()
@@ -597,10 +959,30 @@ async fn read_mpris(session: &Connection) -> Option<MediaSnapshot> {
                 .unwrap_or(0);
             snap.length_us = len;
         }
-        if let Some(v) = map.get("mpris:trackid") {
-            let _ = OwnedObjectPath::try_from(v.try_clone().ok()?);
+        if let Some(v) = map.get("mpris:trackid")
+            && let Ok(cloned) = v.try_clone()
+        {
+            snap.track_id = OwnedObjectPath::try_from(cloned.try_clone().ok()?)
+                .map(|p| p.as_str().to_string())
+                .or_else(|_| String::try_from(cloned))
+                .ok()
+                .filter(|s| !s.is_empty());
         }
     }
+
+    // Only bump `position_seq` when playback state/position/track actually updated (Zero-Idle diff).
+    snap.position_seq = match prev {
+        Some(p)
+            if p.player == snap.player
+                && p.title == snap.title
+                && p.status == snap.status
+                && p.position_us == snap.position_us =>
+        {
+            p.position_seq
+        }
+        Some(p) => p.position_seq.wrapping_add(1),
+        None => 1,
+    };
 
     Some(snap)
 }
@@ -646,13 +1028,37 @@ async fn read_network_manager(hw_bus: &Connection) -> Option<NetworkSnapshot> {
         .and_then(|v| String::try_from(v).ok())
         .unwrap_or_else(|| "802-11-wireless".into());
 
+    // Read real active SSID or connection ID from PrimaryConnection
+    let primary_id = if let Some(val) = get_prop(hw_bus, dest, path, iface, "PrimaryConnection").await
+        && let Ok(conn_path) = OwnedObjectPath::try_from(val)
+        && conn_path.as_str() != "/"
+    {
+        get_prop(
+            hw_bus,
+            dest,
+            conn_path.as_str(),
+            "org.freedesktop.NetworkManager.Connection.Active",
+            "Id",
+        )
+        .await
+        .and_then(|v| String::try_from(v).ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    } else {
+        None
+    };
+
     let connected = state >= 50;
-    let label = if !wifi_enabled {
+    let label = if let Some(id) = primary_id {
+        id
+    } else if !wifi_enabled && !connected {
         "Off".into()
-    } else if primary_type.contains("ethernet") {
+    } else if primary_type.contains("ethernet") && connected {
         "Wired LAN".into()
     } else if connected {
-        "SIGV-5G · 866M".into()
+        "Connected".into()
+    } else if !wifi_enabled {
+        "Off".into()
     } else {
         "Disconnected".into()
     };
@@ -673,10 +1079,86 @@ async fn read_bluez(hw_bus: &Connection) -> Option<BluetoothSnapshot> {
     let powered = get_prop(hw_bus, dest, path, iface, "Powered")
         .await
         .and_then(|v| bool::try_from(v).ok())?;
-    let alias = get_prop(hw_bus, dest, path, iface, "Alias")
-        .await
-        .and_then(|v| String::try_from(v).ok())
-        .unwrap_or_else(|| "Bluetooth".into());
+
+    // Check for any actively connected BlueZ device via ObjectManager before falling back to Ready/Alias.
+    let mut connected_alias: Option<String> = None;
+    if powered
+        && let Ok(reply) = hw_bus
+            .call_method(
+                Some(dest),
+                "/",
+                Some("org.freedesktop.DBus.ObjectManager"),
+                "GetManagedObjects",
+                &(),
+            )
+            .await
+        && let Ok(objects) = reply.body().deserialize::<HashMap<
+            OwnedObjectPath,
+            HashMap<String, HashMap<String, OwnedValue>>,
+        >>()
+    {
+        for ifaces in objects.values() {
+            if let Some(dev) = ifaces.get("org.bluez.Device1")
+                && let Some(conn_val) = dev.get("Connected").and_then(|v| v.try_clone().ok())
+                && bool::try_from(conn_val).unwrap_or(false)
+            {
+                let name = dev
+                    .get("Alias")
+                    .or_else(|| dev.get("Name"))
+                    .and_then(|v| v.try_clone().ok())
+                    .and_then(|v| String::try_from(v).ok())
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                if name.is_some() {
+                    connected_alias = name;
+                    break;
+                }
+            }
+        }
+    }
+
+    let alias = if !powered {
+        "Off".into()
+    } else if let Some(dev_name) = connected_alias {
+        dev_name
+    } else {
+        get_prop(hw_bus, dest, path, iface, "Alias")
+            .await
+            .and_then(|v| String::try_from(v).ok())
+            .filter(|s| !s.is_empty() && s != "BlueZ")
+            .unwrap_or_else(|| "Ready".into())
+    };
 
     Some(BluetoothSnapshot { powered, alias })
+}
+
+async fn read_power_profile(hw_bus: &Connection, is_live: bool) -> Option<PowerProfile> {
+    for (dest, path, iface) in [
+        (
+            "org.freedesktop.UPower.PowerProfiles",
+            "/org/freedesktop/UPower/PowerProfiles",
+            "org.freedesktop.UPower.PowerProfiles",
+        ),
+        (
+            "net.hadess.PowerProfiles",
+            "/net/hadess/PowerProfiles",
+            "net.hadess.PowerProfiles",
+        ),
+    ] {
+        if let Some(val) = get_prop(hw_bus, dest, path, iface, "ActiveProfile").await
+            && let Ok(s) = String::try_from(val)
+        {
+            return Some(PowerProfile::parse(&s));
+        }
+    }
+    if is_live
+        && let Ok(out) = std::process::Command::new("powerprofilesctl")
+            .arg("get")
+            .output()
+        && out.status.success()
+    {
+        let s = String::from_utf8_lossy(&out.stdout);
+        return Some(PowerProfile::parse(&s));
+    }
+    None
 }

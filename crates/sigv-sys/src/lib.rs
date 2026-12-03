@@ -6,10 +6,13 @@
 
 pub mod audio;
 pub mod bus;
+pub mod dbusmenu;
 pub mod isolation;
 pub mod notifications;
 pub mod proc_metrics;
 pub mod sni;
+
+pub use dbusmenu::{TrayMenuEntry, TrayMenuSnapshot};
 
 use std::sync::Arc;
 use serde::{Deserialize, Serialize};
@@ -23,16 +26,67 @@ pub enum PlaybackStatus {
     Stopped,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum LoopStatus {
+    #[default]
+    None,
+    Track,
+    Playlist,
+}
+
+impl LoopStatus {
+    pub const fn as_mpris_str(self) -> &'static str {
+        match self {
+            Self::None => "None",
+            Self::Track => "Track",
+            Self::Playlist => "Playlist",
+        }
+    }
+
+    pub const fn next(self) -> Self {
+        match self {
+            Self::None => Self::Playlist,
+            Self::Playlist => Self::Track,
+            Self::Track => Self::None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct MprisPlayerInfo {
+    pub bus_name: String,
+    pub label: String,
+    pub status: PlaybackStatus,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct MediaSnapshot {
     pub player: String,
+    #[serde(default)]
+    pub player_label: String,
     pub status: PlaybackStatus,
     pub title: String,
     pub artist: String,
     pub album: String,
     pub art_url: Option<String>,
+    #[serde(default)]
+    pub track_url: Option<String>,
+    #[serde(default)]
+    pub track_id: Option<String>,
     pub position_us: u64,
     pub length_us: u64,
+    #[serde(default)]
+    pub shuffle: bool,
+    #[serde(default)]
+    pub loop_status: LoopStatus,
+    #[serde(default)]
+    pub can_seek: bool,
+    /// Monotonic counter incremented whenever `position_us` is freshly read from D-Bus.
+    #[serde(default)]
+    pub position_seq: u64,
+    #[serde(default)]
+    pub players: Vec<MprisPlayerInfo>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -132,6 +186,58 @@ impl TrayItem {
     }
 }
 
+/// System power profile (`power-profiles-daemon` / `net.hadess.PowerProfiles`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum PowerProfile {
+    PowerSaver,
+    #[default]
+    Balanced,
+    Performance,
+}
+
+impl PowerProfile {
+    pub fn parse(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "power-saver" | "saver" | "low-power" => Self::PowerSaver,
+            "performance" | "perf" => Self::Performance,
+            _ => Self::Balanced,
+        }
+    }
+
+    pub const fn as_dbus_str(self) -> &'static str {
+        match self {
+            Self::PowerSaver => "power-saver",
+            Self::Balanced => "balanced",
+            Self::Performance => "performance",
+        }
+    }
+
+    pub const fn short_label(self) -> &'static str {
+        match self {
+            Self::PowerSaver => "Saver",
+            Self::Balanced => "Balanced",
+            Self::Performance => "Perf",
+        }
+    }
+
+    pub const fn next(self) -> Self {
+        match self {
+            Self::PowerSaver => Self::Balanced,
+            Self::Balanced => Self::Performance,
+            Self::Performance => Self::PowerSaver,
+        }
+    }
+}
+
+/// System power action executed via `org.freedesktop.login1.Manager` (guarded by `LiveDomain::Power`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SystemPowerAction {
+    Reboot,
+    PowerOff,
+}
+
 /// Aggregated live snapshot of hardware, media, and tray state hydrated over D-Bus.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct SystemSnapshot {
@@ -139,7 +245,9 @@ pub struct SystemSnapshot {
     pub battery: BatterySnapshot,
     pub network: NetworkSnapshot,
     pub bluetooth: BluetoothSnapshot,
+    pub power_profile: PowerProfile,
     pub tray_items: Vec<TrayItem>,
+    pub tray_menu: Option<TrayMenuSnapshot>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
