@@ -615,6 +615,52 @@ fn build_surfaces_domain(app: &SettingsApp, v2: &V2Tokens) -> Element {
             ),
             v2,
         ),
+        {
+            let mut tray_ctrl = row().align_center().gap(6.0);
+            if app.config.bar.pinned_tray_items.is_empty() {
+                tray_ctrl = tray_ctrl.child(text(
+                    "ALL FOLDED IN ^",
+                    FontRole::Mono,
+                    9.5,
+                    v2.text_muted,
+                ));
+            } else {
+                for key in app.config.bar.pinned_tray_items.iter().take(4) {
+                    tray_ctrl = tray_ctrl.child(
+                        row()
+                            .h(24.0)
+                            .px(7.0)
+                            .align_center()
+                            .gap(5.0)
+                            .bg(v2.surface_base_solid)
+                            .border_all(1.0, v2.border_hairline)
+                            .hover_bg(v2.elev_sub)
+                            .id(cid(format!("bar:tray:unpin:{key}")))
+                            .children([
+                                text(key.clone(), FontRole::Mono, 9.5, v2.text_primary),
+                                text("×", FontRole::Mono, 10.0, v2.sig_vivid),
+                            ]),
+                    );
+                }
+                tray_ctrl = tray_ctrl.child(
+                    row()
+                        .h(24.0)
+                        .px(8.0)
+                        .align_center()
+                        .border_all(1.0, v2.border_hairline)
+                        .hover_bg(v2.elev_sub)
+                        .id(cid("bar:tray:clear"))
+                        .child(text("FOLD ALL", FontRole::Mono, 9.0, v2.text_secondary)),
+                );
+            }
+            hairline_row(
+                "Pinned System Tray Apps",
+                Some("New apps fold into ^ by default. Middle-click any icon or click Pin in ^ to toggle."),
+                app.is_key_modified("bar.toml", "pinned_tray_items"),
+                tray_ctrl,
+                v2,
+            )
+        },
     ]);
 
     let lock_to = app.config.lock.inactivity_timeout_secs;

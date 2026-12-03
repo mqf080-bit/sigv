@@ -308,6 +308,16 @@ pub enum ShellInteraction {
         surface: SurfaceId,
         widget: WidgetId,
     },
+    /// Right mouse button (`BTN_RIGHT`, `0x111`) press on a widget.
+    SecondaryClick {
+        surface: SurfaceId,
+        widget: WidgetId,
+    },
+    /// Middle mouse button (`BTN_MIDDLE`, `0x112`) press on a widget.
+    MiddleClick {
+        surface: SurfaceId,
+        widget: WidgetId,
+    },
     Drag {
         surface: SurfaceId,
         widget: WidgetId,
@@ -2686,6 +2696,30 @@ impl PointerHandler for HostState {
                                 self.lock_dirty = true;
                             }
                         }
+                    }
+                }
+                PointerEventKind::Press { button: 0x111, .. } => {
+                    if let Some((widget, _)) = hit_for(self, &sid, &ev.surface, x, y)
+                        && self
+                            .app
+                            .on_interaction(ShellInteraction::SecondaryClick { surface: sid, widget })
+                    {
+                        self.dirty = true;
+                        self.overlays_dirty = true;
+                        self.lock_dirty = true;
+                        needs_sync = true;
+                    }
+                }
+                PointerEventKind::Press { button: 0x112, .. } => {
+                    if let Some((widget, _)) = hit_for(self, &sid, &ev.surface, x, y)
+                        && self
+                            .app
+                            .on_interaction(ShellInteraction::MiddleClick { surface: sid, widget })
+                    {
+                        self.dirty = true;
+                        self.overlays_dirty = true;
+                        self.lock_dirty = true;
+                        needs_sync = true;
                     }
                 }
                 PointerEventKind::Release { button: 0x110, .. } => {

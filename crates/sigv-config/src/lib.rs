@@ -140,7 +140,10 @@ pub struct BarConfig {
     pub vernier_slots: usize,
     pub distro_mark: String,
     pub show_media_pill: bool,
+    /// Stable SNI application keys pinned directly on `sigv-bar` (all others fold into `sigv-tray`).
     pub pinned_tray_items: Vec<String>,
+    /// Stable SNI application keys completely hidden from both `sigv-bar` and `sigv-tray`.
+    pub hidden_tray_items: Vec<String>,
 }
 
 impl Default for BarConfig {
@@ -154,7 +157,8 @@ impl Default for BarConfig {
             vernier_slots: 5,
             distro_mark: "arch".into(),
             show_media_pill: true,
-            pinned_tray_items: vec!["fcitx5".into()],
+            pinned_tray_items: Vec::new(),
+            hidden_tray_items: Vec::new(),
         }
     }
 }

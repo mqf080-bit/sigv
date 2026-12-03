@@ -18,8 +18,11 @@ use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
 use zbus::{Connection, MatchRule, MessageStream};
 
 use crate::isolation::{HardwarePolicy, LiveDomain};
+use crate::sni::{
+    activate_sni_item, maybe_host_sni_watcher, prune_vanished_sni_owner, read_all_sni_items,
+};
 use crate::{
-    BluetoothSnapshot, MediaSnapshot, NetworkSnapshot, PlaybackStatus, SystemSnapshot, TrayItem,
+    BluetoothSnapshot, MediaSnapshot, NetworkSnapshot, PlaybackStatus, SystemSnapshot,
 };
 
 /// Imperative hardware/media control command dispatched from UI clicks into the async D-Bus worker.
@@ -30,6 +33,18 @@ pub enum SysCommand {
     MediaPrevious,
     SetWifiEnabled(bool),
     SetBluetoothPowered(bool),
+    TrayActivate {
+        service: String,
+        object_path: String,
+        x: i32,
+        y: i32,
+    },
+    TraySecondaryActivate {
+        service: String,
+        object_path: String,
+        x: i32,
+        y: i32,
+    },
     RefreshAll,
 }
 
@@ -59,11 +74,12 @@ pub fn spawn_system_bus(on_change: Arc<dyn Fn() + Send + Sync>) -> SystemBusClie
     let (cmd_tx, cmd_rx) = async_channel::unbounded::<SysCommand>();
 
     let snap_bg = Arc::clone(&snapshot);
+    let cmd_tx_bg = cmd_tx.clone();
     let _ = thread::Builder::new()
         .name("sigv-dbus-sys".into())
         .spawn(move || {
             futures_lite::future::block_on(async move {
-                run_bus_loop(snap_bg, cmd_rx, on_change).await;
+                run_bus_loop(snap_bg, cmd_tx_bg, cmd_rx, on_change).await;
             });
         });
 
@@ -75,6 +91,7 @@ struct BusRoutes {
     private_session: Connection,
     host_session: Option<Connection>,
     real_system: Option<Connection>,
+    local_sni_watcher: Option<Arc<Mutex<Vec<String>>>>,
 }
 
 impl BusRoutes {
@@ -101,6 +118,7 @@ impl BusRoutes {
 
 async fn run_bus_loop(
     snapshot: Arc<Mutex<SystemSnapshot>>,
+    cmd_tx: async_channel::Sender<SysCommand>,
     cmd_rx: async_channel::Receiver<SysCommand>,
     on_change: Arc<dyn Fn() + Send + Sync>,
 ) {
@@ -144,11 +162,30 @@ async fn run_bus_loop(
         None
     };
 
+    // Host built-in org.kde.StatusNotifierWatcher ONLY when no watcher owns the tray session bus
+    // (standalone Niri / Arch VM). Under KDE or mock_bus, automatically yields as a passive host!
+    let tray_bus_ref = if policy.is_live(LiveDomain::Tray)
+        && let Some(hs) = &host_session
+    {
+        hs
+    } else {
+        &private_session
+    };
+    let sni_wake_tx = cmd_tx.clone();
+    let local_sni_watcher = maybe_host_sni_watcher(
+        tray_bus_ref,
+        Arc::new(move || {
+            let _ = sni_wake_tx.try_send(SysCommand::RefreshAll);
+        }),
+    )
+    .await;
+
     let routes = BusRoutes {
         policy,
         private_session,
         host_session,
         real_system,
+        local_sni_watcher,
     };
 
     // Initial one-shot hydration of all system services
@@ -185,6 +222,11 @@ async fn run_bus_loop(
             "PropertiesChanged"
                 | "StatusNotifierItemRegistered"
                 | "StatusNotifierItemUnregistered"
+                | "NewIcon"
+                | "NewAttentionIcon"
+                | "NewTitle"
+                | "NewStatus"
+                | "NewToolTip"
                 | "NameOwnerChanged"
         )
     };
@@ -247,10 +289,16 @@ async fn run_bus_loop(
             Wake::Signal(msg) => {
                 // CRITICAL: Ignore MethodReturn replies produced by our own refresh_all() queries
                 // to prevent an infinite D-Bus self-wakeup storm!
+                if let Some(store) = &routes.local_sni_watcher {
+                    maybe_prune_from_signal(store, &msg);
+                }
                 let mut should_refresh = is_relevant_signal(&msg);
                 while let Some(Some(Ok(queued))) =
                     futures_lite::future::poll_once(sess_stream.next()).await
                 {
+                    if let Some(store) = &routes.local_sni_watcher {
+                        maybe_prune_from_signal(store, &queued);
+                    }
                     should_refresh |= is_relevant_signal(&queued);
                 }
                 if let Some(s) = &mut host_sess_stream {
@@ -275,6 +323,17 @@ async fn run_bus_loop(
     }
 }
 
+fn maybe_prune_from_signal(store: &Arc<Mutex<Vec<String>>>, msg: &zbus::Message) {
+    if msg.message_type() == zbus::message::Type::Signal
+        && msg.header().member().map(|m| m.as_str()) == Some("NameOwnerChanged")
+        && let Ok((name, _old_owner, new_owner)) =
+            msg.body().deserialize::<(String, String, String)>()
+        && new_owner.is_empty()
+    {
+        let _ = prune_vanished_sni_owner(store, &name);
+    }
+}
+
 async fn subscribe_session_signals(conn: &Connection) {
     let _ = add_signal_match(conn, "org.freedesktop.DBus.Properties", "PropertiesChanged").await;
     let _ = add_signal_match(
@@ -289,6 +348,9 @@ async fn subscribe_session_signals(conn: &Connection) {
         "StatusNotifierItemUnregistered",
     )
     .await;
+    for member in ["NewIcon", "NewAttentionIcon", "NewTitle", "NewStatus"] {
+        let _ = add_signal_match(conn, "org.kde.StatusNotifierItem", member).await;
+    }
     let _ = add_signal_match(conn, "org.freedesktop.DBus", "NameOwnerChanged").await;
 }
 
@@ -368,6 +430,38 @@ async fn handle_command(
                 )
                 .await;
         }
+        SysCommand::TrayActivate {
+            service,
+            object_path,
+            x,
+            y,
+        } => {
+            activate_sni_item(
+                routes.session_for(LiveDomain::Tray),
+                &service,
+                &object_path,
+                x,
+                y,
+                false,
+            )
+            .await;
+        }
+        SysCommand::TraySecondaryActivate {
+            service,
+            object_path,
+            x,
+            y,
+        } => {
+            activate_sni_item(
+                routes.session_for(LiveDomain::Tray),
+                &service,
+                &object_path,
+                x,
+                y,
+                true,
+            )
+            .await;
+        }
         SysCommand::RefreshAll => {}
     }
 }
@@ -377,7 +471,11 @@ async fn refresh_all(
     snapshot: &Arc<Mutex<SystemSnapshot>>,
 ) -> bool {
     let media = read_mpris(routes.session_for(LiveDomain::Media)).await;
-    let tray = read_sni_tray(routes.session_for(LiveDomain::Tray)).await;
+    let tray = read_all_sni_items(
+        routes.session_for(LiveDomain::Tray),
+        routes.local_sni_watcher.as_ref(),
+    )
+    .await;
     let battery = read_upower(routes.hw_for(LiveDomain::Power)).await;
     let network = read_network_manager(routes.hw_for(LiveDomain::Net)).await;
     let bluetooth = read_bluez(routes.hw_for(LiveDomain::Bt)).await;
@@ -581,36 +679,4 @@ async fn read_bluez(hw_bus: &Connection) -> Option<BluetoothSnapshot> {
         .unwrap_or_else(|| "Bluetooth".into());
 
     Some(BluetoothSnapshot { powered, alias })
-}
-
-async fn read_sni_tray(session: &Connection) -> Option<Vec<TrayItem>> {
-    let raw = get_prop(
-        session,
-        "org.kde.StatusNotifierWatcher",
-        "/StatusNotifierWatcher",
-        "org.kde.StatusNotifierWatcher",
-        "RegisteredStatusNotifierItems",
-    )
-    .await?;
-    let items = Vec::<String>::try_from(raw).ok()?;
-    Some(
-        items
-            .into_iter()
-            .map(|id| {
-                let clean = id
-                    .split('/')
-                    .next()
-                    .unwrap_or(&id)
-                    .rsplit('.')
-                    .next()
-                    .unwrap_or(&id)
-                    .to_string();
-                TrayItem {
-                    id,
-                    label: clean,
-                    active: true,
-                }
-            })
-            .collect(),
-    )
 }

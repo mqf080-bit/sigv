@@ -9,7 +9,9 @@ pub mod bus;
 pub mod isolation;
 pub mod notifications;
 pub mod proc_metrics;
+pub mod sni;
 
+use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -86,9 +88,48 @@ impl Default for BluetoothSnapshot {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TrayItem {
+    /// Raw SNI registry identifier (`"service/object_path"` or bus name).
     pub id: String,
+    /// Stable normalized application key (`SNI Id`, well-known service, or label) for pin persistence.
+    #[serde(default)]
+    pub app_key: String,
+    /// D-Bus service name owning this SNI item.
+    #[serde(default)]
+    pub service: String,
+    /// D-Bus object path exposing `org.kde.StatusNotifierItem`.
+    #[serde(default)]
+    pub object_path: String,
+    /// Human-readable application title or cleaned ID.
     pub label: String,
+    /// Freedesktop theme icon name (`IconName` / `AttentionIconName`).
+    #[serde(default)]
+    pub icon_name: Option<String>,
+    /// Optional app-provided icon theme search directory (`IconThemePath`).
+    #[serde(default)]
+    pub icon_theme_path: Option<String>,
+    /// Decoded straight-alpha RGBA8 pixmap from SNI `IconPixmap` (`(width, height, bytes)`).
+    #[serde(skip)]
+    pub icon_rgba: Option<(u32, u32, Arc<Vec<u8>>)>,
+    /// Optional `com.canonical.dbusmenu` object path (`Menu`).
+    #[serde(default)]
+    pub menu_path: Option<String>,
     pub active: bool,
+}
+
+impl TrayItem {
+    /// Return a stable normalized key for matching `bar.toml` pin/hide rules across restarts.
+    pub fn stable_key(&self) -> String {
+        let candidate = if !self.app_key.trim().is_empty() {
+            self.app_key.as_str()
+        } else if !self.service.trim().is_empty() && !self.service.starts_with(':') {
+            self.service.as_str()
+        } else if !self.label.trim().is_empty() {
+            self.label.as_str()
+        } else {
+            self.id.as_str()
+        };
+        candidate.trim().to_ascii_lowercase()
+    }
 }
 
 /// Aggregated live snapshot of hardware, media, and tray state hydrated over D-Bus.

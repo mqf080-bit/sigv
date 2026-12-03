@@ -61,6 +61,37 @@ impl DesktopIconCache {
         None
     }
 
+    /// Resolve an icon name checking an app-provided `IconThemePath` (SNI tray apps) before
+    /// falling back to system icon themes.
+    pub fn resolve_with_extra_dir(
+        &mut self,
+        icon_name: &str,
+        extra_dir: Option<&str>,
+        size_px: u32,
+    ) -> Option<RasterIcon> {
+        let trimmed = icon_name.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let size_px = size_px.clamp(16, 128);
+        if let Some(dir_str) = extra_dir.map(str::trim).filter(|s| !s.is_empty()) {
+            let cache_key = (format!("extra:{dir_str}:{trimmed}"), size_px);
+            if let Some(hit) = self.cache.get(&cache_key) {
+                if hit.is_some() {
+                    return hit.clone();
+                }
+            } else {
+                let found = locate_icon_in_extra_dir(Path::new(dir_str), trimmed)
+                    .and_then(|p| rasterize_icon_file(&p, size_px));
+                self.cache.insert(cache_key, found.clone());
+                if found.is_some() {
+                    return found;
+                }
+            }
+        }
+        self.resolve(trimmed, size_px)
+    }
+
     fn ensure_dirs(&mut self) -> &[PathBuf] {
         self.search_dirs.get_or_insert_with(discover_icon_dirs)
     }
@@ -113,6 +144,53 @@ impl DesktopIconCache {
 
         None
     }
+}
+
+fn locate_icon_in_extra_dir(base: &Path, icon_name: &str) -> Option<PathBuf> {
+    if !base.is_dir() {
+        return None;
+    }
+    let stem = strip_known_icon_ext(icon_name);
+    let direct = base.join(icon_name);
+    if direct.is_file() {
+        return Some(direct);
+    }
+    for ext in ["svg", "png", "webp"] {
+        let cand = base.join(format!("{stem}.{ext}"));
+        if cand.is_file() {
+            return Some(cand);
+        }
+    }
+    // Check standard freedesktop icon subdirs inside custom IconThemePath (e.g. hicolor/scalable/apps)
+    let subdirs = [
+        "hicolor/scalable/status",
+        "hicolor/scalable/apps",
+        "hicolor/48x48/status",
+        "hicolor/48x48/apps",
+        "hicolor/32x32/status",
+        "hicolor/32x32/apps",
+        "hicolor/24x24/status",
+        "hicolor/24x24/apps",
+        "hicolor/22x22/status",
+        "hicolor/22x22/apps",
+        "scalable/status",
+        "scalable/apps",
+        "status",
+        "apps",
+    ];
+    for sub in subdirs {
+        let dir = base.join(sub);
+        if !dir.is_dir() {
+            continue;
+        }
+        for ext in ["svg", "png", "webp"] {
+            let cand = dir.join(format!("{stem}.{ext}"));
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+    }
+    None
 }
 
 fn strip_known_icon_ext(name: &str) -> &str {
@@ -229,6 +307,23 @@ fn discover_icon_dirs() -> Vec<PathBuf> {
         "48x48/actions",
         "scalable/actions",
         "actions/32",
+        "24x24/panel",
+        "22x22/panel",
+        "16x16/panel",
+        "scalable/status",
+        "status/24",
+        "status/22",
+        "status/32",
+        "status/48",
+        "status/16",
+        "24x24/status",
+        "22x22/status",
+        "48x48/status",
+        "16x16/status",
+        "24x24/apps",
+        "22x22/apps",
+        "apps/24",
+        "apps/22",
         "48x48/mimetypes",
         "scalable/mimetypes",
     ];

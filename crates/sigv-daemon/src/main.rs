@@ -147,6 +147,7 @@ struct DaemonState {
     control: ControlController,
     media: MediaController,
     tray: TrayController,
+    bar_scale: f32,
     inbox: InboxController,
     widgets: WidgetHostController,
     supervisor: Option<HelperSupervisor>,
@@ -904,11 +905,18 @@ impl ShellApp for DaemonShellApp {
     }
 
     fn on_surface_scale(&mut self, surface: &SurfaceId, scale: f32) {
-        if matches!(surface, SurfaceId::Bar | SurfaceId::Launcher)
+        if matches!(surface, SurfaceId::Bar | SurfaceId::Launcher | SurfaceId::Tray)
             && let Ok(mut guard) = self.state.lock()
         {
-            let comp = guard.compositor.snapshot();
-            guard.launcher.set_scale(scale, &comp);
+            if matches!(surface, SurfaceId::Bar | SurfaceId::Tray) {
+                guard.bar_scale = scale;
+                let sys = guard.sys_bus.snapshot();
+                guard.tray.sync_icons(&sys.tray_items, scale);
+            }
+            if matches!(surface, SurfaceId::Bar | SurfaceId::Launcher) {
+                let comp = guard.compositor.snapshot();
+                guard.launcher.set_scale(scale, &comp);
+            }
         }
     }
 
@@ -935,6 +943,7 @@ impl ShellApp for DaemonShellApp {
             album_tokens,
             &comp,
             &sys,
+            guard.tray.icon_map(),
             guard.control.volume_pct,
             guard.control.muted,
             &guard.mapped_surfaces,
@@ -967,6 +976,8 @@ impl ShellApp for DaemonShellApp {
             now,
         );
         guard.media.sync_album_art(&sys.media);
+        let bar_scale = guard.bar_scale;
+        guard.tray.sync_icons(&sys.tray_items, bar_scale);
 
         let mut changed = false;
         changed |= guard.w4_motion.tick(motion, now);
@@ -1227,7 +1238,7 @@ impl ShellApp for DaemonShellApp {
                 }
                 false
             }
-            ShellInteraction::Click { surface: _, widget } => match widget {
+            ShellInteraction::Click { surface, widget } => match widget {
                 WidgetId::WorkspaceSlot(idx) => {
                     if guard.launcher.is_open_or_entering() {
                         guard.launcher.close(motion, now);
@@ -1266,6 +1277,10 @@ impl ShellApp for DaemonShellApp {
                 }
                 WidgetId::Custom(ref name) if name == "tray" => {
                     let _ = guard.toggle_surface("tray");
+                    true
+                }
+                WidgetId::Custom(ref name) if name == "tray-pin-mode" => {
+                    guard.tray.toggle_pin_edit_mode();
                     true
                 }
                 WidgetId::ControlToggle(id) => match id {
@@ -1354,7 +1369,39 @@ impl ShellApp for DaemonShellApp {
                     _ => false,
                 },
                 WidgetId::TrayItem(item_id) => {
+                    let sys = guard.sys_bus.snapshot();
+                    if surface == SurfaceId::Tray
+                        && guard
+                            .tray
+                            .effective_pin_edit_mode(&sys.tray_items, &guard.config.bar)
+                    {
+                        if let Some(item) = sys.tray_items.iter().find(|it| it.id == item_id) {
+                            let _ = crate::tray::toggle_tray_pin(&mut guard.config.bar, item);
+                            let _ = guard.config.save_to_dir(&guard.config_dir);
+                        }
+                        return true;
+                    }
+                    let target = sys
+                        .tray_items
+                        .iter()
+                        .find(|it| it.id == item_id)
+                        .map(|it| (it.service.clone(), it.object_path.clone()))
+                        .or_else(|| Some(sigv_sys::sni::parse_sni_service_and_path(&item_id)));
+                    if let Some((service, object_path)) = target
+                        && !service.is_empty()
+                    {
+                        guard.sys_bus.send(SysCommand::TrayActivate {
+                            service,
+                            object_path,
+                            x: 0,
+                            y: 0,
+                        });
+                    }
                     guard.tray.activate_item(item_id);
+                    if surface == SurfaceId::Tray {
+                        guard.tray.close(motion, now);
+                        guard.sync_mapped_flags();
+                    }
                     true
                 }
                 WidgetId::InboxCalToggle => {
@@ -1507,6 +1554,54 @@ impl ShellApp for DaemonShellApp {
                 }
                 _ => false,
             },
+            ShellInteraction::MiddleClick {
+                surface,
+                widget: WidgetId::TrayItem(item_id),
+            } => {
+                let sys = guard.sys_bus.snapshot();
+                if let Some(item) = sys.tray_items.iter().find(|it| it.id == item_id) {
+                    let _ = crate::tray::toggle_tray_pin(&mut guard.config.bar, item);
+                    let _ = guard.config.save_to_dir(&guard.config_dir);
+                    let (_, folded) =
+                        crate::tray::partition_tray_items(&sys.tray_items, &guard.config.bar);
+                    if surface == SurfaceId::Tray && folded.is_empty() {
+                        guard.tray.close(motion, now);
+                        guard.sync_mapped_flags();
+                    }
+                    true
+                } else {
+                    false
+                }
+            }
+            ShellInteraction::MiddleClick { .. } => false,
+            ShellInteraction::SecondaryClick {
+                surface,
+                widget: WidgetId::TrayItem(item_id),
+            } => {
+                let sys = guard.sys_bus.snapshot();
+                let target = sys
+                    .tray_items
+                    .iter()
+                    .find(|it| it.id == item_id)
+                    .map(|it| (it.service.clone(), it.object_path.clone()))
+                    .or_else(|| Some(sigv_sys::sni::parse_sni_service_and_path(&item_id)));
+                if let Some((service, object_path)) = target
+                    && !service.is_empty()
+                {
+                    guard.sys_bus.send(SysCommand::TraySecondaryActivate {
+                        service,
+                        object_path,
+                        x: 0,
+                        y: 0,
+                    });
+                }
+                if surface == SurfaceId::Tray {
+                    guard.tray.close(motion, now);
+                    guard.sync_mapped_flags();
+                }
+                true
+            }
+            ShellInteraction::SecondaryClick { .. } => false,
             ShellInteraction::Drag {
                 surface: _,
                 widget,
@@ -2429,6 +2524,7 @@ fn main() {
         control: ControlController::default(),
         media: MediaController::default(),
         tray: TrayController::default(),
+        bar_scale: 1.0,
         inbox: InboxController::default(),
         widgets: WidgetHostController::default(),
         supervisor: None,
@@ -2525,6 +2621,9 @@ fn main() {
         let motion = guard.motion_spec();
         let cfg_clone = guard.config.clone();
         guard.control.sample_telemetry_now(now);
+        let init_sys = guard.sys_bus.snapshot();
+        let init_scale = guard.bar_scale;
+        guard.tray.sync_icons(&init_sys.tray_items, init_scale);
         guard.widgets.sync_from_config(&cfg_clone, motion, now);
         guard.sync_mapped_flags();
         guard.sync_helper_visibility();
@@ -2675,12 +2774,24 @@ mod v2_phase1_snapshots {
         sys_play.media.status = PlaybackStatus::Playing;
         sys_play.media.length_us = 228_000_000;
         sys_play.media.position_us = 134_000_000;
+        let mk_tray = |id: &str, label: &str, icon_name: Option<&str>, active: bool| TrayItem {
+            id: id.into(),
+            app_key: id.to_ascii_lowercase(),
+            service: format!("org.sigv.mock.{id}"),
+            object_path: "/StatusNotifierItem".into(),
+            label: label.into(),
+            icon_name: icon_name.map(str::to_string),
+            icon_theme_path: None,
+            icon_rgba: None,
+            menu_path: None,
+            active,
+        };
         sys_play.tray_items = vec![
-            TrayItem { id: "fcitx5".into(), label: "Fcitx5 IME".into(), active: true },
-            TrayItem { id: "nm".into(), label: "NetworkManager".into(), active: true },
-            TrayItem { id: "clash".into(), label: "Clash Proxy".into(), active: true },
-            TrayItem { id: "bt".into(), label: "Bluetooth".into(), active: false },
-            TrayItem { id: "shield".into(), label: "WireGuard".into(), active: true },
+            mk_tray("fcitx5", "Fcitx5 IME", Some("fcitx"), true),
+            mk_tray("nm", "NetworkManager", Some("network-wireless"), true),
+            mk_tray("clash", "Clash Proxy", Some("network-vpn"), true),
+            mk_tray("bt", "Bluetooth", Some("bluetooth"), false),
+            mk_tray("shield", "WireGuard", Some("security-high"), true),
         ];
 
         let mut sys_idle = sys_play.clone();
@@ -2692,6 +2803,9 @@ mod v2_phase1_snapshots {
         let w4 = W4MotionState::default();
         let now = Instant::now();
         let settled = now + Duration::from_millis(300);
+
+        let mut bar_tray = TrayController::default();
+        bar_tray.sync_icons(&sys_play.tray_items, 1.5);
 
         // 1. Floating Bar Showcase (Form A Rail, Form B Tri-Island Pure, Form B Bridge, Form B Idle)
         for (pol, cpol, bg, out_name) in [
@@ -2709,6 +2823,7 @@ mod v2_phase1_snapshots {
                 c.theme.material = Material::Matte;
                 c.bar.form = form;
                 c.bar.tri_bridge = bridge;
+                c.bar.pinned_tray_items = vec!["fcitx5".into(), "clash".into()];
                 c
             };
 
@@ -2725,19 +2840,19 @@ mod v2_phase1_snapshots {
                 .children([
                     col().gap(5.0).children([
                         text("01 // FORM A · UNIFIED FLOATING RAIL (DEFAULT · ACTIVE CONTROL BLADE)", FontRole::Mono, 10.0, label_col),
-                        build_sigv_bar(&mk_cfg(BarForm::Rail, false), tok, alb, &comp, &sys_play, 68, false, &mapped_ctrl, &w4, motion, 2, bar_w, 38.0, settled),
+                        build_sigv_bar(&mk_cfg(BarForm::Rail, false), tok, alb, &comp, &sys_play, bar_tray.icon_map(), 68, false, &mapped_ctrl, &w4, motion, 2, bar_w, 38.0, settled),
                     ]),
                     col().gap(5.0).children([
                         text("02 // FORM B · TRI-ISLAND PURE FLOATING (PER-TRACK ALBUM CHROMA CENTER ISLAND)", FontRole::Mono, 10.0, label_col),
-                        build_sigv_bar(&mk_cfg(BarForm::TriIsland, false), tok, alb, &comp, &sys_play, 68, false, &mapped_launcher, &w4, motion, 2, bar_w, 38.0, settled),
+                        build_sigv_bar(&mk_cfg(BarForm::TriIsland, false), tok, alb, &comp, &sys_play, bar_tray.icon_map(), 68, false, &mapped_launcher, &w4, motion, 2, bar_w, 38.0, settled),
                     ]),
                     col().gap(5.0).children([
                         text("03 // FORM B · TRI-ISLAND WITH OPTIONAL 1PX --V-28 HAIRLINE BRIDGE", FontRole::Mono, 10.0, label_col),
-                        build_sigv_bar(&mk_cfg(BarForm::TriIsland, true), tok, alb, &comp, &sys_play, 94, false, &BTreeSet::new(), &w4, motion, 0, bar_w, 38.0, settled),
+                        build_sigv_bar(&mk_cfg(BarForm::TriIsland, true), tok, alb, &comp, &sys_play, bar_tray.icon_map(), 94, false, &BTreeSet::new(), &w4, motion, 0, bar_w, 38.0, settled),
                     ]),
                     col().gap(5.0).children([
                         text("04 // FORM B · MEDIA IDLE (CENTER ISLAND COMPLETELY UNMAPPED)", FontRole::Mono, 10.0, label_col),
-                        build_sigv_bar(&mk_cfg(BarForm::TriIsland, false), tok, alb, &comp, &sys_idle, 68, true, &BTreeSet::new(), &w4, motion, 0, bar_w, 38.0, settled),
+                        build_sigv_bar(&mk_cfg(BarForm::TriIsland, false), tok, alb, &comp, &sys_idle, bar_tray.icon_map(), 68, true, &BTreeSet::new(), &w4, motion, 0, bar_w, 38.0, settled),
                     ]),
                 ]);
 
@@ -2788,6 +2903,7 @@ mod v2_phase1_snapshots {
         osd.tick(motion, settled);
 
         let mut tray = TrayController::default();
+        tray.sync_icons(&sys_play.tray_items, 1.5);
         tray.open(motion, now);
         tray.tick(motion, settled);
 
@@ -2815,12 +2931,13 @@ mod v2_phase1_snapshots {
             let mut cfg = SigvConfig::default();
             cfg.theme.polarity = pol;
             cfg.theme.material = Material::Matte;
+            cfg.bar.pinned_tray_items = vec!["fcitx5".into(), "clash".into()];
             let tok = preset.for_polarity(cpol);
             let alb = alb_preset.for_polarity(cpol);
 
             let right_stack = col().w(392.0).gap(14.0).children([
                 osd.build_element(&cfg, tok, motion, 296.0, 48.0, settled),
-                tray.build_element(&cfg, tok, &sys_play.tray_items, 222.0, 46.0),
+                tray.build_element(&cfg, tok, &sys_play.tray_items, 178.0, 46.0),
                 notify.build_element(&cfg, tok, motion, 344.0, 108.0, settled),
                 inbox.build_element(&cfg, tok, motion, 392.0, 420.0, settled),
             ]);
@@ -3262,11 +3379,23 @@ mod v2_phase2_snapshots {
         if mock_cover.exists() {
             sys.media.art_url = Some(format!("file://{}", mock_cover.display()));
         }
+        let mk_tray = |id: &str, label: &str, icon_name: Option<&str>, active: bool| TrayItem {
+            id: id.into(),
+            app_key: id.to_ascii_lowercase(),
+            service: format!("org.sigv.mock.{id}"),
+            object_path: "/StatusNotifierItem".into(),
+            label: label.into(),
+            icon_name: icon_name.map(str::to_string),
+            icon_theme_path: None,
+            icon_rgba: None,
+            menu_path: None,
+            active,
+        };
         sys.tray_items = vec![
-            TrayItem { id: "fcitx5".into(), label: "Fcitx5".into(), active: true },
-            TrayItem { id: "nm".into(), label: "Network".into(), active: true },
-            TrayItem { id: "clash".into(), label: "Proxy".into(), active: true },
-            TrayItem { id: "bt".into(), label: "BT".into(), active: false },
+            mk_tray("fcitx5", "Fcitx5", Some("fcitx"), true),
+            mk_tray("nm", "Network", Some("network-wireless"), true),
+            mk_tray("clash", "Proxy", Some("network-vpn"), true),
+            mk_tray("bt", "BT", Some("bluetooth"), false),
         ];
 
         let mut media = MediaController::default();
@@ -3296,6 +3425,7 @@ mod v2_phase2_snapshots {
         osd.tick(motion, settled);
 
         let mut tray = TrayController::default();
+        tray.sync_icons(&sys.tray_items, 1.25);
         tray.open(motion, now);
         tray.tick(motion, settled);
 
@@ -3450,15 +3580,16 @@ mod v2_phase2_snapshots {
             cfg_b_br.bar.tri_bridge = true;
             let mut mapped_ctrl = BTreeSet::new();
             mapped_ctrl.insert("sigv-control".to_string());
+            tray.sync_icons(&sys.tray_items, scale);
             let bars_sheet = col()
                 .w(bar_w + 32.0)
                 .h(190.0)
                 .p(16.0)
                 .gap(16.0)
                 .children([
-                    build_sigv_bar(&cfg, tok, alb, &comp, &sys, 68, false, &mapped_ctrl, &w4, motion, 2, bar_w, 38.0, settled),
-                    build_sigv_bar(&cfg_b, tok, alb, &comp, &sys, 68, false, &BTreeSet::new(), &w4, motion, 2, bar_w, 38.0, settled),
-                    build_sigv_bar(&cfg_b_br, tok, alb, &comp, &sys, 68, false, &BTreeSet::new(), &w4, motion, 0, bar_w, 38.0, settled),
+                    build_sigv_bar(&cfg, tok, alb, &comp, &sys, tray.icon_map(), 68, false, &mapped_ctrl, &w4, motion, 2, bar_w, 38.0, settled),
+                    build_sigv_bar(&cfg_b, tok, alb, &comp, &sys, tray.icon_map(), 68, false, &BTreeSet::new(), &w4, motion, 2, bar_w, 38.0, settled),
+                    build_sigv_bar(&cfg_b_br, tok, alb, &comp, &sys, tray.icon_map(), 68, false, &BTreeSet::new(), &w4, motion, 0, bar_w, 38.0, settled),
                 ]);
             renderer
                 .render_element_to_png(

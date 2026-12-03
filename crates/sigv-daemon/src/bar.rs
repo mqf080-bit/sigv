@@ -31,6 +31,8 @@ use sigv_render::tokens::{V2Metrics, V2Tokens};
 use sigv_render::{LogicalRect, PhysicalRect, snap_hairline_px};
 use sigv_sys::{PlaybackStatus, SystemSnapshot};
 
+use crate::tray::{TrayIconMap, render_tray_icon};
+
 const SIGV_MARK_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="#ffffff" stroke-width="1.5" stroke-linecap="square" stroke-linejoin="miter">
   <rect x="2" y="2" width="12" height="12"/>
   <rect x="5" y="5" width="2" height="6" fill="#ffffff" stroke="none"/>
@@ -53,16 +55,6 @@ const ICON_BAT_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="
   <rect x="1.5" y="4" width="11.5" height="8"/>
   <rect x="13.5" y="6.2" width="1.5" height="3.6" fill="#ffffff" stroke="none"/>
   <rect x="3.5" y="6" width="6" height="4" fill="#ffffff" stroke="none"/>
-</svg>"##;
-
-const ICON_PROXY_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="#ffffff" stroke-width="1.5" stroke-linecap="square" stroke-linejoin="miter">
-  <rect x="2.5" y="2.5" width="11" height="11"/>
-  <line x1="2.5" y1="8" x2="13.5" y2="8"/>
-  <line x1="8" y1="2.5" x2="8" y2="13.5"/>
-</svg>"##;
-
-const ICON_SHIELD_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="#ffffff" stroke-width="1.5" stroke-linecap="square" stroke-linejoin="miter">
-  <path d="M8 2 L13 4 V8.5 L8 13.5 L3 8.5 V4 Z"/>
 </svg>"##;
 
 const MEDIA_TEXT_VIEWPORT_W: f32 = 248.0;
@@ -464,6 +456,7 @@ pub fn build_sigv_bar(
     album_tokens: &PolarityTokens,
     compositor: &CompositorSnapshot,
     sys: &SystemSnapshot,
+    tray_icons: &TrayIconMap,
     volume_pct: u32,
     muted: bool,
     mapped_surfaces: &BTreeSet<String>,
@@ -739,7 +732,9 @@ pub fn build_sigv_bar(
     } else {
         read_sysfs_battery_pct().unwrap_or(82)
     };
-    let tray_count = sys.tray_items.len();
+    let (pinned_tray, folded_tray) = crate::tray::partition_tray_items(&sys.tray_items, &config.bar);
+    let tray_folded_count = folded_tray.len();
+    let tray_visible_count = pinned_tray.len() + tray_folded_count;
 
     let vsep = || row().w(1.0).h(14.0).bg(v2.hair_soft).shrink(0.0);
     let hsep = || row().w(20.0).h(1.0).bg(v2.hair_soft).shrink(0.0);
@@ -779,14 +774,6 @@ pub fn build_sigv_bar(
     };
 
     if vertical {
-        let ime_chip = row()
-            .w(logical_w)
-            .h(28.0)
-            .align_center()
-            .justify_center()
-            .hover_bg(v2.elev_sub)
-            .child(text("EN", FontRole::SansMedium, 10.5, v2.text_primary));
-
         let mut tray_vert = row()
             .w(logical_w)
             .h(26.0)
@@ -795,7 +782,11 @@ pub fn build_sigv_bar(
             .hover_bg(v2.elev_sub)
             .id(WidgetId::Custom("tray".into()))
             .child(text(
-                format!("^{tray_count}"),
+                if tray_folded_count > 0 {
+                    format!("^{tray_folded_count}")
+                } else {
+                    "^".to_string()
+                },
                 FontRole::Mono,
                 10.0,
                 if tray_open { v2.sig_vivid } else { v2.text_muted },
@@ -903,8 +894,6 @@ pub fn build_sigv_bar(
 
             let bot_island = apply_surface_chrome(
                 col().w(logical_w).align_center().children([
-                    ime_chip,
-                    hsep(),
                     tray_vert,
                     hsep(),
                     ctrl_col,
@@ -974,8 +963,6 @@ pub fn build_sigv_bar(
             .align_center()
             .justify_end()
             .children([
-                ime_chip,
-                hsep(),
                 tray_vert,
                 hsep(),
                 ctrl_col,
@@ -1127,38 +1114,76 @@ pub fn build_sigv_bar(
         media_pill = media_pill.bg(album_tint);
     }
 
-    // Right Zone: IME + Tray + Hardware Cluster + Clock + 4x4 ■
+    // Right Zone: Pinned SNI Tray Icons (Bar-only) + Folded Drawer Chevron + Hardware Cluster + Clock
     let fold_glyph = if config.bar.edge == BarEdge::Top {
         "v"
     } else {
         "^"
     };
+    let inline_limit = if compact_vp { 5 } else { 6 };
+    let bar_pinned = &pinned_tray[..pinned_tray.len().min(inline_limit)];
+    let overflow_pinned = pinned_tray.len().saturating_sub(bar_pinned.len());
+    let drawer_count = tray_folded_count + overflow_pinned;
+    let show_tray_zone = tray_visible_count > 0 || tray_open;
+
     let mut tray_zone = row()
         .h(logical_h)
-        .px(11.0)
+        .px(4.0)
         .align_center()
-        .gap(9.0)
-        .hover_bg(v2.elev_sub)
-        .id(WidgetId::Custom("tray".into()))
-        .children([
-            row()
-                .px(5.0)
-                .py(2.0)
-                .bg(v2.elev_sub)
-                .align_center()
-                .justify_center()
-                .child(text("EN", FontRole::SansMedium, 10.5, v2.text_primary)),
-            svg_icon("proxy", ICON_PROXY_SVG, 13.5, v2.sig_secondary),
-            svg_icon("shield", ICON_SHIELD_SVG, 13.5, v2.text_secondary),
-            text(
-                format!("{fold_glyph} {tray_count}"),
+        .gap(2.0);
+
+    for item in bar_pinned {
+        let icon_el = render_tray_icon(
+            item,
+            tray_icons,
+            16.0,
+            if item.active {
+                v2.text_primary
+            } else {
+                v2.text_secondary
+            },
+        );
+        let mut item_btn = col()
+            .w(26.0)
+            .h(logical_h)
+            .align_center()
+            .justify_center()
+            .gap(2.0)
+            .hover_bg(v2.elev_sub)
+            .shrink(0.0)
+            .id(WidgetId::TrayItem(item.id.clone()))
+            .child(icon_el);
+        if item.active {
+            item_btn = item_btn.child(row().w(4.0).h(2.0).bg(v2.sig_vivid));
+        }
+        tray_zone = tray_zone.child(item_btn);
+    }
+
+    if show_tray_zone {
+        let chevron_label = if drawer_count > 0 {
+            format!("{fold_glyph} {drawer_count}")
+        } else {
+            fold_glyph.to_string()
+        };
+        let mut tray_toggle = row()
+            .h(logical_h)
+            .px(6.0)
+            .align_center()
+            .justify_center()
+            .hover_bg(v2.elev_sub)
+            .shrink(0.0)
+            .id(WidgetId::Custom("tray".into()))
+            .child(text(
+                chevron_label,
                 FontRole::Mono,
-                10.0,
+                9.5,
                 if tray_open { v2.sig_vivid } else { v2.text_muted },
-            ),
-        ]);
-    if tray_open {
-        tray_zone = apply_active_trigger(tray_zone, config.bar.edge, v2.tint, v2.sig_vivid);
+            ));
+        if tray_open {
+            tray_toggle =
+                apply_active_trigger(tray_toggle, config.bar.edge, v2.tint, v2.sig_vivid);
+        }
+        tray_zone = tray_zone.child(tray_toggle);
     }
 
     let vol_str = if muted {
@@ -1250,18 +1275,13 @@ pub fn build_sigv_bar(
         )
         .surface_region();
 
+        let mut right_row = row().h(logical_h).align_center().shrink(0.0);
+        if show_tray_zone {
+            right_row = right_row.children([tray_zone.shrink(0.0), vsep()]);
+        }
+        right_row = right_row.children([ctrl_zone.shrink(0.0), vsep(), clk_zone.shrink(0.0)]);
         let right_island = apply_surface_chrome(
-            row()
-                .h(logical_h)
-                .align_center()
-                .shrink(0.0)
-                .children([
-                    tray_zone.shrink(0.0),
-                    vsep(),
-                    ctrl_zone.shrink(0.0),
-                    vsep(),
-                    clk_zone.shrink(0.0),
-                ]),
+            right_row,
             &v2,
             0.0,
             config.theme.outline_1px,
@@ -1324,20 +1344,17 @@ pub fn build_sigv_bar(
             focus_el,
         ]);
 
-    let right_wing = row()
+    let mut right_wing = row()
         .grow(1.0)
         .basis(0.0)
         .min_w(0.0)
         .h(logical_h)
         .align_center()
-        .justify_end()
-        .children([
-            tray_zone.shrink(0.0),
-            vsep(),
-            ctrl_zone.shrink(0.0),
-            vsep(),
-            clk_zone.shrink(0.0),
-        ]);
+        .justify_end();
+    if show_tray_zone {
+        right_wing = right_wing.children([tray_zone.shrink(0.0), vsep()]);
+    }
+    right_wing = right_wing.children([ctrl_zone.shrink(0.0), vsep(), clk_zone.shrink(0.0)]);
 
     let mut rail = apply_surface_chrome(
         row().w(logical_w).h(logical_h).align_stretch(),
@@ -1447,9 +1464,10 @@ mod tests {
             let mut cfg = SigvConfig::default();
             cfg.bar.form = form;
             for bar_w in [1252.0_f32, 1892.0_f32] {
+                let tray_icons = TrayIconMap::new();
                 let root = build_sigv_bar(
-                    &cfg, &tokens, &tokens, &comp, &sys, 68, false, &mapped, &w4, motion, 0,
-                    bar_w, 38.0, now,
+                    &cfg, &tokens, &tokens, &comp, &sys, &tray_icons, 68, false, &mapped, &w4,
+                    motion, 0, bar_w, 38.0, now,
                 );
                 let scene = sigv_render::layout::compute_scene(
                     root,
@@ -1505,12 +1523,14 @@ mod tests {
         let motion = MotionSpec::default();
         let mut engine = sigv_render::atlas::TextAndAtlasEngine::new();
 
+        let tray_icons = TrayIconMap::new();
         let root = build_sigv_bar(
             &cfg,
             &tokens,
             &tokens,
             &comp,
             &sys,
+            &tray_icons,
             68,
             false,
             &mapped,
@@ -1580,13 +1600,14 @@ mod tests {
             sys.media.length_us = 3_616_000_000;
             let mapped = BTreeSet::new();
 
+            let tray_icons = TrayIconMap::new();
             let bar_hold = build_sigv_bar(
-                &cfg, &tokens, &tokens, &comp, &sys, 68, false, &mapped, &w4, motion, 0,
-                1400.0, 38.0, t0,
+                &cfg, &tokens, &tokens, &comp, &sys, &tray_icons, 68, false, &mapped, &w4, motion,
+                0, 1400.0, 38.0, t0,
             );
             let bar_mid = build_sigv_bar(
-                &cfg, &tokens, &tokens, &comp, &sys, 68, false, &mapped, &w4, motion, 0,
-                1400.0, 38.0, t_mid,
+                &cfg, &tokens, &tokens, &comp, &sys, &tray_icons, 68, false, &mapped, &w4, motion,
+                0, 1400.0, 38.0, t_mid,
             );
             let sheet = col().w(1440.0).h(120.0).p(20.0).gap(16.0).children([bar_hold, bar_mid]);
             let out = std::path::PathBuf::from("/tmp/sigv-bar-marquee-check.png");

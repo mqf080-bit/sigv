@@ -583,6 +583,19 @@ impl SettingsApp {
             self.persist_and_refresh("Updated bar.toml screen edge");
             return true;
         }
+        if let Some(key) = action.strip_prefix("bar:tray:unpin:") {
+            self.config
+                .bar
+                .pinned_tray_items
+                .retain(|k| !k.eq_ignore_ascii_case(key));
+            self.persist_and_refresh(format!("Unpinned tray app '{key}' into ^ drawer"));
+            return true;
+        }
+        if action == "bar:tray:clear" {
+            self.config.bar.pinned_tray_items.clear();
+            self.persist_and_refresh("Folded all tray apps back into ^ drawer");
+            return true;
+        }
         if action == "lock:micro" {
             self.config.lock.stage1_micro_widgets = !self.config.lock.stage1_micro_widgets;
             self.persist_and_refresh("Toggled lock.toml Stage 1 micro-widgets");
