@@ -176,10 +176,14 @@ pub struct ControlsConfig {
     pub notify_max_visible: u32,
     pub inbox_default_month: bool,
     /// Ordered 4-unit architectural grid tiles in `sigv-control` (`"<id>:2"` for 2x1 Hero, `"<id>:1"` for 1x1 Toggle).
-    /// Supported IDs: `"wifi"`, `"bluetooth"`, `"dnd"`, `"theme"`, `"material"`, `"power_profile"`, `"mic_mute"`.
+    /// Supported IDs: `"wifi"`, `"bluetooth"`, `"dnd"`, `"theme"`, `"material"`, `"power_profile"`, `"mic_mute"`, `"caffeine"`.
     pub tiles: Vec<String>,
     /// Ordered recessed meter faders in `sigv-control` (`"volume"`, `"mic"`, `"brightness"`).
     pub sliders: Vec<String>,
+    /// User-customized pinned apps in `sigv-launcher` (up to 4 desktop IDs or `"sigv-settings"`).
+    /// `None` uses automatic installed-app defaults; `Some(list)` respects the exact user order.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launcher_pinned_apps: Option<Vec<String>>,
 }
 
 impl Default for ControlsConfig {
@@ -203,6 +207,7 @@ impl Default for ControlsConfig {
                 "power_profile:1".into(),
             ],
             sliders: vec!["volume".into(), "brightness".into()],
+            launcher_pinned_apps: None,
         }
     }
 }
@@ -365,6 +370,14 @@ impl Default for LockConfig {
     }
 }
 
+fn default_lid_ac() -> String {
+    "lock-screen-off".into()
+}
+
+fn default_lid_battery() -> String {
+    "suspend".into()
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PowerConfig {
@@ -373,6 +386,20 @@ pub struct PowerConfig {
     pub charge_limit_pct: u32,
     pub idle_dim_secs: u32,
     pub idle_lock_secs: u32,
+    #[serde(default = "default_true")]
+    pub lock_on_sleep: bool,
+    /// Lid close action on AC power: `"lock-screen-off"` (default) | `"suspend"` | `"ignore"`.
+    #[serde(default = "default_lid_ac")]
+    pub lid_action_ac: String,
+    /// Lid close action on Battery: `"suspend"` (default) | `"lock-screen-off"` | `"ignore"`.
+    #[serde(default = "default_lid_battery")]
+    pub lid_action_battery: String,
+    /// Delay lid-triggered suspend while MPRIS2 media is actively playing; suspend once finished.
+    #[serde(default = "default_true")]
+    pub defer_sleep_while_media: bool,
+    /// Keep Awake / Caffeine toggle inhibiting automatic idle lock and automatic sleep.
+    #[serde(default)]
+    pub inhibit_idle_lock: bool,
 }
 
 impl Default for PowerConfig {
@@ -383,6 +410,11 @@ impl Default for PowerConfig {
             charge_limit_pct: 80,
             idle_dim_secs: 180,
             idle_lock_secs: 300,
+            lock_on_sleep: true,
+            lid_action_ac: default_lid_ac(),
+            lid_action_battery: default_lid_battery(),
+            defer_sleep_while_media: true,
+            inhibit_idle_lock: false,
         }
     }
 }
@@ -590,14 +622,98 @@ pub mod niri_kdl {
         pos_y: i32,
         vrr_on_demand: bool,
     ) -> String {
-        let vrr_line = if vrr_on_demand {
-            "    variable-refresh-rate on-demand=true\n"
+        format_output_block_full(
+            name,
+            mode,
+            scale,
+            pos_x,
+            pos_y,
+            "normal",
+            if vrr_on_demand { "on-demand" } else { "off" },
+        )
+    }
+
+    /// Generate a full Niri `output` KDL block with transform and VRR mode (`off` | `on-demand` | `on`).
+    pub fn format_output_block_full(
+        name: &str,
+        mode: &str,
+        scale: f32,
+        pos_x: i32,
+        pos_y: i32,
+        transform: &str,
+        vrr_mode: &str,
+    ) -> String {
+        let mode_line = if mode.contains('x') {
+            format!("    mode \"{mode}\"\n")
+        } else {
+            String::new()
+        };
+        let xform_line = if matches!(transform, "90" | "180" | "270") {
+            format!("    transform \"{transform}\"\n")
+        } else {
+            String::new()
+        };
+        let vrr_line = match vrr_mode {
+            "on-demand" => "    variable-refresh-rate on-demand=true\n",
+            "on" => "    variable-refresh-rate\n",
+            _ => "",
+        };
+        format!(
+            "output \"{name}\" {{\n{mode_line}    scale {scale}\n{xform_line}    position x={pos_x} y={pos_y}\n{vrr_line}}}\n"
+        )
+    }
+
+    /// Generate a Niri `input {}` KDL block managed by SIGV Settings.
+    pub fn format_input_block(
+        accel_profile: &str,
+        accel_speed: f32,
+        natural_scroll: bool,
+        tap_to_click: bool,
+    ) -> String {
+        let prof = if accel_profile == "adaptive" {
+            "adaptive"
+        } else {
+            "flat"
+        };
+        let speed = accel_speed.clamp(-1.0, 1.0);
+        let tap_line = if tap_to_click { "        tap\n" } else { "" };
+        let nat_line = if natural_scroll {
+            "        natural-scroll\n"
         } else {
             ""
         };
         format!(
-            "output \"{name}\" {{\n    mode \"{mode}\"\n    scale {scale}\n    position x={pos_x} y={pos_y}\n{vrr_line}}}\n"
+            "input {{\n    mouse {{\n        accel-profile \"{prof}\"\n        accel-speed {speed:.2}\n    }}\n    touchpad {{\n{tap_line}{nat_line}        accel-profile \"{prof}\"\n        accel-speed {speed:.2}\n    }}\n}}\n"
         )
+    }
+
+    /// Replace or append a delimited `// >>> <marker> >>> ... // <<< <marker> <<<` block in KDL.
+    pub fn upsert_managed_block(src: &str, marker: &str, body: &str) -> String {
+        let begin = format!("// >>> {marker} >>>");
+        let end = format!("// <<< {marker} <<<");
+        let block = format!("{begin}\n{}{end}\n", body);
+        if let Some(start_idx) = src.find(&begin)
+            && let Some(end_rel) = src[start_idx..].find(&end)
+        {
+            let mut after_end = start_idx + end_rel + end.len();
+            if src[after_end..].starts_with('\n') {
+                after_end += 1;
+            }
+            let mut out = String::with_capacity(src.len() + block.len());
+            out.push_str(&src[..start_idx]);
+            out.push_str(&block);
+            out.push_str(&src[after_end..]);
+            return out;
+        }
+        let mut out = src.to_string();
+        if !out.is_empty() && !out.ends_with('\n') {
+            out.push('\n');
+        }
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str(&block);
+        out
     }
 
     /// Inspect raw `niri/config.kdl` text for SIGV integration readiness.
@@ -833,5 +949,21 @@ mod tests {
         assert!(health.has_blur_effect);
         assert!(health.has_prefer_no_csd);
         assert_eq!(health.output_names, vec!["eDP-1"]);
+
+        let kdl1 = niri_kdl::upsert_managed_block(
+            "prefer-no-csd\n",
+            "sigv-input",
+            &niri_kdl::format_input_block("flat", 0.0, true, true),
+        );
+        assert!(kdl1.contains("accel-profile \"flat\""));
+        assert!(kdl1.contains("natural-scroll"));
+        let kdl2 = niri_kdl::upsert_managed_block(
+            &kdl1,
+            "sigv-input",
+            &niri_kdl::format_input_block("adaptive", 0.35, false, true),
+        );
+        assert!(kdl2.contains("accel-profile \"adaptive\""));
+        assert!(!kdl2.contains("accel-profile \"flat\""));
+        assert_eq!(kdl2.matches("// >>> sigv-input >>>").count(), 1);
     }
 }

@@ -45,6 +45,14 @@ const ICON_MIC_MUTE_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" view
   <line x1="8" y1="13.5" x2="8" y2="15"/>
 </svg>"##;
 
+const ICON_CAFFEINE_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="#ffffff" stroke-width="1.5" stroke-linecap="square" stroke-linejoin="miter">
+  <rect x="2.5" y="5" width="8.5" height="7"/>
+  <path d="M11 6.5 H13.5 V10 H11"/>
+  <line x1="5" y1="2" x2="5" y2="3.5"/>
+  <line x1="8" y1="2" x2="8" y2="3.5"/>
+  <line x1="2" y1="14" x2="12" y2="14"/>
+</svg>"##;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TileKind {
     Wifi,
@@ -54,6 +62,7 @@ enum TileKind {
     Material,
     PowerProfile,
     MicMute,
+    Caffeine,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -79,6 +88,7 @@ fn parse_tile_spec(raw: &str) -> Option<TileSpec> {
         "material" | "blur" => (TileKind::Material, 1),
         "power_profile" | "power" | "perf" => (TileKind::PowerProfile, 1),
         "mic_mute" | "mic" => (TileKind::MicMute, 1),
+        "caffeine" | "keep_awake" | "inhibit" | "inhibit_lock" => (TileKind::Caffeine, 1),
         _ => return None,
     };
     let span = span_part.unwrap_or(default_span).clamp(1, 2);
@@ -243,6 +253,7 @@ pub struct ControlController {
     pub mic_pct: u32,
     pub mic_muted: bool,
     pub brightness_pct: u32,
+    pub slider_scroll_accum: f64,
 }
 
 impl Default for ControlController {
@@ -264,6 +275,7 @@ impl Default for ControlController {
             mic_pct: mic.min(100),
             mic_muted,
             brightness_pct: bri.min(100),
+            slider_scroll_accum: 0.0,
         }
     }
 }
@@ -673,6 +685,24 @@ impl ControlController {
                     if self.mic_muted { "Muted" } else { "Mic" },
                     self.mic_muted,
                     self.mic_muted,
+                ),
+                TileKind::Caffeine => (
+                    7_u8,
+                    "ctrl-caff",
+                    ICON_CAFFEINE_SVG,
+                    "Keep Awake",
+                    if config.power.inhibit_idle_lock {
+                        "Lock Inhibited"
+                    } else {
+                        "Auto-Lock On"
+                    },
+                    if config.power.inhibit_idle_lock {
+                        "Awake"
+                    } else {
+                        "Idle"
+                    },
+                    config.power.inhibit_idle_lock,
+                    false,
                 ),
             };
 

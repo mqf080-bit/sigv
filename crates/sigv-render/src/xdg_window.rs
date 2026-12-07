@@ -67,6 +67,19 @@ pub trait XdgWindowApp {
     fn is_animating(&self, now: Instant) -> bool;
     fn on_click(&mut self, widget: WidgetId, now: Instant) -> bool;
     fn on_drag(&mut self, widget: WidgetId, fraction_x: f32, now: Instant) -> bool;
+    fn on_drag_2d(
+        &mut self,
+        _widget: WidgetId,
+        _fraction_x: f32,
+        _fraction_y: f32,
+        _is_press: bool,
+        _now: Instant,
+    ) -> bool {
+        false
+    }
+    fn on_drag_end(&mut self, _widget: WidgetId, _now: Instant) -> bool {
+        false
+    }
     fn on_scroll(&mut self, target: Option<WidgetId>, delta_y: f64, now: Instant) -> bool;
     fn on_key(&mut self, event: ShellKeyEvent, now: Instant) -> bool;
     fn interaction_colors(&self) -> (Rgba8, Rgba8, Rgba8, bool);
@@ -803,6 +816,10 @@ fn is_fader_widget(wid: &WidgetId) -> bool {
     matches!(wid, WidgetId::Custom(s) if s.starts_with("fader:"))
 }
 
+fn is_2d_drag_widget(wid: &WidgetId) -> bool {
+    matches!(wid, WidgetId::Custom(s) if s.starts_with("pad2d:"))
+}
+
 impl PointerHandler for XdgHostState {
     fn pointer_frame(
         &mut self,
@@ -822,8 +839,14 @@ impl PointerHandler for XdgHostState {
             match ev.kind {
                 PointerEventKind::Enter { .. } | PointerEventKind::Motion { .. } => {
                     if let Some((drag_wid, drag_rect)) = self.active_drag.clone() {
-                        let frac = ((x - drag_rect.x) / drag_rect.w.max(1.0)).clamp(0.0, 1.0);
-                        if self.app.on_drag(drag_wid, frac, now) {
+                        let fx = ((x - drag_rect.x) / drag_rect.w.max(1.0)).clamp(0.0, 1.0);
+                        let fy = ((y - drag_rect.y) / drag_rect.h.max(1.0)).clamp(0.0, 1.0);
+                        let changed = if is_2d_drag_widget(&drag_wid) {
+                            self.app.on_drag_2d(drag_wid, fx, fy, false, now)
+                        } else {
+                            self.app.on_drag(drag_wid, fx, now)
+                        };
+                        if changed {
                             self.dirty = true;
                             needs_render = true;
                         }
@@ -840,7 +863,12 @@ impl PointerHandler for XdgHostState {
                     }
                 }
                 PointerEventKind::Leave { .. } => {
-                    self.active_drag = None;
+                    if let Some((drag_wid, _)) = self.active_drag.take()
+                        && self.app.on_drag_end(drag_wid, now)
+                    {
+                        self.dirty = true;
+                        needs_render = true;
+                    }
                     if self.c3.on_leave(now, motion_scale) {
                         self.dirty = true;
                         needs_render = true;
@@ -853,7 +881,15 @@ impl PointerHandler for XdgHostState {
                         .and_then(|sc| sc.hit_test_with_rect(x, y))
                         .map(|(w, r)| (w.clone(), r));
                     if let Some((widget, rect)) = hit {
-                        if is_fader_widget(&widget) {
+                        if is_2d_drag_widget(&widget) {
+                            let fx = ((x - rect.x) / rect.w.max(1.0)).clamp(0.0, 1.0);
+                            let fy = ((y - rect.y) / rect.h.max(1.0)).clamp(0.0, 1.0);
+                            self.active_drag = Some((widget.clone(), rect));
+                            if self.app.on_drag_2d(widget, fx, fy, true, now) {
+                                self.dirty = true;
+                                needs_render = true;
+                            }
+                        } else if is_fader_widget(&widget) {
                             let frac = ((x - rect.x) / rect.w.max(1.0)).clamp(0.0, 1.0);
                             self.active_drag = Some((widget.clone(), rect));
                             if self.app.on_drag(widget, frac, now) {
@@ -869,17 +905,26 @@ impl PointerHandler for XdgHostState {
                     }
                 }
                 PointerEventKind::Release { button: 0x110, .. } => {
-                    self.active_drag = None;
+                    if let Some((drag_wid, _)) = self.active_drag.take()
+                        && self.app.on_drag_end(drag_wid, now)
+                    {
+                        self.dirty = true;
+                        needs_render = true;
+                    }
                     if self.c3.on_release(now, motion_scale) {
                         self.dirty = true;
                         needs_render = true;
                     }
                 }
                 PointerEventKind::Axis { vertical, .. } => {
+                    // Normalize into logical pixels: 1 discrete mouse wheel detent = 48px,
+                    // high-res wheel scales proportionally, and touchpad uses 2.4x responsive gain.
                     let delta = if vertical.discrete != 0 {
-                        f64::from(vertical.discrete)
+                        f64::from(vertical.discrete) * 48.0
+                    } else if vertical.value120 != 0 {
+                        (f64::from(vertical.value120) / 120.0) * 48.0
                     } else {
-                        vertical.absolute
+                        vertical.absolute * 2.4
                     };
                     if delta.abs() > 0.01 {
                         let target = self

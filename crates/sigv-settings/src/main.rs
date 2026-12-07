@@ -467,4 +467,114 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn s2_part2_motion_power_input_system_interactions() {
+        let dir = temp_config_dir("s2-part2");
+        let now = Instant::now();
+        let mut app = SettingsApp::load(dir.clone(), Some(DomainId::Appearance), None);
+        app.inject_mock_backends();
+
+        // 1) Interactive Motion Bezier dragging strictly clamps y1, y2 in [0.0, 1.0] & saves on release
+        app.domain = DomainId::Motion;
+        assert!(app.on_drag_2d(
+            WidgetId::Custom("pad2d:motion_bezier".into()),
+            0.25,
+            0.15,
+            true,
+            now,
+        ));
+        assert_eq!(app.config.motion.personality, "custom");
+        assert!(
+            (0.0..=1.0).contains(&app.config.motion.enter_bezier[1])
+                && (0.0..=1.0).contains(&app.config.motion.enter_bezier[3])
+        );
+        assert!(app.on_drag_end(WidgetId::Custom("pad2d:motion_bezier".into()), now));
+        assert!(app.on_click(WidgetId::Custom("motion:preview".into()), now));
+        assert!(app.is_animating(now));
+
+        // 2) Power profile, AC/Battery lid-sleep policy, Keep Awake, and 80% cap persist to power.toml
+        app.domain = DomainId::Power;
+        assert!(app.on_click(WidgetId::Custom("power:profile:performance".into()), now));
+        assert_eq!(app.config.power.profile, "performance");
+        assert!(app.on_click(WidgetId::Custom("power:inhibit".into()), now));
+        assert!(app.config.power.inhibit_idle_lock);
+        assert!(app.on_click(WidgetId::Custom("power:lid_ac:ignore".into()), now));
+        assert_eq!(app.config.power.lid_action_ac, "ignore");
+        assert!(app.on_click(WidgetId::Custom("power:defer_media".into()), now));
+        assert!(!app.config.power.defer_sleep_while_media);
+        assert!(app.on_click(WidgetId::Custom("power:lock_sleep".into()), now));
+        assert!(!app.config.power.lock_on_sleep);
+        assert!(app.on_click(WidgetId::Custom("power:limit80".into()), now));
+        assert!(!app.config.power.charge_limit_enabled);
+        assert_eq!(app.config.power.charge_limit_pct, 100);
+
+        // 3) Input & Fcitx5 IM toggle + Niri pointer speed
+        app.domain = DomainId::Input;
+        assert!(app.on_click(WidgetId::Custom("input:fcitx:toggle".into()), now));
+        assert_eq!(app.input_sys.fcitx5_im_name, "pinyin");
+        assert!(app.on_drag(WidgetId::Custom("fader:accel_speed".into()), 0.75, now));
+        assert!((app.accel_speed - 0.5).abs() < 0.06);
+
+        // 4) Expandable Default Apps selection in System domain
+        app.domain = DomainId::System;
+        assert_eq!(app.default_apps.slots.len(), 10);
+        assert!(app.on_click(WidgetId::Custom("apps:toggle:0".into()), now));
+        assert_eq!(app.expanded_app_slot, Some(0));
+        assert!(app.on_click(WidgetId::Custom("apps:set:0:1".into()), now));
+        assert_eq!(app.default_apps.slots[0].current_id, "chromium.desktop");
+        assert_eq!(app.expanded_app_slot, None);
+
+        let reloaded = SigvConfig::load_from_dir(&dir).expect("reload persisted s2-part2 config");
+        assert_eq!(reloaded.motion.personality, "custom");
+        assert_eq!(reloaded.power.profile, "performance");
+        assert!(!reloaded.power.lock_on_sleep);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn s2_part2_visual_snapshots() {
+        let mut renderer = match OffscreenRenderer::new() {
+            Ok(r) => r,
+            Err(SnapshotError::Gpu(_)) => {
+                eprintln!("skipping s2_part2_visual_snapshots: no GPU adapter available");
+                return;
+            }
+            Err(err) => panic!("unexpected OffscreenRenderer init error: {err}"),
+        };
+        let dir = temp_config_dir("s2-part2-snap");
+        let now = Instant::now();
+        let clear_dark = Rgba8::rgb(12, 13, 15);
+
+        for (dom, path) in [
+            (DomainId::Displays, "/tmp/sigv-s2-part2-displays.png"),
+            (DomainId::Motion, "/tmp/sigv-s2-part2-motion.png"),
+            (DomainId::Power, "/tmp/sigv-s2-part2-power.png"),
+            (DomainId::Input, "/tmp/sigv-s2-part2-input.png"),
+            (DomainId::System, "/tmp/sigv-s2-part2-system.png"),
+        ] {
+            let mut app = SettingsApp::load(dir.clone(), Some(DomainId::Appearance), None);
+            app.inject_mock_backends();
+            app.domain = dom;
+            if dom == DomainId::System {
+                app.expanded_app_slot = Some(1);
+            }
+            let out = PathBuf::from(path);
+            renderer
+                .render_element_to_png(
+                    app.build(1280.0, 800.0, 1.25, now),
+                    1280,
+                    800,
+                    1.25,
+                    clear_dark,
+                    SceneInteraction::default(),
+                    &out,
+                )
+                .expect("render s2-part2 png");
+            assert!(out.exists());
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

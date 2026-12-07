@@ -7,6 +7,8 @@
 //! `SIGV_LIVE_DOMAINS`), returning deterministic mock snapshots when a domain is isolated.
 
 use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use serde::{Deserialize, Serialize};
@@ -832,6 +834,751 @@ fn codec_sort_rank(label: &str) -> u8 {
     }
 }
 
+/* ---------------------------------------------------------------- Power & Battery (powerprofilesctl + sysfs) */
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PowerSysState {
+    pub active_profile: String,
+    pub available_profiles: Vec<String>,
+    pub battery_name: Option<String>,
+    pub battery_pct: Option<u32>,
+    pub battery_status: String,
+    pub charge_threshold_path: Option<String>,
+    pub charge_threshold_pct: Option<u32>,
+    pub live: bool,
+}
+
+/// Deterministic mock Power & Battery snapshot for isolated sandboxes and tests.
+pub fn mock_power_state() -> PowerSysState {
+    PowerSysState {
+        active_profile: "balanced".into(),
+        available_profiles: vec![
+            "power-saver".into(),
+            "balanced".into(),
+            "performance".into(),
+        ],
+        battery_name: Some("BAT0".into()),
+        battery_pct: Some(79),
+        battery_status: "Not charging".into(),
+        charge_threshold_path: Some("/sys/class/power_supply/BAT0/charge_control_end_threshold".into()),
+        charge_threshold_pct: Some(80),
+        live: false,
+    }
+}
+
+/// Query active power profile (`powerprofilesctl`) and sysfs battery charge conservation limit.
+pub fn query_power_state() -> PowerSysState {
+    if !HardwarePolicy::from_env().is_live(LiveDomain::Power) {
+        return mock_power_state();
+    }
+
+    let active_profile = run_cmd_stdout("powerprofilesctl", &["get"])
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "balanced".into());
+
+    let available_profiles = run_cmd_stdout("powerprofilesctl", &["list"])
+        .map(|raw| parse_powerprofilesctl_list(&raw))
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| {
+            vec![
+                "power-saver".into(),
+                "balanced".into(),
+                "performance".into(),
+            ]
+        });
+
+    let (battery_name, battery_pct, battery_status, charge_threshold_path, charge_threshold_pct) =
+        inspect_sysfs_battery();
+
+    PowerSysState {
+        active_profile,
+        available_profiles,
+        battery_name,
+        battery_pct,
+        battery_status,
+        charge_threshold_path,
+        charge_threshold_pct,
+        live: true,
+    }
+}
+
+pub fn set_power_profile_sys(profile: &str) -> bool {
+    if !HardwarePolicy::from_env().is_live(LiveDomain::Power) {
+        return false;
+    }
+    if !matches!(profile, "power-saver" | "balanced" | "performance") {
+        return false;
+    }
+    Command::new("powerprofilesctl")
+        .args(["set", profile])
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+/// Write a battery charge end threshold (`60..=100`) to sysfs (direct write, then `pkexec` fallback).
+pub fn set_battery_charge_threshold(path: &str, pct: u32) -> Result<String, String> {
+    if !HardwarePolicy::from_env().is_live(LiveDomain::Power)
+        || std::env::var_os("SIGV_ISOLATED").as_deref() == Some(std::ffi::OsStr::new("1"))
+    {
+        return Ok(format!("Battery charge limit set to {pct}% (isolated mock)"));
+    }
+    if !path.starts_with("/sys/class/power_supply/") {
+        return Err("Invalid sysfs battery threshold path".into());
+    }
+    let val = pct.clamp(60, 100).to_string();
+    if fs::write(path, format!("{val}\n")).is_ok() {
+        return Ok(format!("Applied hardware charge limit {val}%"));
+    }
+    let out = Command::new("pkexec")
+        .args([
+            "sh",
+            "-c",
+            "printf '%s\\n' \"$1\" > \"$2\"",
+            "_",
+            &val,
+            path,
+        ])
+        .output()
+        .map_err(|e| format!("pkexec unavailable: {e}"))?;
+    if out.status.success() {
+        Ok(format!("Applied hardware charge limit {val}%"))
+    } else {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        Err(if err.is_empty() {
+            "Charge threshold update cancelled or denied".into()
+        } else {
+            err
+        })
+    }
+}
+
+fn parse_powerprofilesctl_list(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim().trim_start_matches('*').trim();
+        if let Some(name) = trimmed.strip_suffix(':')
+            && matches!(name, "power-saver" | "balanced" | "performance")
+            && !out.iter().any(|p| p == name)
+        {
+            out.push(name.to_string());
+        }
+    }
+    out
+}
+
+fn inspect_sysfs_battery() -> (Option<String>, Option<u32>, String, Option<String>, Option<u32>) {
+    let dir = Path::new("/sys/class/power_supply");
+    let Ok(entries) = fs::read_dir(dir) else {
+        return (None, None, "AC / No Battery".into(), None, None);
+    };
+    let mut names: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+    names.sort();
+    for p in names {
+        let Some(fname) = p.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !fname.starts_with("BAT") {
+            continue;
+        }
+        let pct = fs::read_to_string(p.join("capacity"))
+            .ok()
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            .map(|v| v.min(100));
+        let status = fs::read_to_string(p.join("status"))
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "Unknown".into());
+        let thresh_file = [
+            "charge_control_end_threshold",
+            "charge_stop_threshold",
+        ]
+        .iter()
+        .map(|f| p.join(f))
+        .find(|cand| cand.exists());
+        let thresh_pct = thresh_file
+            .as_ref()
+            .and_then(|tf| fs::read_to_string(tf).ok())
+            .and_then(|s| s.trim().parse::<u32>().ok());
+        return (
+            Some(fname.to_string()),
+            pct,
+            status,
+            thresh_file.map(|tf| tf.to_string_lossy().into_owned()),
+            thresh_pct,
+        );
+    }
+    (None, None, "AC / No Battery".into(), None, None)
+}
+
+/* ---------------------------------------------------------------- Input & Fcitx5 IME */
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct InputSysState {
+    pub fcitx5_running: bool,
+    pub fcitx5_state: u8, // 0 = stopped, 1 = inactive (EN), 2 = active (IME)
+    pub fcitx5_im_name: String,
+    pub configtool_available: bool,
+    pub live: bool,
+}
+
+pub fn mock_input_state() -> InputSysState {
+    InputSysState {
+        fcitx5_running: true,
+        fcitx5_state: 1,
+        fcitx5_im_name: "keyboard-us".into(),
+        configtool_available: true,
+        live: false,
+    }
+}
+
+pub fn query_input_state() -> InputSysState {
+    let isolated = std::env::var("SIGV_ISOLATED").as_deref() == Ok("1");
+    if isolated {
+        return mock_input_state();
+    }
+    let state_num = run_cmd_stdout("fcitx5-remote", &[])
+        .and_then(|s| s.trim().parse::<u8>().ok())
+        .unwrap_or(0);
+    let running = state_num > 0;
+    let im_name = if running {
+        run_cmd_stdout("fcitx5-remote", &["-n"])
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "fcitx5".into())
+    } else {
+        "Not Running".into()
+    };
+    let configtool_available = Command::new("which")
+        .arg("fcitx5-configtool")
+        .output()
+        .is_ok_and(|o| o.status.success());
+
+    InputSysState {
+        fcitx5_running: running,
+        fcitx5_state: state_num,
+        fcitx5_im_name: im_name,
+        configtool_available,
+        live: true,
+    }
+}
+
+pub fn toggle_fcitx5_im() -> bool {
+    if std::env::var("SIGV_ISOLATED").as_deref() == Ok("1") {
+        return false;
+    }
+    Command::new("fcitx5-remote")
+        .arg("-t")
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+pub fn launch_fcitx5_configtool() -> bool {
+    Command::new("fcitx5-configtool").spawn().is_ok()
+}
+
+/* ---------------------------------------------------------------- Default Apps (xdg-mime + xdg-terminals) */
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DesktopAppEntry {
+    pub desktop_id: String,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DefaultAppSlot {
+    pub key: &'static str,
+    pub label: &'static str,
+    pub mime: &'static str,
+    pub extra_mimes: &'static [&'static str],
+    pub is_terminal: bool,
+    pub current_id: String,
+    pub current_name: String,
+    pub candidates: Vec<DesktopAppEntry>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct DefaultAppsState {
+    pub slots: Vec<DefaultAppSlot>,
+    pub live: bool,
+    pub writable: bool,
+}
+
+struct DefaultAppSpec {
+    key: &'static str,
+    label: &'static str,
+    mime: &'static str,
+    extra_mimes: &'static [&'static str],
+    is_terminal: bool,
+}
+
+const DEFAULT_APP_SPECS: [DefaultAppSpec; 10] = [
+    DefaultAppSpec {
+        key: "browser",
+        label: "Web Browser",
+        mime: "x-scheme-handler/https",
+        extra_mimes: &["x-scheme-handler/http", "text/html"],
+        is_terminal: false,
+    },
+    DefaultAppSpec {
+        key: "terminal",
+        label: "Terminal Emulator",
+        mime: "xdg-terminals.list",
+        extra_mimes: &[],
+        is_terminal: true,
+    },
+    DefaultAppSpec {
+        key: "files",
+        label: "File Manager",
+        mime: "inode/directory",
+        extra_mimes: &[],
+        is_terminal: false,
+    },
+    DefaultAppSpec {
+        key: "editor",
+        label: "Text & Code Editor",
+        mime: "text/plain",
+        extra_mimes: &[],
+        is_terminal: false,
+    },
+    DefaultAppSpec {
+        key: "image",
+        label: "Image Viewer",
+        mime: "image/png",
+        extra_mimes: &["image/jpeg", "image/webp"],
+        is_terminal: false,
+    },
+    DefaultAppSpec {
+        key: "audio",
+        label: "Audio Player",
+        mime: "audio/mpeg",
+        extra_mimes: &["audio/flac", "audio/ogg"],
+        is_terminal: false,
+    },
+    DefaultAppSpec {
+        key: "video",
+        label: "Video Player",
+        mime: "video/mp4",
+        extra_mimes: &["video/x-matroska", "video/webm"],
+        is_terminal: false,
+    },
+    DefaultAppSpec {
+        key: "pdf",
+        label: "PDF / Document Reader",
+        mime: "application/pdf",
+        extra_mimes: &[],
+        is_terminal: false,
+    },
+    DefaultAppSpec {
+        key: "archive",
+        label: "Archive Manager",
+        mime: "application/zip",
+        extra_mimes: &["application/x-tar", "application/gzip"],
+        is_terminal: false,
+    },
+    DefaultAppSpec {
+        key: "mail",
+        label: "Email Client",
+        mime: "x-scheme-handler/mailto",
+        extra_mimes: &[],
+        is_terminal: false,
+    },
+];
+
+pub fn mock_default_apps() -> DefaultAppsState {
+    let mk = |id: &str, name: &str| DesktopAppEntry {
+        desktop_id: id.into(),
+        name: name.into(),
+    };
+    DefaultAppsState {
+        slots: vec![
+            DefaultAppSlot {
+                key: "browser",
+                label: "Web Browser",
+                mime: "x-scheme-handler/https",
+                extra_mimes: &["x-scheme-handler/http", "text/html"],
+                is_terminal: false,
+                current_id: "firefox.desktop".into(),
+                current_name: "Firefox".into(),
+                candidates: vec![
+                    mk("firefox.desktop", "Firefox"),
+                    mk("chromium.desktop", "Chromium"),
+                ],
+            },
+            DefaultAppSlot {
+                key: "terminal",
+                label: "Terminal Emulator",
+                mime: "xdg-terminals.list",
+                extra_mimes: &[],
+                is_terminal: true,
+                current_id: "kitty.desktop".into(),
+                current_name: "kitty".into(),
+                candidates: vec![
+                    mk("kitty.desktop", "kitty"),
+                    mk("foot.desktop", "Foot"),
+                    mk("org.kde.konsole.desktop", "Konsole"),
+                ],
+            },
+            DefaultAppSlot {
+                key: "files",
+                label: "File Manager",
+                mime: "inode/directory",
+                extra_mimes: &[],
+                is_terminal: false,
+                current_id: "org.kde.dolphin.desktop".into(),
+                current_name: "Dolphin".into(),
+                candidates: vec![
+                    mk("org.kde.dolphin.desktop", "Dolphin"),
+                    mk("thunar.desktop", "Thunar"),
+                ],
+            },
+            DefaultAppSlot {
+                key: "editor",
+                label: "Text & Code Editor",
+                mime: "text/plain",
+                extra_mimes: &[],
+                is_terminal: false,
+                current_id: "org.kde.kate.desktop".into(),
+                current_name: "Kate".into(),
+                candidates: vec![
+                    mk("org.kde.kate.desktop", "Kate"),
+                    mk("code.desktop", "Visual Studio Code"),
+                ],
+            },
+            DefaultAppSlot {
+                key: "image",
+                label: "Image Viewer",
+                mime: "image/png",
+                extra_mimes: &["image/jpeg", "image/webp"],
+                is_terminal: false,
+                current_id: "org.kde.gwenview.desktop".into(),
+                current_name: "Gwenview".into(),
+                candidates: vec![
+                    mk("org.kde.gwenview.desktop", "Gwenview"),
+                    mk("imv.desktop", "imv"),
+                ],
+            },
+            DefaultAppSlot {
+                key: "audio",
+                label: "Audio Player",
+                mime: "audio/mpeg",
+                extra_mimes: &["audio/flac", "audio/ogg"],
+                is_terminal: false,
+                current_id: "org.kde.elisa.desktop".into(),
+                current_name: "Elisa".into(),
+                candidates: vec![
+                    mk("org.kde.elisa.desktop", "Elisa"),
+                    mk("mpv.desktop", "mpv"),
+                ],
+            },
+            DefaultAppSlot {
+                key: "video",
+                label: "Video Player",
+                mime: "video/mp4",
+                extra_mimes: &["video/x-matroska", "video/webm"],
+                is_terminal: false,
+                current_id: "mpv.desktop".into(),
+                current_name: "mpv".into(),
+                candidates: vec![
+                    mk("mpv.desktop", "mpv"),
+                    mk("vlc.desktop", "VLC Media Player"),
+                ],
+            },
+            DefaultAppSlot {
+                key: "pdf",
+                label: "PDF / Document Reader",
+                mime: "application/pdf",
+                extra_mimes: &[],
+                is_terminal: false,
+                current_id: "org.kde.okular.desktop".into(),
+                current_name: "Okular".into(),
+                candidates: vec![
+                    mk("org.kde.okular.desktop", "Okular"),
+                    mk("firefox.desktop", "Firefox"),
+                ],
+            },
+            DefaultAppSlot {
+                key: "archive",
+                label: "Archive Manager",
+                mime: "application/zip",
+                extra_mimes: &["application/x-tar", "application/gzip"],
+                is_terminal: false,
+                current_id: "org.kde.ark.desktop".into(),
+                current_name: "Ark".into(),
+                candidates: vec![mk("org.kde.ark.desktop", "Ark")],
+            },
+            DefaultAppSlot {
+                key: "mail",
+                label: "Email Client",
+                mime: "x-scheme-handler/mailto",
+                extra_mimes: &[],
+                is_terminal: false,
+                current_id: String::new(),
+                current_name: "Unset".into(),
+                candidates: vec![mk("thunderbird.desktop", "Thunderbird")],
+            },
+        ],
+        live: false,
+        writable: false,
+    }
+}
+
+struct ParsedDesktopInfo {
+    id: String,
+    name: String,
+    mimes: Vec<String>,
+    is_terminal: bool,
+}
+
+fn xdg_terminals_list_path() -> Option<PathBuf> {
+    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME")
+        && !xdg.is_empty()
+    {
+        return Some(PathBuf::from(xdg).join("xdg-terminals.list"));
+    }
+    let home = std::env::var("HOME").ok()?;
+    Some(PathBuf::from(home).join(".config/xdg-terminals.list"))
+}
+
+fn read_default_terminal_id() -> String {
+    let paths: Vec<PathBuf> = [
+        xdg_terminals_list_path(),
+        std::env::var("HOME")
+            .ok()
+            .map(|h| PathBuf::from(h).join(".config/xdg-terminals.list")),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    for p in paths {
+        if let Ok(raw) = fs::read_to_string(p) {
+            for line in raw.lines() {
+                let t = line.trim();
+                if !t.is_empty() && !t.starts_with('#') {
+                    return t.to_string();
+                }
+            }
+        }
+    }
+    String::new()
+}
+
+/// Query real installed `.desktop` handlers and current `xdg-mime` / `xdg-terminals.list` defaults.
+/// Discovery is 100% read-only so real installed apps are visible even inside nested dev sandboxes;
+/// mutations are guarded by `writable` when `SIGV_ISOLATED=1`.
+pub fn query_default_apps() -> DefaultAppsState {
+    let isolated = std::env::var("SIGV_ISOLATED").as_deref() == Ok("1");
+    let catalog = scan_desktop_catalog();
+    if catalog.is_empty() && isolated {
+        return mock_default_apps();
+    }
+    let mut slots = Vec::with_capacity(DEFAULT_APP_SPECS.len());
+    for spec in &DEFAULT_APP_SPECS {
+        let mut candidates: Vec<DesktopAppEntry> = catalog
+            .iter()
+            .filter(|entry| {
+                if spec.is_terminal {
+                    entry.is_terminal
+                } else {
+                    entry.mimes.iter().any(|m| {
+                        m == spec.mime || spec.extra_mimes.iter().any(|ex| ex == m)
+                    })
+                }
+            })
+            .map(|entry| DesktopAppEntry {
+                desktop_id: entry.id.clone(),
+                name: entry.name.clone(),
+            })
+            .collect();
+        candidates.sort_by_key(|a| a.name.to_ascii_lowercase());
+        candidates.dedup_by(|a, b| a.desktop_id == b.desktop_id);
+
+        let current_id = if spec.is_terminal {
+            let saved = read_default_terminal_id();
+            if !saved.is_empty() {
+                saved
+            } else {
+                candidates
+                    .first()
+                    .map(|c| c.desktop_id.clone())
+                    .unwrap_or_default()
+            }
+        } else {
+            run_cmd_stdout("xdg-mime", &["query", "default", spec.mime])
+                .map(|s| s.trim().to_string())
+                .unwrap_or_default()
+        };
+
+        let current_name = candidates
+            .iter()
+            .find(|c| c.desktop_id == current_id)
+            .map(|c| c.name.clone())
+            .or_else(|| {
+                catalog
+                    .iter()
+                    .find(|e| e.id == current_id)
+                    .map(|e| e.name.clone())
+            })
+            .unwrap_or_else(|| {
+                if current_id.is_empty() {
+                    "Unset".into()
+                } else {
+                    current_id.trim_end_matches(".desktop").to_string()
+                }
+            });
+
+        if !current_id.is_empty() && !candidates.iter().any(|c| c.desktop_id == current_id) {
+            candidates.insert(
+                0,
+                DesktopAppEntry {
+                    desktop_id: current_id.clone(),
+                    name: current_name.clone(),
+                },
+            );
+        }
+        candidates.truncate(12);
+
+        slots.push(DefaultAppSlot {
+            key: spec.key,
+            label: spec.label,
+            mime: spec.mime,
+            extra_mimes: spec.extra_mimes,
+            is_terminal: spec.is_terminal,
+            current_id,
+            current_name,
+            candidates,
+        });
+    }
+    DefaultAppsState {
+        slots,
+        live: true,
+        writable: !isolated,
+    }
+}
+
+/// Apply a default application across all MIME types in a slot (or `xdg-terminals.list` for Terminal).
+pub fn set_default_app_slot(desktop_id: &str, slot: &DefaultAppSlot) -> bool {
+    if std::env::var("SIGV_ISOLATED").as_deref() == Ok("1") || desktop_id.trim().is_empty() {
+        return false;
+    }
+    if slot.is_terminal {
+        let Some(path) = xdg_terminals_list_path() else {
+            return false;
+        };
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        return fs::write(&path, format!("# Managed by SIGV Settings\n{desktop_id}\n")).is_ok();
+    }
+    let mut ok = Command::new("xdg-mime")
+        .args(["default", desktop_id, slot.mime])
+        .status()
+        .is_ok_and(|s| s.success());
+    for extra in slot.extra_mimes {
+        ok &= Command::new("xdg-mime")
+            .args(["default", desktop_id, extra])
+            .status()
+            .is_ok_and(|s| s.success());
+    }
+    ok
+}
+
+fn scan_desktop_catalog() -> Vec<ParsedDesktopInfo> {
+    let mut dirs = vec![
+        PathBuf::from("/usr/share/applications"),
+        PathBuf::from("/usr/local/share/applications"),
+    ];
+    if let Ok(home) = std::env::var("HOME") {
+        dirs.push(PathBuf::from(&home).join(".local/share/applications"));
+        dirs.push(PathBuf::from(home).join(".local/share/flatpak/exports/share/applications"));
+    }
+    dirs.push(PathBuf::from("/var/lib/flatpak/exports/share/applications"));
+
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut out = Vec::new();
+    for dir in dirs {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("desktop") {
+                continue;
+            }
+            let Some(id) = path.file_name().and_then(|n| n.to_str()).map(String::from) else {
+                continue;
+            };
+            if !seen.insert(id.clone()) {
+                continue;
+            }
+            let Ok(raw) = fs::read_to_string(&path) else {
+                continue;
+            };
+            if let Some((name, mimes, is_terminal)) = parse_desktop_entry_info(&raw) {
+                out.push(ParsedDesktopInfo {
+                    id,
+                    name,
+                    mimes,
+                    is_terminal,
+                });
+            }
+        }
+    }
+    out
+}
+
+fn parse_desktop_entry_info(raw: &str) -> Option<(String, Vec<String>, bool)> {
+    let mut in_main = false;
+    let mut name: Option<String> = None;
+    let mut mimes: Vec<String> = Vec::new();
+    let mut is_terminal = false;
+    let mut hidden = false;
+
+    for line in raw.lines() {
+        let t = line.trim();
+        if t.starts_with('[') && t.ends_with(']') {
+            in_main = t == "[Desktop Entry]";
+            continue;
+        }
+        if !in_main || t.is_empty() || t.starts_with('#') {
+            continue;
+        }
+        if let Some(val) = t.strip_prefix("NoDisplay=") {
+            if val.trim().eq_ignore_ascii_case("true") {
+                hidden = true;
+            }
+        } else if let Some(val) = t.strip_prefix("Hidden=") {
+            if val.trim().eq_ignore_ascii_case("true") {
+                hidden = true;
+            }
+        } else if name.is_none()
+            && let Some(val) = t.strip_prefix("Name=")
+        {
+            let cleaned = val.trim();
+            if !cleaned.is_empty() {
+                name = Some(cleaned.to_string());
+            }
+        } else if let Some(val) = t.strip_prefix("MimeType=") {
+            for part in val.split(';') {
+                let m = part.trim();
+                if !m.is_empty() {
+                    mimes.push(m.to_string());
+                }
+            }
+        } else if let Some(val) = t.strip_prefix("Categories=")
+            && val.split(';').any(|c| c.trim() == "TerminalEmulator")
+        {
+            is_terminal = true;
+        }
+    }
+
+    if hidden || (mimes.is_empty() && !is_terminal) {
+        return None;
+    }
+    Some((name?, mimes, is_terminal))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -910,5 +1657,27 @@ mod tests {
         assert_eq!(dev.name, "WH-1000XM5");
         assert!(dev.paired && dev.trusted && dev.connected);
         assert_eq!(dev.battery_pct, Some(86));
+    }
+
+    #[test]
+    fn parses_powerprofilesctl_and_desktop_mime_entries() {
+        let pplist = "  performance:\n    CpuDriver: intel_pstate\n* balanced:\n    CpuDriver: intel_pstate\n  power-saver:\n";
+        let profs = parse_powerprofilesctl_list(pplist);
+        assert_eq!(profs, vec!["performance", "balanced", "power-saver"]);
+
+        let desktop = "[Desktop Entry]\nName=Firefox\nExec=firefox %u\nMimeType=text/html;x-scheme-handler/https;application/pdf;\n";
+        let (name, mimes, is_term) = parse_desktop_entry_info(desktop).expect("valid desktop entry");
+        assert_eq!(name, "Firefox");
+        assert!(!is_term);
+        assert!(mimes.contains(&"x-scheme-handler/https".to_string()));
+        assert!(mimes.contains(&"application/pdf".to_string()));
+
+        let term_desktop = "[Desktop Entry]\nName=kitty\nCategories=System;TerminalEmulator;\n";
+        let (tname, _, term_flag) = parse_desktop_entry_info(term_desktop).expect("terminal entry");
+        assert_eq!(tname, "kitty");
+        assert!(term_flag);
+
+        let hidden = "[Desktop Entry]\nName=Internal\nNoDisplay=true\nMimeType=image/png;\n";
+        assert!(parse_desktop_entry_info(hidden).is_none());
     }
 }

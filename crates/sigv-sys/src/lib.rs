@@ -95,6 +95,10 @@ pub struct BatterySnapshot {
     pub percentage: f64,
     pub charging: bool,
     pub time_to_empty_secs: i64,
+    #[serde(default)]
+    pub on_battery: bool,
+    #[serde(default)]
+    pub lid_closed: bool,
 }
 
 impl Default for BatterySnapshot {
@@ -103,6 +107,8 @@ impl Default for BatterySnapshot {
             percentage: 82.0,
             charging: false,
             time_to_empty_secs: 0,
+            on_battery: true,
+            lid_closed: false,
         }
     }
 }

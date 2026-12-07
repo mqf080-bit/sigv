@@ -4,6 +4,7 @@
 //! atomic modular TOML persistence (`inotify` hot-reload with `sigv-daemon`), live OKLCH chroma
 //! previews, Niri output topology discovery, and the closed-by-default slide-out Right Inspector.
 
+use std::cell::Cell;
 use std::collections::BTreeSet;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
@@ -27,11 +28,13 @@ use sigv_render::wallpaper::{decode_wallpaper_image, rasterize_dynamic_image_rgb
 use sigv_render::wayland::{Keysym, ShellKeyEvent};
 use sigv_render::xdg_window::{Sender as XdgSender, XdgWindowApp};
 use sigv_sys::settings_sys::{
-    AudioTopology, BluetoothState, NetworkState, bt_device_action, bt_scan_burst_secs,
-    connect_wifi_network, disconnect_wifi_network, forget_wifi_network, query_audio_topology,
-    query_bluetooth_state, query_network_state, set_bt_card_profile, set_bt_discoverable,
-    set_bt_powered, set_default_audio_sink, set_default_audio_source, set_wifi_radio,
-    toggle_vpn_connection,
+    AudioTopology, BluetoothState, DefaultAppsState, InputSysState, NetworkState, PowerSysState,
+    bt_device_action, bt_scan_burst_secs, connect_wifi_network, disconnect_wifi_network,
+    forget_wifi_network, launch_fcitx5_configtool, query_audio_topology, query_bluetooth_state,
+    query_default_apps, query_input_state, query_network_state, query_power_state,
+    set_battery_charge_threshold, set_bt_card_profile, set_bt_discoverable, set_bt_powered,
+    set_default_app_slot, set_default_audio_sink, set_default_audio_source, set_power_profile_sys,
+    set_wifi_radio, toggle_fcitx5_im, toggle_vpn_connection,
 };
 
 use crate::ui::build_settings_window;
@@ -208,22 +211,33 @@ pub struct WallpaperThumb {
 #[derive(Debug, Clone)]
 pub struct DisplayOutputInfo {
     pub name: String,
+    pub make_model: String,
     pub mode: String,
+    pub available_modes: Vec<String>,
     pub logical_w: u32,
     pub logical_h: u32,
+    pub pos_x: i32,
+    pub pos_y: i32,
     pub scale: f32,
+    pub transform: String,
     pub vrr_mode: String,
+    pub vrr_supported: bool,
     pub primary: bool,
 }
 
 enum AsyncBackendMsg {
-    NetworkRefreshed {
+    Network {
         state: NetworkState,
         banner: Option<String>,
         tag: &'static str,
     },
-    BluetoothRefreshed {
+    Bluetooth {
         state: BluetoothState,
+        banner: Option<String>,
+        tag: &'static str,
+    },
+    Power {
+        state: PowerSysState,
         banner: Option<String>,
         tag: &'static str,
     },
@@ -250,8 +264,9 @@ pub struct SettingsApp {
     pub search_focused: bool,
     pub search_query: String,
 
-    // Canvas vertical scroll offset
+    // Canvas vertical scroll offset & viewport height tracking for accurate architectural scrollbar
     pub canvas_scroll: f32,
+    pub viewport_h: Cell<f32>,
 
     // Async background worker wakeup channel (Zero-Idle calloop integration)
     wakeup_tx: Option<XdgSender<String>>,
@@ -277,8 +292,25 @@ pub struct SettingsApp {
     bt_loaded: bool,
     pub bt_scan_busy: bool,
 
+    pub power_sys: PowerSysState,
+    power_loaded: bool,
+
+    pub input_sys: InputSysState,
+    input_loaded: bool,
     pub accel_profile: String,
+    pub accel_speed: f32,
     pub natural_scroll: bool,
+    pub tap_to_click: bool,
+
+    pub default_apps: DefaultAppsState,
+    default_apps_loaded: bool,
+    pub expanded_app_slot: Option<usize>,
+
+    // Interactive Motion Cubic-Bezier editor state (S2 Part 2)
+    pub motion_edit_exit: bool,
+    pub active_bezier_handle: u8,
+    motion_preview_started: Option<Instant>,
+
     pub displays: Vec<DisplayOutputInfo>,
     pub selected_display: usize,
     pub niri_kdl_health: niri_kdl::NiriKdlHealth,
@@ -324,6 +356,7 @@ impl SettingsApp {
             search_focused: false,
             search_query: String::new(),
             canvas_scroll: 0.0,
+            viewport_h: Cell::new(700.0),
             wakeup_tx: None,
             async_inbox: Arc::new(Mutex::new(Vec::new())),
             audio_topo: AudioTopology::default(),
@@ -342,8 +375,20 @@ impl SettingsApp {
             bt_state: BluetoothState::default(),
             bt_loaded: false,
             bt_scan_busy: false,
+            power_sys: PowerSysState::default(),
+            power_loaded: false,
+            input_sys: InputSysState::default(),
+            input_loaded: false,
             accel_profile: "flat".into(),
+            accel_speed: 0.0,
             natural_scroll: true,
+            tap_to_click: true,
+            default_apps: DefaultAppsState::default(),
+            default_apps_loaded: false,
+            expanded_app_slot: None,
+            motion_edit_exit: false,
+            active_bezier_handle: 1,
+            motion_preview_started: None,
             displays,
             selected_display: 0,
             niri_kdl_health,
@@ -402,6 +447,9 @@ impl SettingsApp {
             DomainId::Audio if !self.audio_loaded => self.refresh_audio(),
             DomainId::Network if !self.net_loaded => self.refresh_network(false),
             DomainId::Bluetooth if !self.bt_loaded => self.refresh_bluetooth(),
+            DomainId::Power if !self.power_loaded => self.refresh_power(),
+            DomainId::Input if !self.input_loaded => self.refresh_input(),
+            DomainId::System if !self.default_apps_loaded => self.refresh_default_apps(),
             _ => {}
         }
     }
@@ -443,6 +491,53 @@ impl SettingsApp {
         self.bt_scan_busy = false;
     }
 
+    pub fn refresh_power(&mut self) {
+        let p = query_power_state();
+        if p.live && !p.active_profile.is_empty() {
+            self.config.power.profile = p.active_profile.clone();
+        }
+        if p.live
+            && let Some(pct) = p.charge_threshold_pct
+        {
+            self.config.power.charge_limit_enabled = pct <= 85;
+            self.config.power.charge_limit_pct = pct;
+        }
+        self.power_sys = p;
+        self.power_loaded = true;
+    }
+
+    pub fn refresh_input(&mut self) {
+        self.input_sys = query_input_state();
+        self.input_loaded = true;
+    }
+
+    pub fn refresh_default_apps(&mut self) {
+        self.default_apps = query_default_apps();
+        self.default_apps_loaded = true;
+    }
+
+    /// Eased `0.0..=1.0` progress for the live Motion curve caliper preview (`None` at rest).
+    pub fn motion_preview_progress(&self, now: Instant) -> Option<f32> {
+        let started = self.motion_preview_started?;
+        let spec = self.motion_spec();
+        let dur_ms = spec.scaled_ms(if self.motion_edit_exit {
+            spec.exit_ms
+        } else {
+            spec.enter_ms
+        });
+        if dur_ms <= 1.0 {
+            return Some(1.0);
+        }
+        let elapsed_ms = now.saturating_duration_since(started).as_secs_f32() * 1000.0;
+        let u = (elapsed_ms / dur_ms).clamp(0.0, 1.0);
+        let curve = if self.motion_edit_exit {
+            spec.exit_curve
+        } else {
+            spec.enter_curve
+        };
+        Some(curve.sample(u).clamp(0.0, 1.0))
+    }
+
     #[cfg(test)]
     pub fn inject_mock_backends(&mut self) {
         self.audio_topo = sigv_sys::settings_sys::mock_audio_topology();
@@ -455,6 +550,12 @@ impl SettingsApp {
         self.net_loaded = true;
         self.bt_state = sigv_sys::settings_sys::mock_bluetooth_state();
         self.bt_loaded = true;
+        self.power_sys = sigv_sys::settings_sys::mock_power_state();
+        self.power_loaded = true;
+        self.input_sys = sigv_sys::settings_sys::mock_input_state();
+        self.input_loaded = true;
+        self.default_apps = sigv_sys::settings_sys::mock_default_apps();
+        self.default_apps_loaded = true;
     }
 
     fn spawn_async_network<F>(&mut self, busy_msg: &str, job: F)
@@ -469,7 +570,7 @@ impl SettingsApp {
             thread::spawn(move || {
                 let (state, banner, tag) = job();
                 if let Ok(mut q) = inbox.lock() {
-                    q.push(AsyncBackendMsg::NetworkRefreshed { state, banner, tag });
+                    q.push(AsyncBackendMsg::Network { state, banner, tag });
                 }
                 let _ = tx.send("__async_inbox".to_string());
             });
@@ -497,7 +598,7 @@ impl SettingsApp {
             thread::spawn(move || {
                 let (state, banner, tag) = job();
                 if let Ok(mut q) = inbox.lock() {
-                    q.push(AsyncBackendMsg::BluetoothRefreshed { state, banner, tag });
+                    q.push(AsyncBackendMsg::Bluetooth { state, banner, tag });
                 }
                 let _ = tx.send("__async_inbox".to_string());
             });
@@ -523,7 +624,7 @@ impl SettingsApp {
         }
         for msg in msgs {
             match msg {
-                AsyncBackendMsg::NetworkRefreshed { state, banner, tag } => {
+                AsyncBackendMsg::Network { state, banner, tag } => {
                     self.net_state = state;
                     self.net_loaded = true;
                     self.net_scanning = false;
@@ -532,7 +633,7 @@ impl SettingsApp {
                         self.status_tag = tag;
                     }
                 }
-                AsyncBackendMsg::BluetoothRefreshed { state, banner, tag } => {
+                AsyncBackendMsg::Bluetooth { state, banner, tag } => {
                     self.bt_state = state;
                     self.bt_loaded = true;
                     self.bt_scan_busy = false;
@@ -541,9 +642,49 @@ impl SettingsApp {
                         self.status_tag = tag;
                     }
                 }
+                AsyncBackendMsg::Power { state, banner, tag } => {
+                    if state.live
+                        && let Some(pct) = state.charge_threshold_pct
+                    {
+                        self.config.power.charge_limit_enabled = pct <= 85;
+                        self.config.power.charge_limit_pct = pct;
+                    }
+                    self.power_sys = state;
+                    self.power_loaded = true;
+                    if let Some(b) = banner {
+                        self.status_banner = Some(b);
+                        self.status_tag = tag;
+                    }
+                }
             }
         }
         true
+    }
+
+    fn spawn_async_power<F>(&mut self, busy_msg: &str, job: F)
+    where
+        F: FnOnce() -> (PowerSysState, Option<String>, &'static str) + Send + 'static,
+    {
+        if let Some(tx) = self.wakeup_tx.clone() {
+            self.status_banner = Some(busy_msg.to_string());
+            self.status_tag = "WORKING";
+            let inbox = Arc::clone(&self.async_inbox);
+            thread::spawn(move || {
+                let (state, banner, tag) = job();
+                if let Ok(mut q) = inbox.lock() {
+                    q.push(AsyncBackendMsg::Power { state, banner, tag });
+                }
+                let _ = tx.send("__async_inbox".to_string());
+            });
+        } else {
+            let (state, banner, tag) = job();
+            self.power_sys = state;
+            self.power_loaded = true;
+            if let Some(b) = banner {
+                self.status_banner = Some(b);
+                self.status_tag = tag;
+            }
+        }
     }
 
     pub fn motion_spec(&self) -> MotionSpec {
@@ -637,6 +778,58 @@ impl SettingsApp {
             .collect()
     }
 
+    /// Estimated vertical height of the active domain's scrollable canvas (for smooth scroll
+    /// clamping and accurate architectural scrollbar thumb sizing).
+    pub fn estimated_content_height(&self) -> f32 {
+        match self.domain {
+            DomainId::Appearance => {
+                let rows = self.wallpapers.len().div_ceil(4).max(1) as f32;
+                rows * 96.0 + 540.0
+            }
+            DomainId::Surfaces => 1100.0,
+            DomainId::Widgets => 440.0,
+            DomainId::Motion => 640.0,
+            DomainId::Displays => {
+                let modes_extra = self
+                    .displays
+                    .get(self.selected_display)
+                    .map_or(0.0, |d| if d.available_modes.len() > 1 { 64.0 } else { 0.0 });
+                let pos_extra = if self.displays.len() > 1 { 64.0 } else { 0.0 };
+                640.0 + modes_extra + pos_extra
+            }
+            DomainId::Network => {
+                let pass_h = if self.wifi_pass_ssid.is_some() { 112.0 } else { 0.0 };
+                let aps_h = (self.net_state.wifi_list.len().min(10) as f32) * 56.0;
+                let vpns_h = (self.net_state.vpns.len() as f32) * 56.0;
+                300.0 + pass_h + aps_h + vpns_h
+            }
+            DomainId::Bluetooth => {
+                let devs_h = (self.bt_state.devices.len().min(10) as f32) * 56.0;
+                320.0 + devs_h
+            }
+            DomainId::Audio => {
+                let sinks_h = (self.audio_topo.sinks.len().max(1) as f32) * 56.0;
+                let srcs_h = (self.audio_topo.sources.len().max(1) as f32) * 56.0;
+                480.0 + sinks_h + srcs_h
+            }
+            DomainId::Input => 620.0,
+            DomainId::Power => 760.0,
+            DomainId::System => {
+                let slots_h = (self.default_apps.slots.len() as f32) * 56.0;
+                let exp_h = self
+                    .expanded_app_slot
+                    .and_then(|i| self.default_apps.slots.get(i))
+                    .map_or(0.0, |s| (s.candidates.len().max(1) as f32) * 38.0 + 16.0);
+                300.0 + slots_h + exp_h
+            }
+        }
+    }
+
+    pub fn max_canvas_scroll(&self) -> f32 {
+        let vh = self.viewport_h.get().max(240.0);
+        (self.estimated_content_height() - vh).max(0.0)
+    }
+
     /// Quiet right-aligned live micro-telemetry string for the Left Navigation Rail.
     pub fn nav_telemetry(&self, id: DomainId) -> String {
         match id {
@@ -718,7 +911,19 @@ impl SettingsApp {
                 WidgetStyle::Frosted => "Frost".into(),
                 WidgetStyle::Matte => "Matte".into(),
             },
-            DomainId::Motion => self.motion_spec().personality.display_name().split_whitespace().next().unwrap_or("Expo").into(),
+            DomainId::Motion => {
+                if self.config.motion.personality.eq_ignore_ascii_case("custom") {
+                    "Custom".into()
+                } else {
+                    self.motion_spec()
+                        .personality
+                        .display_name()
+                        .split_whitespace()
+                        .next()
+                        .unwrap_or("Expo")
+                        .into()
+                }
+            }
             DomainId::System => format!("{} mod", self.modified_diffs().len()),
         }
     }
@@ -887,6 +1092,18 @@ impl SettingsApp {
             self.persist_and_refresh("Folded all tray apps back into ^ drawer");
             return true;
         }
+        if let Some(key) = action.strip_prefix("launcher:pin:remove:") {
+            if let Some(list) = &mut self.config.controls.launcher_pinned_apps {
+                list.retain(|k| !k.eq_ignore_ascii_case(key));
+            }
+            self.persist_and_refresh(format!("Removed '{key}' from launcher pins"));
+            return true;
+        }
+        if action == "launcher:pin:reset" {
+            self.config.controls.launcher_pinned_apps = None;
+            self.persist_and_refresh("Restored automatic launcher pinned apps");
+            return true;
+        }
         if action == "lock:micro" {
             self.config.lock.stage1_micro_widgets = !self.config.lock.stage1_micro_widgets;
             self.persist_and_refresh("Toggled lock.toml Stage 1 micro-widgets");
@@ -1007,12 +1224,38 @@ impl SettingsApp {
             return true;
         }
 
-        // Displays actions
+        // Displays actions (Live Niri IPC + managed config.kdl persistence)
+        if action == "disp:refresh" {
+            self.displays = discover_displays();
+            if self.selected_display >= self.displays.len() {
+                self.selected_display = 0;
+            }
+            self.status_banner = Some(format!(
+                "Refreshed Niri outputs ({} connected)",
+                self.displays.len()
+            ));
+            self.status_tag = "NIRI IPC";
+            return true;
+        }
         if let Some(idx_s) = action.strip_prefix("disp:select:")
             && let Ok(idx) = idx_s.parse::<usize>()
             && idx < self.displays.len()
         {
             self.selected_display = idx;
+            return true;
+        }
+        if let Some(m_idx_s) = action.strip_prefix("disp:mode:")
+            && let Ok(m_idx) = m_idx_s.parse::<usize>()
+            && let Some(d) = self.displays.get_mut(self.selected_display)
+            && let Some(mode_str) = d.available_modes.get(m_idx).cloned()
+        {
+            d.mode = mode_str.clone();
+            let name = d.name.clone();
+            let _ = Command::new("niri")
+                .args(["msg", "output", &name, "mode", &mode_str])
+                .spawn();
+            self.status_banner = Some(format!("Requested Niri output {name} mode {mode_str}"));
+            self.status_tag = "NIRI IPC";
             return true;
         }
         if let Some(sc_s) = action.strip_prefix("disp:scale:")
@@ -1025,12 +1268,119 @@ impl SettingsApp {
                 .args(["msg", "output", &name, "scale", &format!("{sc}")])
                 .spawn();
             self.status_banner = Some(format!("Requested Niri output {name} scale {sc}x"));
+            self.status_tag = "NIRI IPC";
+            return true;
+        }
+        if let Some(xform) = action.strip_prefix("disp:transform:")
+            && let Some(d) = self.displays.get_mut(self.selected_display)
+        {
+            d.transform = xform.to_string();
+            let name = d.name.clone();
+            let _ = Command::new("niri")
+                .args(["msg", "output", &name, "transform", xform])
+                .spawn();
+            self.status_banner = Some(format!("Requested Niri output {name} transform {xform}"));
+            self.status_tag = "NIRI IPC";
             return true;
         }
         if let Some(vrr) = action.strip_prefix("disp:vrr:")
             && let Some(d) = self.displays.get_mut(self.selected_display)
         {
             d.vrr_mode = vrr.to_string();
+            let name = d.name.clone();
+            let mut cmd = Command::new("niri");
+            match vrr {
+                "on-demand" => {
+                    cmd.args(["msg", "output", &name, "vrr", "on", "--on-demand"]);
+                }
+                "on" => {
+                    cmd.args(["msg", "output", &name, "vrr", "on"]);
+                }
+                _ => {
+                    cmd.args(["msg", "output", &name, "vrr", "off"]);
+                }
+            }
+            let _ = cmd.spawn();
+            self.status_banner = Some(format!("Requested Niri output {name} VRR {vrr}"));
+            self.status_tag = "NIRI IPC";
+            return true;
+        }
+        if let Some(pos_dir) = action.strip_prefix("disp:pos:")
+            && self.displays.len() > 1
+            && self.selected_display < self.displays.len()
+        {
+            let anchor_idx = if self.selected_display == 0 { 1 } else { 0 };
+            let (ax, ay, aw, ah) = {
+                let a = &self.displays[anchor_idx];
+                (a.pos_x, a.pos_y, a.logical_w as i32, a.logical_h as i32)
+            };
+            let d = &mut self.displays[self.selected_display];
+            let (nx, ny) = match pos_dir {
+                "left" => (ax - d.logical_w as i32, ay),
+                "right" => (ax + aw, ay),
+                "above" => (ax, ay - d.logical_h as i32),
+                "below" => (ax, ay + ah),
+                _ => (0, 0),
+            };
+            d.pos_x = nx;
+            d.pos_y = ny;
+            let name = d.name.clone();
+            let _ = Command::new("niri")
+                .args([
+                    "msg",
+                    "output",
+                    &name,
+                    "position",
+                    "set",
+                    &nx.to_string(),
+                    &ny.to_string(),
+                ])
+                .spawn();
+            self.status_banner = Some(format!("Moved Niri output {name} to ({nx}, {ny})"));
+            self.status_tag = "NIRI IPC";
+            return true;
+        }
+        if action == "disp:apply_kdl" {
+            let mut body = String::new();
+            for d in &self.displays {
+                body.push_str(&niri_kdl::format_output_block_full(
+                    &d.name,
+                    &d.mode,
+                    d.scale,
+                    d.pos_x,
+                    d.pos_y,
+                    &d.transform,
+                    &d.vrr_mode,
+                ));
+            }
+            if std::env::var("SIGV_ISOLATED").as_deref() == Ok("1") {
+                self.status_banner = Some("Staged Niri output {} KDL blocks (isolated sandbox)".into());
+                self.status_tag = "ISOLATED READ-ONLY";
+                return true;
+            }
+            let kdl_path = resolve_niri_kdl_path();
+            let existing = std::fs::read_to_string(&kdl_path).unwrap_or_default();
+            let updated = niri_kdl::upsert_managed_block(&existing, "sigv-outputs", &body);
+            if let Some(parent) = kdl_path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            match std::fs::write(&kdl_path, updated) {
+                Ok(()) => {
+                    let _ = Command::new("niri")
+                        .args(["msg", "action", "load-config-file"])
+                        .status();
+                    self.niri_kdl_health = inspect_local_niri_kdl();
+                    self.status_banner = Some(format!(
+                        "Saved managed output blocks to {} & reloaded Niri",
+                        kdl_path.display()
+                    ));
+                    self.status_tag = "NIRI KDL";
+                }
+                Err(err) => {
+                    self.status_banner = Some(format!("Failed to write Niri KDL: {err}"));
+                    self.status_tag = "ERROR";
+                }
+            }
             return true;
         }
 
@@ -1305,7 +1655,61 @@ impl SettingsApp {
             return true;
         }
 
-        // Connectivity / Audio / Input / Power / System toggles
+        // Default Apps accordion & selection (`apps:toggle:<slot>` / `apps:set:<slot>:<cand>`)
+        if let Some(idx_s) = action.strip_prefix("apps:toggle:")
+            && let Ok(s_idx) = idx_s.parse::<usize>()
+            && s_idx < self.default_apps.slots.len()
+        {
+            self.expanded_app_slot = if self.expanded_app_slot == Some(s_idx) {
+                None
+            } else {
+                Some(s_idx)
+            };
+            return true;
+        }
+        if let Some(rest) = action.strip_prefix("apps:set:")
+            && let Some((s_str, c_str)) = rest.split_once(':')
+            && let (Ok(s_idx), Ok(c_idx)) = (s_str.parse::<usize>(), c_str.parse::<usize>())
+            && let Some(slot) = self.default_apps.slots.get(s_idx).cloned()
+            && let Some(cand) = slot.candidates.get(c_idx).cloned()
+        {
+            if self.default_apps.writable {
+                let ok = set_default_app_slot(&cand.desktop_id, &slot);
+                self.refresh_default_apps();
+                self.expanded_app_slot = None;
+                self.status_banner = Some(if ok {
+                    format!("Default {} set to {}", slot.label, cand.name)
+                } else {
+                    format!("Failed to update default {}", slot.label)
+                });
+                self.status_tag = "XDG-MIME";
+            } else {
+                if let Some(st) = self.default_apps.slots.get_mut(s_idx) {
+                    st.current_id = cand.desktop_id;
+                    st.current_name = cand.name.clone();
+                }
+                self.expanded_app_slot = None;
+                self.status_banner = Some(format!(
+                    "Default {} previewed as {} (isolated sandbox)",
+                    slot.label, cand.name
+                ));
+                self.status_tag = "ISOLATED READ-ONLY";
+            }
+            return true;
+        }
+
+        if let Some(act) = action.strip_prefix("power:lid_ac:") {
+            self.config.power.lid_action_ac = act.to_string();
+            self.persist_and_refresh(format!("AC lid-close policy set to {act}"));
+            return true;
+        }
+        if let Some(act) = action.strip_prefix("power:lid_bat:") {
+            self.config.power.lid_action_battery = act.to_string();
+            self.persist_and_refresh(format!("Battery lid-close policy set to {act}"));
+            return true;
+        }
+
+        // Connectivity / Audio / Input / Power / Motion / System toggles
         match action {
             "net:wifi" => {
                 let next = !self.net_state.wifi_enabled;
@@ -1527,24 +1931,214 @@ impl SettingsApp {
                 self.persist_and_refresh("Toggled Per-Track Album Chroma");
                 true
             }
+            "motion:curve:enter" => {
+                self.motion_edit_exit = false;
+                true
+            }
+            "motion:curve:exit" => {
+                self.motion_edit_exit = true;
+                true
+            }
+            "motion:handle:p1" => {
+                self.active_bezier_handle = 1;
+                true
+            }
+            "motion:handle:p2" => {
+                self.active_bezier_handle = 2;
+                true
+            }
+            "motion:preview" => {
+                self.motion_preview_started = Some(now);
+                true
+            }
             "input:accel:flat" | "input:accel:adaptive" => {
                 self.accel_profile = action.trim_start_matches("input:accel:").to_string();
+                self.status_banner = Some(format!(
+                    "Pointer profile staged ({}) · click Apply to Niri KDL to save",
+                    self.accel_profile
+                ));
+                self.status_tag = "NIRI KDL";
                 true
             }
             "input:natural" => {
                 self.natural_scroll = !self.natural_scroll;
+                self.status_banner = Some(format!(
+                    "Natural scrolling {} · click Apply to Niri KDL to save",
+                    if self.natural_scroll { "enabled" } else { "disabled" }
+                ));
+                self.status_tag = "NIRI KDL";
+                true
+            }
+            "input:tap" => {
+                self.tap_to_click = !self.tap_to_click;
+                self.status_banner = Some(format!(
+                    "Touchpad tap-to-click {} · click Apply to Niri KDL to save",
+                    if self.tap_to_click { "enabled" } else { "disabled" }
+                ));
+                self.status_tag = "NIRI KDL";
+                true
+            }
+            "input:apply_kdl" => {
+                let block = niri_kdl::format_input_block(
+                    &self.accel_profile,
+                    self.accel_speed,
+                    self.natural_scroll,
+                    self.tap_to_click,
+                );
+                if std::env::var("SIGV_ISOLATED").as_deref() == Ok("1") || !self.input_sys.live {
+                    self.status_banner = Some("Staged Niri input {} KDL block (isolated mock)".into());
+                    self.status_tag = "ISOLATED MOCK";
+                    return true;
+                }
+                let kdl_path = resolve_niri_kdl_path();
+                let existing = std::fs::read_to_string(&kdl_path).unwrap_or_default();
+                let updated = niri_kdl::upsert_managed_block(&existing, "sigv-input", &block);
+                if let Some(parent) = kdl_path.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                match std::fs::write(&kdl_path, updated) {
+                    Ok(()) => {
+                        let _ = Command::new("niri")
+                            .args(["msg", "action", "load-config-file"])
+                            .status();
+                        self.niri_kdl_health = inspect_local_niri_kdl();
+                        self.status_banner = Some(format!(
+                            "Applied managed input block to {} & reloaded Niri",
+                            kdl_path.display()
+                        ));
+                        self.status_tag = "NIRI KDL";
+                    }
+                    Err(err) => {
+                        self.status_banner = Some(format!("Failed to write Niri KDL: {err}"));
+                        self.status_tag = "ERROR";
+                    }
+                }
+                true
+            }
+            "input:fcitx:toggle" => {
+                if self.input_sys.live {
+                    let _ = toggle_fcitx5_im();
+                    self.refresh_input();
+                    self.status_banner = Some(format!(
+                        "Fcitx5 active engine: {}",
+                        self.input_sys.fcitx5_im_name
+                    ));
+                    self.status_tag = "FCITX5";
+                } else {
+                    self.input_sys.fcitx5_state = if self.input_sys.fcitx5_state == 2 { 1 } else { 2 };
+                    self.input_sys.fcitx5_im_name = if self.input_sys.fcitx5_state == 2 {
+                        "pinyin".into()
+                    } else {
+                        "keyboard-us".into()
+                    };
+                    self.status_banner = Some(format!(
+                        "Fcitx5 switched to {} (mock)",
+                        self.input_sys.fcitx5_im_name
+                    ));
+                    self.status_tag = "ISOLATED MOCK";
+                }
+                true
+            }
+            "input:fcitx:config" => {
+                if launch_fcitx5_configtool() {
+                    self.status_banner = Some("Launched fcitx5-configtool".into());
+                    self.status_tag = "FCITX5";
+                } else {
+                    self.status_banner = Some("fcitx5-configtool not found in PATH".into());
+                    self.status_tag = "UNAVAILABLE";
+                }
+                true
+            }
+            "input:refresh" => {
+                self.refresh_input();
+                self.status_banner = Some(format!(
+                    "Refreshed Fcitx5 status ({})",
+                    self.input_sys.fcitx5_im_name
+                ));
+                self.status_tag = if self.input_sys.live { "FCITX5" } else { "ISOLATED MOCK" };
+                true
+            }
+            "power:refresh" => {
+                self.refresh_power();
+                self.status_banner = Some(format!(
+                    "Refreshed power profile ({})",
+                    self.power_sys.active_profile
+                ));
+                self.status_tag = if self.power_sys.live { "LIVE HARDWARE" } else { "ISOLATED MOCK" };
                 true
             }
             "power:profile:power-saver"
             | "power:profile:balanced"
             | "power:profile:performance" => {
-                self.config.power.profile = action.trim_start_matches("power:profile:").to_string();
-                self.persist_and_refresh("Updated power.toml active profile");
+                let prof = action.trim_start_matches("power:profile:").to_string();
+                self.config.power.profile = prof.clone();
+                if self.power_sys.live {
+                    let ok = set_power_profile_sys(&prof);
+                    self.refresh_power();
+                    self.persist_and_refresh(if ok {
+                        format!("Applied power profile {prof}")
+                    } else {
+                        format!("Saved {prof} to power.toml (powerprofilesctl unavailable)")
+                    });
+                } else {
+                    self.power_sys.active_profile = prof.clone();
+                    self.persist_and_refresh(format!("Updated power.toml profile to {prof}"));
+                }
                 true
             }
             "power:limit80" => {
                 self.config.power.charge_limit_enabled = !self.config.power.charge_limit_enabled;
-                self.persist_and_refresh("Toggled 80% battery conservation");
+                let target_pct = if self.config.power.charge_limit_enabled { 80 } else { 100 };
+                self.config.power.charge_limit_pct = target_pct;
+                self.persist_and_refresh(format!(
+                    "Battery conservation {} ({target_pct}%)",
+                    if self.config.power.charge_limit_enabled { "enabled" } else { "disabled" }
+                ));
+                if let Some(path) = self.power_sys.charge_threshold_path.clone() {
+                    if self.power_sys.live {
+                        self.spawn_async_power(
+                            &format!("Applying {target_pct}% battery charge threshold..."),
+                            move || {
+                                let msg = match set_battery_charge_threshold(&path, target_pct) {
+                                    Ok(m) => m,
+                                    Err(e) => e,
+                                };
+                                let state = query_power_state();
+                                (state, Some(msg), "LIVE HARDWARE")
+                            },
+                        );
+                    } else {
+                        self.power_sys.charge_threshold_pct = Some(target_pct);
+                    }
+                }
+                true
+            }
+            "power:inhibit" => {
+                self.config.power.inhibit_idle_lock = !self.config.power.inhibit_idle_lock;
+                let on = self.config.power.inhibit_idle_lock;
+                self.persist_and_refresh(if on {
+                    "Keep Awake enabled (auto-lock & sleep inhibited)"
+                } else {
+                    "Keep Awake disabled (auto-lock & sleep active)"
+                });
+                true
+            }
+            "power:defer_media" => {
+                self.config.power.defer_sleep_while_media =
+                    !self.config.power.defer_sleep_while_media;
+                self.persist_and_refresh("Updated media-deferred sleep policy in power.toml");
+                true
+            }
+            "power:lock_sleep" => {
+                self.config.power.lock_on_sleep = !self.config.power.lock_on_sleep;
+                self.persist_and_refresh("Updated power.toml sleep/lid auto-lock policy");
+                true
+            }
+            "power:dim:120" | "power:dim:180" | "power:dim:300" | "power:dim:0" => {
+                if let Ok(sec) = action.trim_start_matches("power:dim:").parse::<u32>() {
+                    self.config.power.idle_dim_secs = sec;
+                    self.persist_and_refresh("Updated power.toml display dim timeout");
+                }
                 true
             }
             "power:idle:180" | "power:idle:300" | "power:idle:600" | "power:idle:0" => {
@@ -1552,6 +2146,12 @@ impl SettingsApp {
                     self.config.power.idle_lock_secs = sec;
                     self.persist_and_refresh("Updated power.toml idle lock timeout");
                 }
+                true
+            }
+            "apps:refresh" => {
+                self.refresh_default_apps();
+                self.status_banner = Some("Refreshed xdg-mime default handlers".into());
+                self.status_tag = if self.default_apps.live { "XDG-MIME" } else { "ISOLATED MOCK" };
                 true
             }
             "sys:reset" => {
@@ -1594,16 +2194,41 @@ impl XdgWindowApp for SettingsApp {
     }
 
     fn tick(&mut self, now: Instant) -> bool {
+        let mut changed = false;
         let target = if self.inspector_open { 1.0 } else { 0.0 };
         let cur = self.inspector_progress(now);
         if (cur - target).abs() < 0.002 && (self.inspector_anim_from - target).abs() >= 0.002 {
             self.inspector_anim_from = target;
-            return true;
+            changed = true;
         }
-        false
+        if let Some(started) = self.motion_preview_started {
+            let spec = self.motion_spec();
+            let dur = spec.scaled_ms(if self.motion_edit_exit {
+                spec.exit_ms
+            } else {
+                spec.enter_ms
+            });
+            let elapsed = now.saturating_duration_since(started).as_secs_f32() * 1000.0;
+            if elapsed >= dur + 220.0 {
+                self.motion_preview_started = None;
+                changed = true;
+            }
+        }
+        changed
     }
 
     fn is_animating(&self, now: Instant) -> bool {
+        if let Some(started) = self.motion_preview_started {
+            let spec = self.motion_spec();
+            let dur = spec.scaled_ms(if self.motion_edit_exit {
+                spec.exit_ms
+            } else {
+                spec.enter_ms
+            });
+            if now.saturating_duration_since(started).as_secs_f32() * 1000.0 < dur + 220.0 {
+                return true;
+            }
+        }
         let target = if self.inspector_open { 1.0 } else { 0.0 };
         let motion = self.motion_spec();
         let dur = motion.scaled_ms(if self.inspector_open {
@@ -1647,6 +2272,9 @@ impl XdgWindowApp for SettingsApp {
                     self.refresh_bluetooth();
                     self.maybe_auto_scan_domain(domain);
                 }
+                DomainId::Power => self.refresh_power(),
+                DomainId::Input => self.refresh_input(),
+                DomainId::System => self.refresh_default_apps(),
                 _ => {}
             }
             if !self.net_scanning && !self.bt_scan_busy {
@@ -1719,14 +2347,141 @@ impl XdgWindowApp for SettingsApp {
                 }
                 false
             }
+            "fader:motion_enter_ms" => {
+                let val = ((f * 400.0) / 5.0).round() as u32 * 5;
+                if self.config.motion.enter_ms != val {
+                    self.config.motion.enter_ms = val;
+                    self.config.motion.personality = "custom".into();
+                    return true;
+                }
+                false
+            }
+            "fader:motion_exit_ms" => {
+                let val = ((f * 320.0) / 5.0).round() as u32 * 5;
+                if self.config.motion.exit_ms != val {
+                    self.config.motion.exit_ms = val;
+                    self.config.motion.personality = "custom".into();
+                    return true;
+                }
+                false
+            }
+            "fader:motion_shift_px" => {
+                let val = (f * 32.0).round();
+                if (self.config.motion.shift_px - val).abs() >= 0.5 {
+                    self.config.motion.shift_px = val;
+                    self.config.motion.personality = "custom".into();
+                    return true;
+                }
+                false
+            }
+            "fader:accel_speed" => {
+                let val = (((f * 2.0 - 1.0) * 20.0).round() / 20.0).clamp(-1.0, 1.0);
+                if (self.accel_speed - val).abs() >= 0.01 {
+                    self.accel_speed = val;
+                    return true;
+                }
+                false
+            }
+            _ => false,
+        }
+    }
+
+    fn on_drag_2d(
+        &mut self,
+        widget: WidgetId,
+        fraction_x: f32,
+        fraction_y: f32,
+        is_press: bool,
+        _now: Instant,
+    ) -> bool {
+        let WidgetId::Custom(name) = widget else {
+            return false;
+        };
+        if name == "pad2d:canvas_scrollbar" {
+            let max_s = self.max_canvas_scroll();
+            if max_s <= 1.0 {
+                return false;
+            }
+            let next = (fraction_y.clamp(0.0, 1.0) * max_s).clamp(0.0, max_s);
+            if (next - self.canvas_scroll).abs() > 0.5 {
+                self.canvas_scroll = next;
+                return true;
+            }
+            return false;
+        }
+        if name != "pad2d:motion_bezier" {
+            return false;
+        }
+        // Account for the 10px inner padding inside the 184x184 interactive Bezier canvas.
+        let pad_frac = 10.0 / 184.0;
+        let norm_x = ((fraction_x - pad_frac) / (1.0 - 2.0 * pad_frac)).clamp(0.0, 1.0);
+        let norm_y = (1.0 - ((fraction_y - pad_frac) / (1.0 - 2.0 * pad_frac))).clamp(0.0, 1.0);
+        // Round to 0.01 precision & strictly clamp y1, y2 in [0.0, 1.0] (0% overshoot invariant).
+        let qx = (norm_x * 100.0).round() / 100.0;
+        let qy = (norm_y * 100.0).round() / 100.0;
+
+        let arr = if self.motion_edit_exit {
+            &mut self.config.motion.exit_bezier
+        } else {
+            &mut self.config.motion.enter_bezier
+        };
+        if is_press {
+            let d1 = (qx - arr[0]).hypot(qy - arr[1]);
+            let d2 = (qx - arr[2]).hypot(qy - arr[3]);
+            self.active_bezier_handle = if d1 <= d2 { 1 } else { 2 };
+        }
+        if self.active_bezier_handle == 1 {
+            arr[0] = qx;
+            arr[1] = qy;
+        } else {
+            arr[2] = qx;
+            arr[3] = qy;
+        }
+        self.config.motion.personality = "custom".into();
+        true
+    }
+
+    fn on_drag_end(&mut self, widget: WidgetId, _now: Instant) -> bool {
+        let WidgetId::Custom(name) = widget else {
+            return false;
+        };
+        match name.as_str() {
+            "pad2d:motion_bezier"
+            | "fader:motion_enter_ms"
+            | "fader:motion_exit_ms"
+            | "fader:motion_shift_px" => {
+                let kind = if self.motion_edit_exit { "exit" } else { "enter" };
+                let arr = if self.motion_edit_exit {
+                    self.config.motion.exit_bezier
+                } else {
+                    self.config.motion.enter_bezier
+                };
+                self.persist_and_refresh(format!(
+                    "Saved motion.toml ({kind} bezier [{:.2}, {:.2}, {:.2}, {:.2}])",
+                    arr[0], arr[1], arr[2], arr[3]
+                ));
+                true
+            }
+            "fader:accel_speed" => {
+                self.status_banner = Some(format!(
+                    "Pointer speed staged ({:+.2}) · click Apply to Niri KDL to save",
+                    self.accel_speed
+                ));
+                self.status_tag = "NIRI KDL";
+                true
+            }
             _ => false,
         }
     }
 
     fn on_scroll(&mut self, _target: Option<WidgetId>, delta_y: f64, _now: Instant) -> bool {
-        let step = if delta_y > 0.0 { 44.0 } else { -44.0 };
-        let next = (self.canvas_scroll + step).clamp(0.0, 1100.0);
-        if (next - self.canvas_scroll).abs() > 0.5 {
+        // `delta_y` is pre-normalized into logical pixels (48px per wheel notch, 1:1 smooth touchpad).
+        let max_s = self.max_canvas_scroll();
+        if max_s <= 0.5 {
+            return false;
+        }
+        let next = (self.canvas_scroll + delta_y as f32).clamp(0.0, max_s);
+        if (next - self.canvas_scroll).abs() > 0.25 {
             self.canvas_scroll = next;
             true
         } else {
@@ -2025,10 +2780,33 @@ fn discover_displays() -> Vec<DisplayOutputInfo> {
                 .and_then(|l| l.get("height"))
                 .and_then(|v| v.as_u64())
                 .unwrap_or(1080) as u32;
+            let pos_x = logical
+                .and_then(|l| l.get("x"))
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0) as i32;
+            let pos_y = logical
+                .and_then(|l| l.get("y"))
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0) as i32;
             let scale = logical
                 .and_then(|l| l.get("scale"))
                 .and_then(|v| v.as_f64())
                 .unwrap_or(1.0) as f32;
+            let transform = logical
+                .and_then(|l| l.get("transform"))
+                .and_then(|v| v.as_str())
+                .map(|s| match s {
+                    "90" | "_90" => "90",
+                    "180" | "_180" => "180",
+                    "270" | "_270" => "270",
+                    _ => "normal",
+                })
+                .unwrap_or("normal")
+                .to_string();
+            let vrr_supported = info
+                .get("vrr_supported")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
             let vrr = if info
                 .get("vrr_enabled")
                 .and_then(|v| v.as_bool())
@@ -2038,13 +2816,48 @@ fn discover_displays() -> Vec<DisplayOutputInfo> {
             } else {
                 "off".into()
             };
+            let make = info.get("make").and_then(|v| v.as_str()).unwrap_or("");
+            let model = info.get("model").and_then(|v| v.as_str()).unwrap_or("");
+            let make_model = format!("{make} {model}").trim().to_string();
+
+            let mut available_modes: Vec<String> = Vec::new();
+            let cur_mode_idx = info
+                .get("current_mode")
+                .and_then(|v| v.as_u64())
+                .map(|v| v as usize);
+            let mut active_mode_str: Option<String> = None;
+            if let Some(modes_arr) = info.get("modes").and_then(|v| v.as_array()) {
+                for (mi, m) in modes_arr.iter().enumerate() {
+                    let mw = m.get("width").and_then(|v| v.as_u64()).unwrap_or(0);
+                    let mh = m.get("height").and_then(|v| v.as_u64()).unwrap_or(0);
+                    let hz_milli = m.get("refresh_rate").and_then(|v| v.as_u64()).unwrap_or(60000);
+                    if mw == 0 || mh == 0 {
+                        continue;
+                    }
+                    let hz = hz_milli as f64 / 1000.0;
+                    let fmt = format!("{mw}x{mh}@{hz:.2}");
+                    if cur_mode_idx == Some(mi) {
+                        active_mode_str = Some(fmt.clone());
+                    }
+                    if !available_modes.contains(&fmt) && available_modes.len() < 6 {
+                        available_modes.push(fmt);
+                    }
+                }
+            }
+            let mode = active_mode_str.unwrap_or_else(|| format!("{lw}x{lh}"));
             list.push(DisplayOutputInfo {
                 name: name.clone(),
-                mode: format!("{lw}×{lh}"),
+                make_model,
+                mode,
+                available_modes,
                 logical_w: lw,
                 logical_h: lh,
+                pos_x,
+                pos_y,
                 scale,
+                transform,
                 vrr_mode: vrr,
+                vrr_supported,
                 primary: idx == 0,
             });
         }
@@ -2056,23 +2869,57 @@ fn discover_displays() -> Vec<DisplayOutputInfo> {
     vec![
         DisplayOutputInfo {
             name: "eDP-1".into(),
-            mode: "1920×1080 · 144Hz".into(),
+            make_model: "Built-in Panel".into(),
+            mode: "1920x1080@144.00".into(),
+            available_modes: vec![
+                "1920x1080@144.00".into(),
+                "1920x1080@120.00".into(),
+                "1920x1080@60.00".into(),
+            ],
             logical_w: 1920,
             logical_h: 1080,
+            pos_x: 0,
+            pos_y: 0,
             scale: 1.25,
+            transform: "normal".into(),
             vrr_mode: "on-demand".into(),
-            primary: false,
+            vrr_supported: true,
+            primary: true,
         },
         DisplayOutputInfo {
             name: "DP-1".into(),
-            mode: "2560×1440 · 165Hz".into(),
+            make_model: "External Monitor".into(),
+            mode: "2560x1440@165.00".into(),
+            available_modes: vec![
+                "2560x1440@165.00".into(),
+                "2560x1440@120.00".into(),
+                "2560x1440@60.00".into(),
+            ],
             logical_w: 2560,
             logical_h: 1440,
+            pos_x: 1536,
+            pos_y: 0,
             scale: 1.0,
+            transform: "normal".into(),
             vrr_mode: "on-demand".into(),
-            primary: true,
+            vrr_supported: true,
+            primary: false,
         },
     ]
+}
+
+fn resolve_niri_kdl_path() -> PathBuf {
+    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME")
+        && !xdg.is_empty()
+    {
+        return PathBuf::from(xdg).join("niri/config.kdl");
+    }
+    if let Ok(home) = std::env::var("HOME")
+        && !home.is_empty()
+    {
+        return PathBuf::from(home).join(".config/niri/config.kdl");
+    }
+    PathBuf::from("dev/niri-dev.kdl")
 }
 
 fn inspect_local_niri_kdl() -> niri_kdl::NiriKdlHealth {

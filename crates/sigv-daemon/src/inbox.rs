@@ -388,13 +388,8 @@ impl InboxController {
         if max_px <= 0.5 {
             return false;
         }
-        // Normalize discrete mouse wheel clicks (+-1..+-3) vs pixel-space touchpad/axis deltas.
-        let step_px = if delta_y.abs() <= 3.0 {
-            (delta_y as f32) * 44.0
-        } else {
-            (delta_y as f32) * 2.4
-        };
-        let next = (self.scroll_px + step_px).clamp(0.0, max_px);
+        // `delta_y` is pre-normalized into logical pixels by Wayland Axis dispatch.
+        let next = (self.scroll_px + delta_y as f32).clamp(0.0, max_px);
         let changed = (next - self.scroll_px).abs() > 0.1;
         self.scroll_px = next;
         changed
@@ -1493,14 +1488,14 @@ mod tests {
         let (h_full, _) = ctrl.compute_card_height(motion, t0 + Duration::from_millis(250));
         assert!(h_full <= (720 - 76) as f32, "inbox exceeded viewport cap: {h_full}");
 
-        // Smooth pixel scrolling advances and clamps cleanly within feed bounds
-        assert!(ctrl.scroll_feed(1.0, motion, t0 + Duration::from_millis(250)));
+        // Smooth pixel scrolling advances and clamps cleanly within feed bounds (48px = 1 wheel notch)
+        assert!(ctrl.scroll_feed(48.0, motion, t0 + Duration::from_millis(250)));
         assert!(ctrl.scroll_px > 0.0);
         for _ in 0..40 {
-            ctrl.scroll_feed(1.0, motion, t0 + Duration::from_millis(250));
+            ctrl.scroll_feed(48.0, motion, t0 + Duration::from_millis(250));
         }
-        assert!(!ctrl.scroll_feed(1.0, motion, t0 + Duration::from_millis(250)));
-        assert!(ctrl.scroll_feed(-1.0, motion, t0 + Duration::from_millis(250)));
+        assert!(!ctrl.scroll_feed(48.0, motion, t0 + Duration::from_millis(250)));
+        assert!(ctrl.scroll_feed(-48.0, motion, t0 + Duration::from_millis(250)));
 
         // Toggling calendar starts smooth 200ms shutter animation
         let t1 = t0 + Duration::from_millis(300);

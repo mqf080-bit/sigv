@@ -110,9 +110,12 @@ impl W4MotionState {
         {
             return 0;
         }
-        // Discrete mouse wheel gives +-1.0; smooth touchpad gives fractional deltas.
+        if (delta_y > 0.0 && self.wheel_accum < 0.0) || (delta_y < 0.0 && self.wheel_accum > 0.0) {
+            self.wheel_accum = 0.0;
+        }
+        // Wayland Axis dispatch normalizes discrete wheel clicks to +-48px and touchpad to 1:1 px.
         self.wheel_accum += delta_y;
-        if self.wheel_accum.abs() < 0.85 {
+        if self.wheel_accum.abs() < 36.0 {
             return 0;
         }
         let step = if self.wheel_accum > 0.0 { 1 } else { -1 };
@@ -1477,9 +1480,9 @@ mod tests {
     fn wheel_debounce_prevents_runaway_scrolling() {
         let mut w4 = W4MotionState::default();
         let t0 = Instant::now();
-        assert_eq!(w4.consume_wheel_delta(1.0, t0), 1);
-        assert_eq!(w4.consume_wheel_delta(1.0, t0 + Duration::from_millis(50)), 0);
-        assert_eq!(w4.consume_wheel_delta(-1.0, t0 + Duration::from_millis(160)), -1);
+        assert_eq!(w4.consume_wheel_delta(48.0, t0), 1);
+        assert_eq!(w4.consume_wheel_delta(48.0, t0 + Duration::from_millis(50)), 0);
+        assert_eq!(w4.consume_wheel_delta(-48.0, t0 + Duration::from_millis(160)), -1);
     }
 
     #[test]

@@ -603,7 +603,7 @@ impl Drop for HostState {
 }
 
 const LONG_PRESS_MS: u64 = 420;
-const LONG_PRESS_DRAG_PX: f32 = 6.0;
+const LONG_PRESS_DRAG_PX: f32 = 4.0;
 
 struct PendingLongPress {
     id: u64,
@@ -2908,10 +2908,14 @@ impl PointerHandler for HostState {
                     }
                 }
                 PointerEventKind::Axis { vertical, .. } => {
+                    // Normalize into logical pixels: 1 discrete mouse wheel detent = 48px,
+                    // high-res wheel scales proportionally, and touchpad uses 2.2x responsive gain.
                     let delta = if vertical.discrete != 0 {
-                        f64::from(vertical.discrete)
+                        f64::from(vertical.discrete) * 48.0
+                    } else if vertical.value120 != 0 {
+                        (f64::from(vertical.value120) / 120.0) * 48.0
                     } else {
-                        vertical.absolute
+                        vertical.absolute * 2.2
                     };
                     if delta.abs() > 0.01 {
                         let target = hit_for(

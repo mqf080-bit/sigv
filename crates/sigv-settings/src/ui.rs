@@ -50,7 +50,7 @@ pub fn build_settings_window(
     let insp_w = (insp_target_w * insp_p).round();
 
     let left_rail = build_left_rail(app, &v2, rail_w);
-    let center_pane = build_center_pane(app, &v2, logical_w - rail_w - insp_w, logical_h);
+    let center_pane = build_center_pane(app, &v2, logical_w - rail_w - insp_w, logical_h, now);
 
     let mut panes = row()
         .w(logical_w)
@@ -232,7 +232,13 @@ fn build_left_rail(app: &SettingsApp, v2: &V2Tokens, rail_w: f32) -> Element {
 
 /* ---------------------------------------------------------------- Center Airy Canvas */
 
-fn build_center_pane(app: &SettingsApp, v2: &V2Tokens, pane_w: f32, pane_h: f32) -> Element {
+fn build_center_pane(
+    app: &SettingsApp,
+    v2: &V2Tokens,
+    pane_w: f32,
+    pane_h: f32,
+    now: Instant,
+) -> Element {
     let meta = app.domain.meta();
     let diffs = app.modified_diffs();
     let mod_count = diffs.len();
@@ -298,9 +304,15 @@ fn build_center_pane(app: &SettingsApp, v2: &V2Tokens, pane_w: f32, pane_h: f32)
             header_actions,
         ]);
 
-    // Centered single column (max-width 760px) surrounded by gallery negative space
-    let col_w = (pane_w - 48.0).clamp(280.0, 760.0);
-    let domain_body = build_domain_body(app, v2, col_w);
+    // Centered single column (max-width 760px) surrounded by gallery negative space + 0px scrollbar
+    let vp_h = (pane_h - 84.0 - if app.status_banner.is_some() { 32.0 } else { 0.0 }).max(240.0);
+    app.viewport_h.set(vp_h);
+    let content_h = app.estimated_content_height();
+    let max_scroll = (content_h - vp_h).max(0.0);
+    let cur_scroll = app.canvas_scroll.clamp(0.0, max_scroll);
+
+    let col_w = (pane_w - 58.0).clamp(280.0, 760.0);
+    let domain_body = build_domain_body(app, v2, col_w, now);
 
     // Apply clamped vertical scroll offset cleanly via negative top margin inside clipped viewport
     let scrollable = col()
@@ -309,16 +321,68 @@ fn build_center_pane(app: &SettingsApp, v2: &V2Tokens, pane_w: f32, pane_h: f32)
         .pt(20.0)
         .pb(36.0)
         .gap(18.0)
-        .margin_top(-app.canvas_scroll)
+        .margin_top(-cur_scroll)
         .child(domain_body);
 
-    let scroll_viewport = row()
-        .full_w()
+    let scroll_body = row()
         .grow(1.0)
-        .min_h(0.0)
+        .min_w(0.0)
+        .full_h()
         .justify_center()
         .clip()
         .child(scrollable);
+
+    let mut scroll_viewport = row()
+        .full_w()
+        .grow(1.0)
+        .min_h(0.0)
+        .clip()
+        .child(scroll_body);
+
+    if max_scroll > 1.0 {
+        let thumb_ratio = (vp_h / content_h.max(vp_h)).clamp(0.10, 0.92);
+        let scroll_frac = (cur_scroll / max_scroll).clamp(0.0, 1.0);
+        let track_bg = v2.zone_deep;
+        let track_border = v2.hair_soft;
+        let thumb_col = v2.sig_vivid.with_alpha_f32(0.72);
+        let scrollbar = canvas(Arc::new(move |rect, scale, cmds| {
+            let phys = rect.snap_physical(scale);
+            cmds.push(PaintCmd::SolidQuad {
+                rect: phys,
+                color: track_bg,
+            });
+            let bw = snap_hairline_px(1.0, scale);
+            cmds.push(PaintCmd::SolidQuad {
+                rect: PhysicalRect {
+                    x: phys.x,
+                    y: phys.y,
+                    w: bw,
+                    h: phys.h,
+                },
+                color: track_border,
+            });
+            let pad = (4.0 * scale).round() as i32;
+            let avail_h = (phys.h - 2 * pad).max(16);
+            let thumb_h = ((avail_h as f32) * thumb_ratio).round().max(24.0) as i32;
+            let travel = (avail_h - thumb_h).max(0);
+            let thumb_y = phys.y + pad + ((travel as f32) * scroll_frac).round() as i32;
+            let bar_w = (phys.w - bw * 2).max(2);
+            cmds.push(PaintCmd::SolidQuad {
+                rect: PhysicalRect {
+                    x: phys.x + bw + (phys.w - bw - bar_w) / 2,
+                    y: thumb_y,
+                    w: bar_w,
+                    h: thumb_h,
+                },
+                color: thumb_col,
+            });
+        }))
+        .w(8.0)
+        .full_h()
+        .shrink(0.0)
+        .id(cid("pad2d:canvas_scrollbar"));
+        scroll_viewport = scroll_viewport.child(scrollbar);
+    }
 
     let mut root = col()
         .grow(1.0)
@@ -368,12 +432,12 @@ fn header_toggle_btn(label: &str, active: bool, action: &str, v2: &V2Tokens) -> 
 
 /* ---------------------------------------------------------------- 11 Domain Canvases */
 
-fn build_domain_body(app: &SettingsApp, v2: &V2Tokens, col_w: f32) -> Element {
+fn build_domain_body(app: &SettingsApp, v2: &V2Tokens, col_w: f32, now: Instant) -> Element {
     match app.domain {
         DomainId::Appearance => build_appearance_domain(app, v2, col_w),
         DomainId::Surfaces => build_surfaces_domain(app, v2),
         DomainId::Widgets => build_widgets_domain(app, v2),
-        DomainId::Motion => build_motion_domain(app, v2),
+        DomainId::Motion => build_motion_domain(app, v2, now),
         DomainId::Displays => build_displays_domain(app, v2),
         DomainId::Network => build_network_domain(app, v2),
         DomainId::Bluetooth => build_bluetooth_domain(app, v2),
@@ -726,6 +790,7 @@ fn build_surfaces_domain(app: &SettingsApp, v2: &V2Tokens) -> Element {
         ("material", "Frosted / Matte Tile", "Toggles Niri compositor blur surface treatment."),
         ("power_profile", "Power Mode Tile", "Cycles Saver / Balanced / Performance profiles."),
         ("mic_mute", "Microphone Mute Tile", "Quick source mute toggle (grows panel upward)."),
+        ("caffeine", "Keep Awake (Prevent Lock) Tile", "Inhibits auto-lock and sleep; long-press for Power."),
     ] {
         let sp = tile_span(key);
         ctrl_tiles_sec = ctrl_tiles_sec.child(hairline_row(
@@ -751,10 +816,76 @@ fn build_surfaces_domain(app: &SettingsApp, v2: &V2Tokens) -> Element {
         v2,
     ));
 
+    let mut launcher_pin_ctrl = row().align_center().gap(6.0);
+    match &app.config.controls.launcher_pinned_apps {
+        None => {
+            launcher_pin_ctrl = launcher_pin_ctrl.child(text(
+                "AUTO-DETECTED (EDIT IN LAUNCHER)",
+                FontRole::Mono,
+                9.5,
+                v2.text_muted,
+            ));
+        }
+        Some(list) if list.is_empty() => {
+            launcher_pin_ctrl = launcher_pin_ctrl
+                .child(text("NONE PINNED", FontRole::Mono, 9.5, v2.text_muted))
+                .child(
+                    row()
+                        .h(24.0)
+                        .px(8.0)
+                        .align_center()
+                        .border_all(1.0, v2.border_hairline)
+                        .hover_bg(v2.elev_sub)
+                        .id(cid("launcher:pin:reset"))
+                        .child(text("RESTORE AUTO", FontRole::Mono, 9.0, v2.text_secondary)),
+                );
+        }
+        Some(list) => {
+            for key in list.iter().take(4) {
+                let short = key.rsplit('.').next().unwrap_or(key);
+                launcher_pin_ctrl = launcher_pin_ctrl.child(
+                    row()
+                        .h(24.0)
+                        .px(7.0)
+                        .align_center()
+                        .gap(5.0)
+                        .bg(v2.surface_base_solid)
+                        .border_all(1.0, v2.border_hairline)
+                        .hover_bg(v2.elev_sub)
+                        .id(cid(format!("launcher:pin:remove:{key}")))
+                        .children([
+                            text(short.to_string(), FontRole::Mono, 9.5, v2.text_primary),
+                            text("×", FontRole::Mono, 10.0, v2.sig_vivid),
+                        ]),
+                );
+            }
+            launcher_pin_ctrl = launcher_pin_ctrl.child(
+                row()
+                    .h(24.0)
+                    .px(8.0)
+                    .align_center()
+                    .border_all(1.0, v2.border_hairline)
+                    .hover_bg(v2.elev_sub)
+                    .id(cid("launcher:pin:reset"))
+                    .child(text("RESET AUTO", FontRole::Mono, 9.0, v2.text_secondary)),
+            );
+        }
+    }
+    let launcher_sec = col().full_w().children([
+        section_kicker("04", "LAUNCHER PINNED APPS (SIGV-LAUNCHER)", Some("CONTROLS.TOML"), v2),
+        hairline_row(
+            "Pinned Quick-Launch Slots (Up to 4)",
+            Some("Edit directly in Launcher via EDIT button, PIN on any row, Alt+P, or right-click."),
+            app.is_key_modified("controls.toml", "launcher_pinned_apps"),
+            launcher_pin_ctrl,
+            v2,
+        ),
+    ]);
+
     col()
         .full_w()
         .gap(20.0)
-        .children([bar_sec, lock_sec, ctrl_tiles_sec])
+        .children([bar_sec, lock_sec, ctrl_tiles_sec, launcher_sec])
 }
 
 fn build_widgets_domain(app: &SettingsApp, v2: &V2Tokens) -> Element {
@@ -805,11 +936,67 @@ fn build_widgets_domain(app: &SettingsApp, v2: &V2Tokens) -> Element {
     ])
 }
 
-fn build_motion_domain(app: &SettingsApp, v2: &V2Tokens) -> Element {
+fn build_motion_domain(app: &SettingsApp, v2: &V2Tokens, now: Instant) -> Element {
     let p = app.config.motion.personality.as_str();
     let spec = app.motion_spec();
+    let active_curve = if app.motion_edit_exit {
+        spec.exit_curve
+    } else {
+        spec.enter_curve
+    };
+    let active_ms = if app.motion_edit_exit {
+        spec.exit_ms
+    } else {
+        spec.enter_ms
+    };
+    let title_str = if p.eq_ignore_ascii_case("custom") {
+        "Custom Zero-Overshoot Curve"
+    } else {
+        spec.personality.display_name()
+    };
 
-    // Graphical Picker: Pure 0px Quad Cubic-Bezier Curve Inspector
+    // Live caliper preview bar (glides smoothly along the active curve on "TEST CURVE", rests at 0% GPU)
+    let preview_frac = app.motion_preview_progress(now).unwrap_or(0.0);
+    let pv_vivid = v2.sig_vivid;
+    let pv_track = v2.surface_base_solid;
+    let pv_border = v2.border_hairline;
+    let pv_fill = v2.v_fill;
+    let preview_bar = canvas(Arc::new(move |rect, scale, cmds| {
+        let phys = rect.snap_physical(scale);
+        cmds.push(PaintCmd::SolidQuad {
+            rect: phys,
+            color: pv_track,
+        });
+        push_outline_1px(cmds, phys, scale, pv_border);
+        let fill_w = ((phys.w as f32) * preview_frac).round() as i32;
+        if fill_w > 0 {
+            cmds.push(PaintCmd::SolidQuad {
+                rect: PhysicalRect {
+                    x: phys.x,
+                    y: phys.y,
+                    w: fill_w,
+                    h: phys.h,
+                },
+                color: pv_fill,
+            });
+        }
+        let blade_w = snap_hairline_px(3.0, scale);
+        let bx = phys.x + ((phys.w - blade_w).max(0) as f32 * preview_frac).round() as i32;
+        cmds.push(PaintCmd::SolidQuad {
+            rect: PhysicalRect {
+                x: bx,
+                y: phys.y,
+                w: blade_w,
+                h: phys.h,
+            },
+            color: pv_vivid,
+        });
+    }))
+    .grow(1.0)
+    .min_w(0.0)
+    .h(24.0);
+
+    // Interactive 184x184 Pure 0px Quad Cubic-Bezier Curve Editor
     let curve_box = row()
         .full_w()
         .p(16.0)
@@ -818,55 +1005,79 @@ fn build_motion_domain(app: &SettingsApp, v2: &V2Tokens) -> Element {
         .bg(v2.zone_deep)
         .border_all(1.0, v2.hair_soft)
         .children([
-            bezier_curve_canvas(spec.enter_curve, 156.0, v2),
-            col().grow(1.0).gap(8.0).children([
-                text(
-                    spec.personality.display_name(),
-                    FontRole::SansMedium,
-                    15.0,
-                    v2.text_primary,
-                ),
+            bezier_curve_canvas_interactive(
+                active_curve,
+                184.0,
+                Some(app.active_bezier_handle),
+                v2,
+            )
+            .id(cid("pad2d:motion_bezier")),
+            col().grow(1.0).min_w(0.0).gap(10.0).children([
+                row().full_w().align_center().gap(8.0).children([
+                    text(title_str, FontRole::SansMedium, 15.0, v2.text_primary),
+                    spacer(),
+                    seg_rail(
+                        &[
+                            ("Enter", !app.motion_edit_exit, cid("motion:curve:enter")),
+                            ("Exit", app.motion_edit_exit, cid("motion:curve:exit")),
+                        ],
+                        v2,
+                    ),
+                ]),
                 text(
                     format!(
-                        "ENTER  cubic-bezier({:.2}, {:.2}, {:.2}, {:.2}) · {}ms",
-                        spec.enter_curve.x1,
-                        spec.enter_curve.y1,
-                        spec.enter_curve.x2,
-                        spec.enter_curve.y2,
-                        spec.enter_ms
+                        "{}  cubic-bezier({:.2}, {:.2}, {:.2}, {:.2}) · {}ms",
+                        if app.motion_edit_exit { "EXIT " } else { "ENTER" },
+                        active_curve.x1,
+                        active_curve.y1,
+                        active_curve.x2,
+                        active_curve.y2,
+                        active_ms
                     ),
                     FontRole::Mono,
                     10.0,
                     v2.sig_vivid,
                 ),
-                text(
-                    format!(
-                        "EXIT   cubic-bezier({:.2}, {:.2}, {:.2}, {:.2}) · {}ms",
-                        spec.exit_curve.x1,
-                        spec.exit_curve.y1,
-                        spec.exit_curve.x2,
-                        spec.exit_curve.y2,
-                        spec.exit_ms
+                row().full_w().align_center().gap(8.0).children([
+                    action_chip(
+                        &format!("P1 ({:.2}, {:.2})", active_curve.x1, active_curve.y1),
+                        app.active_bezier_handle == 1,
+                        "motion:handle:p1".into(),
+                        v2,
                     ),
-                    FontRole::Mono,
-                    10.0,
-                    v2.text_secondary,
-                ),
+                    action_chip(
+                        &format!("P2 ({:.2}, {:.2})", active_curve.x2, active_curve.y2),
+                        app.active_bezier_handle == 2,
+                        "motion:handle:p2".into(),
+                        v2,
+                    ),
+                    spacer(),
+                    text("DRAG HANDLES ON CANVAS", FontRole::Mono, 8.5, v2.text_muted),
+                ]),
+                row().full_w().align_center().gap(8.0).children([
+                    preview_bar,
+                    action_chip("TEST CURVE", false, "motion:preview".into(), v2),
+                ]),
                 text(
-                    "OVERSHOOT: 0.0% (LOCKED)  ·  RESTING GPU: 0.0%",
+                    "OVERSHOOT: 0.0% (LOCKED y1, y2 IN [0, 1])  ·  RESTING GPU: 0.0%",
                     FontRole::Mono,
-                    9.5,
+                    9.0,
                     v2.text_muted,
                 ),
             ]),
         ]);
 
+    let enter_frac = (app.config.motion.enter_ms as f32 / 400.0).clamp(0.0, 1.0);
+    let exit_frac = (app.config.motion.exit_ms as f32 / 320.0).clamp(0.0, 1.0);
+    let shift_frac = (app.config.motion.shift_px / 32.0).clamp(0.0, 1.0);
+
     col().full_w().gap(12.0).children([
-        section_kicker("01", "ZERO-OVERSHOOT MOTION PERSONALITY", Some("MOTION.TOML"), v2),
+        section_kicker("01", "INTERACTIVE ZERO-OVERSHOOT BEZIER EDITOR", Some("MOTION.TOML"), v2),
         curve_box,
+        section_kicker("02", "PRESETS & TIMING PARAMETERS", Some("LIVE HOT-RELOAD"), v2),
         hairline_row(
             "Active Curve Preset",
-            Some("All control points locked y1, y2 in [0, 1] for crisp caliper deceleration."),
+            Some("Drag P1/P2 above for a custom curve or snap back to a locked SIGV preset."),
             app.is_key_modified("motion.toml", "personality"),
             seg_rail(
                 &[
@@ -877,6 +1088,27 @@ fn build_motion_domain(app: &SettingsApp, v2: &V2Tokens) -> Element {
                 ],
                 v2,
             ),
+            v2,
+        ),
+        recessed_fader_42(
+            "ENTER TRANSITION DURATION",
+            &format!("{}ms", app.config.motion.enter_ms),
+            enter_frac,
+            cid("fader:motion_enter_ms"),
+            v2,
+        ),
+        recessed_fader_42(
+            "EXIT TRANSITION DURATION",
+            &format!("{}ms", app.config.motion.exit_ms),
+            exit_frac,
+            cid("fader:motion_exit_ms"),
+            v2,
+        ),
+        recessed_fader_42(
+            "CURTAIN SHIFT DISTANCE",
+            &format!("{:.0}px", app.config.motion.shift_px),
+            shift_frac,
+            cid("fader:motion_shift_px"),
             v2,
         ),
         hairline_row(
@@ -911,13 +1143,13 @@ fn build_displays_domain(app: &SettingsApp, v2: &V2Tokens) -> Element {
 
     for (idx, d) in app.displays.iter().enumerate() {
         let active = idx == app.selected_display;
-        let w = if d.logical_w >= 2400 { 220.0 } else { 176.0 };
-        let h = if d.logical_h >= 1400 { 122.0 } else { 104.0 };
+        let w = if d.logical_w >= 2400 { 220.0 } else { 184.0 };
+        let h = if d.logical_h >= 1400 { 126.0 } else { 112.0 };
         let card = col()
             .w(w)
             .h(h)
             .p(10.0)
-            .gap(4.0)
+            .gap(3.0)
             .bg(if active { v2.tint } else { v2.surface_base_solid })
             .border_all(1.0, if active { v2.sig_vivid } else { v2.border_hairline })
             .id(cid(format!("disp:select:{idx}")))
@@ -938,9 +1170,15 @@ fn build_displays_domain(app: &SettingsApp, v2: &V2Tokens) -> Element {
                 ]),
                 text(&d.mode, FontRole::Mono, 9.5, v2.text_secondary),
                 text(
-                    format!("SCALE {:.2}x · VRR {}", d.scale, d.vrr_mode.to_uppercase()),
+                    format!(
+                        "SCALE {:.2}x · ROT {} · POS {},{}",
+                        d.scale,
+                        if d.transform == "normal" { "0°" } else { d.transform.as_str() },
+                        d.pos_x,
+                        d.pos_y
+                    ),
                     FontRole::Mono,
-                    8.5,
+                    8.0,
                     v2.text_muted,
                 ),
                 spacer(),
@@ -951,51 +1189,138 @@ fn build_displays_domain(app: &SettingsApp, v2: &V2Tokens) -> Element {
     }
 
     let sel = app.displays.get(app.selected_display);
-    let sel_name = sel.map_or("Output", |d| d.name.as_str());
     let sel_scale = sel.map_or(1.0, |d| d.scale);
     let sel_vrr = sel.map_or("off", |d| d.vrr_mode.as_str());
+    let sel_xform = sel.map_or("normal", |d| d.transform.as_str());
+    let sel_mode = sel.map_or("", |d| d.mode.as_str());
+    let sel_vrr_sup = sel.is_some_and(|d| d.vrr_supported);
 
-    col().full_w().gap(12.0).children([
-        section_kicker("01", "MULTI-MONITOR BLUEPRINT TOPOLOGY", Some("NIRI/CONFIG.KDL"), v2),
+    let sel_title = match sel {
+        Some(d) if !d.make_model.is_empty() => format!("SELECTED OUTPUT · {} · {}", d.name, d.make_model),
+        Some(d) => format!("SELECTED OUTPUT · {}", d.name),
+        None => "SELECTED OUTPUT".into(),
+    };
+    let mut rows: Vec<Element> = vec![
+        row()
+            .full_w()
+            .pb(6.0)
+            .align_center()
+            .gap(8.0)
+            .border_bottom(1.0, v2.hair_soft)
+            .children([
+                text("01", FontRole::Mono, 9.5, v2.sig_vivid),
+                text("MULTI-MONITOR BLUEPRINT TOPOLOGY", FontRole::Mono, 9.5, v2.text_primary),
+                spacer(),
+                text("NIRI/CONFIG.KDL", FontRole::Mono, 9.0, v2.text_muted),
+                action_chip("REFRESH", false, "disp:refresh".into(), v2),
+            ]),
         mon_row,
-        section_kicker("02", &format!("SELECTED OUTPUT · {sel_name}"), Some("LIVE IPC"), v2),
-        hairline_row(
-            "Fractional Scale Factor",
-            Some("Applies live via `niri msg output <name> scale` with pixel-snapped hairlines."),
+        section_kicker("02", &sel_title, Some("LIVE IPC"), v2),
+    ];
+
+    if let Some(d) = sel
+        && !d.available_modes.is_empty()
+    {
+        let items: Vec<(&str, bool, WidgetId)> = d
+            .available_modes
+            .iter()
+            .take(4)
+            .enumerate()
+            .map(|(mi, m)| (m.as_str(), m == sel_mode, cid(format!("disp:mode:{mi}"))))
+            .collect();
+        rows.push(hairline_row(
+            "Resolution & Refresh Rate",
+            Some("Applies live via `niri msg output <name> mode <WxH@Hz>`."),
             false,
-            seg_rail(
-                &[
-                    ("1.0x", (sel_scale - 1.0).abs() < 0.04, cid("disp:scale:1.0")),
-                    ("1.2x", (sel_scale - 1.2).abs() < 0.04, cid("disp:scale:1.2")),
-                    ("1.25x", (sel_scale - 1.25).abs() < 0.04, cid("disp:scale:1.25")),
-                    ("1.5x", (sel_scale - 1.5).abs() < 0.04, cid("disp:scale:1.5")),
-                ],
-                v2,
-            ),
+            seg_rail(&items, v2),
+            v2,
+        ));
+    }
+
+    rows.push(hairline_row(
+        "Fractional Scale Factor",
+        Some("Applies live via `niri msg output <name> scale` with pixel-snapped hairlines."),
+        false,
+        seg_rail(
+            &[
+                ("1.0x", (sel_scale - 1.0).abs() < 0.04, cid("disp:scale:1.0")),
+                ("1.2x", (sel_scale - 1.2).abs() < 0.04, cid("disp:scale:1.2")),
+                ("1.25x", (sel_scale - 1.25).abs() < 0.04, cid("disp:scale:1.25")),
+                ("1.5x", (sel_scale - 1.5).abs() < 0.04, cid("disp:scale:1.5")),
+                ("2.0x", (sel_scale - 2.0).abs() < 0.04, cid("disp:scale:2.0")),
+            ],
             v2,
         ),
-        hairline_row(
-            "Variable Refresh Rate (VRR)",
-            Some("Niri `variable-refresh-rate` policy written to output KDL snippet."),
-            false,
-            seg_rail(
-                &[
-                    ("Off", sel_vrr == "off", cid("disp:vrr:off")),
-                    ("On-Demand", sel_vrr == "on-demand", cid("disp:vrr:on-demand")),
-                    ("On", sel_vrr == "on", cid("disp:vrr:on")),
-                ],
-                v2,
-            ),
+        v2,
+    ));
+
+    rows.push(hairline_row(
+        "Orientation / Transform",
+        Some("Rotates output live via `niri msg output <name> transform`."),
+        false,
+        seg_rail(
+            &[
+                ("0°", sel_xform == "normal", cid("disp:transform:normal")),
+                ("90°", sel_xform == "90", cid("disp:transform:90")),
+                ("180°", sel_xform == "180", cid("disp:transform:180")),
+                ("270°", sel_xform == "270", cid("disp:transform:270")),
+            ],
             v2,
         ),
-        row().full_w().pt(6.0).child(recessed_fader_42(
-            "DISPLAY BACKLIGHT",
-            &format!("{}%", app.brightness_pct),
-            (app.brightness_pct as f32 / 100.0).clamp(0.0, 1.0),
-            cid("fader:brightness"),
+        v2,
+    ));
+
+    rows.push(hairline_row(
+        "Variable Refresh Rate (VRR)",
+        Some(if sel_vrr_sup {
+            "Applies live via `niri msg output <name> vrr` (supported by display)."
+        } else {
+            "Applies live via `niri msg output <name> vrr` (output reports VRR unsupported)."
+        }),
+        false,
+        seg_rail(
+            &[
+                ("Off", sel_vrr == "off", cid("disp:vrr:off")),
+                ("On-Demand", sel_vrr == "on-demand", cid("disp:vrr:on-demand")),
+                ("On", sel_vrr == "on", cid("disp:vrr:on")),
+            ],
             v2,
-        )),
-    ])
+        ),
+        v2,
+    ));
+
+    if app.displays.len() > 1 {
+        rows.push(hairline_row(
+            "Multi-Monitor Position",
+            Some("Snap selected display relative to primary monitor via `niri msg output position set`."),
+            false,
+            row().gap(6.0).children([
+                action_chip("LEFT", false, "disp:pos:left".into(), v2),
+                action_chip("ABOVE", false, "disp:pos:above".into(), v2),
+                action_chip("RIGHT", false, "disp:pos:right".into(), v2),
+                action_chip("BELOW", false, "disp:pos:below".into(), v2),
+            ]),
+            v2,
+        ));
+    }
+
+    rows.push(row().full_w().pt(6.0).child(recessed_fader_42(
+        "DISPLAY BACKLIGHT",
+        &format!("{}%", app.brightness_pct),
+        (app.brightness_pct as f32 / 100.0).clamp(0.0, 1.0),
+        cid("fader:brightness"),
+        v2,
+    )));
+
+    rows.push(hairline_row(
+        "Persist Output Blocks to Niri KDL",
+        Some("Upserts managed `// >>> sigv-outputs >>>` blocks in `~/.config/niri/config.kdl`."),
+        false,
+        action_chip("APPLY TO NIRI KDL", true, "disp:apply_kdl".into(), v2),
+        v2,
+    ));
+
+    col().full_w().gap(12.0).children(rows)
 }
 
 fn action_chip(label: &str, primary: bool, action: String, v2: &V2Tokens) -> Element {
@@ -1930,8 +2255,86 @@ fn build_audio_domain(app: &SettingsApp, v2: &V2Tokens) -> Element {
 }
 
 fn build_input_domain(app: &SettingsApp, v2: &V2Tokens) -> Element {
-    col().full_w().children([
-        section_kicker("01", "POINTER, TOUCHPAD & FCITX5 IME", Some("NIRI INPUT"), v2),
+    let mode_tag = if app.input_sys.live {
+        "FCITX5 · LIVE"
+    } else {
+        "FCITX5 · ISOLATED MOCK"
+    };
+    let im_status = if !app.input_sys.fcitx5_running {
+        "STOPPED".to_string()
+    } else if app.input_sys.fcitx5_state == 2 {
+        format!("ACTIVE · {}", app.input_sys.fcitx5_im_name.to_uppercase())
+    } else {
+        format!("IDLE · {}", app.input_sys.fcitx5_im_name.to_uppercase())
+    };
+
+    let ime_sec = col().full_w().children([
+        row()
+            .full_w()
+            .pb(6.0)
+            .align_center()
+            .gap(8.0)
+            .border_bottom(1.0, v2.hair_soft)
+            .children([
+                text("01", FontRole::Mono, 9.5, v2.sig_vivid),
+                text("FCITX5 INPUT METHOD ENGINE", FontRole::Mono, 9.5, v2.text_primary),
+                spacer(),
+                text(mode_tag, FontRole::Mono, 9.0, v2.text_muted),
+                action_chip("REFRESH", false, "input:refresh".into(), v2),
+            ]),
+        hairline_row(
+            "Active Fcitx5 Engine",
+            Some("Live fcitx5-remote status; toggle active IM or open Fcitx5 configuration tool."),
+            false,
+            row().align_center().gap(6.0).children([
+                row()
+                    .px(8.0)
+                    .py(4.0)
+                    .bg(if app.input_sys.fcitx5_state == 2 {
+                        v2.v_fill
+                    } else {
+                        v2.elev_sub
+                    })
+                    .border_all(
+                        1.0,
+                        if app.input_sys.fcitx5_state == 2 {
+                            v2.sig_vivid
+                        } else {
+                            v2.border_hairline
+                        },
+                    )
+                    .child(text(
+                        im_status,
+                        FontRole::Mono,
+                        9.0,
+                        if app.input_sys.fcitx5_state == 2 {
+                            v2.sig_vivid
+                        } else {
+                            v2.text_secondary
+                        },
+                    )),
+                action_chip("TOGGLE IM", false, "input:fcitx:toggle".into(), v2),
+                action_chip("CONFIGTOOL", false, "input:fcitx:config".into(), v2),
+            ]),
+            v2,
+        ),
+        hairline_row(
+            "Launcher Wayland IME Protocol",
+            Some("Native Wayland zwp_text_input_v3 with PreeditString & caret tracking."),
+            false,
+            row()
+                .px(8.0)
+                .py(3.0)
+                .bg(v2.v_fill)
+                .border_all(1.0, v2.sig_vivid)
+                .child(text("TEXT-INPUT-V3 ACTIVE", FontRole::Mono, 9.0, v2.sig_vivid)),
+            v2,
+        ),
+    ]);
+
+    let speed_frac = ((app.accel_speed + 1.0) * 0.5).clamp(0.0, 1.0);
+    let niri_sec = col().full_w().gap(10.0).children([
+        section_kicker("02", "NIRI POINTER & TOUCHPAD", Some("NIRI/CONFIG.KDL"), v2),
         hairline_row(
             "Pointer Acceleration Profile",
             Some("Raw 1:1 linear precision (Flat) or adaptive velocity curve."),
@@ -1945,6 +2348,13 @@ fn build_input_domain(app: &SettingsApp, v2: &V2Tokens) -> Element {
             ),
             v2,
         ),
+        recessed_fader_42(
+            "POINTER ACCEL SPEED",
+            &format!("{:+.2}", app.accel_speed),
+            speed_frac,
+            cid("fader:accel_speed"),
+            v2,
+        ),
         hairline_row(
             "Touchpad Natural Scrolling",
             Some("Aligned with Niri horizontal column swipe ergonomics."),
@@ -1953,28 +2363,53 @@ fn build_input_domain(app: &SettingsApp, v2: &V2Tokens) -> Element {
             v2,
         ),
         hairline_row(
-            "Launcher Fcitx5 IME Protocol",
-            Some("Native Wayland zwp_text_input_v3 with PreeditString & caret tracking."),
+            "Touchpad Tap-to-Click",
+            Some("Enables libinput single-finger tap inside Niri `touchpad {}` block."),
             false,
-            row()
-                .px(8.0)
-                .py(3.0)
-                .bg(v2.elev_sub)
-                .border_all(1.0, v2.border_hairline)
-                .child(text("TEXT-INPUT-V3 ACTIVE", FontRole::Mono, 9.0, v2.sig_vivid)),
+            switch_0px(app.tap_to_click, cid("input:tap"), v2),
             v2,
         ),
-    ])
+        hairline_row(
+            "Apply Managed Input Block to Niri",
+            Some("Upserts `// >>> sigv-input >>>` in config.kdl and triggers live Niri reload."),
+            false,
+            action_chip("APPLY TO NIRI KDL", true, "input:apply_kdl".into(), v2),
+            v2,
+        ),
+    ]);
+
+    col().full_w().gap(18.0).children([ime_sec, niri_sec])
 }
 
 fn build_power_domain(app: &SettingsApp, v2: &V2Tokens) -> Element {
     let prof = app.config.power.profile.as_str();
+    let dim = app.config.power.idle_dim_secs;
     let idle = app.config.power.idle_lock_secs;
-    col().full_w().children([
-        section_kicker("01", "POWER PROFILE & CONSERVATION", Some("POWER.TOML"), v2),
+    let lid_ac = app.config.power.lid_action_ac.as_str();
+    let lid_bat = app.config.power.lid_action_battery.as_str();
+    let mode_tag = if app.power_sys.live {
+        "POWERPROFILESCTL · LIVE"
+    } else {
+        "POWERPROFILESCTL · ISOLATED MOCK"
+    };
+
+    let prof_sec = col().full_w().children([
+        row()
+            .full_w()
+            .pb(6.0)
+            .align_center()
+            .gap(8.0)
+            .border_bottom(1.0, v2.hair_soft)
+            .children([
+                text("01", FontRole::Mono, 9.5, v2.sig_vivid),
+                text("POWER PROFILE & KEEP AWAKE", FontRole::Mono, 9.5, v2.text_primary),
+                spacer(),
+                text(mode_tag, FontRole::Mono, 9.0, v2.text_muted),
+                action_chip("REFRESH", false, "power:refresh".into(), v2),
+            ]),
         hairline_row(
             "Active Power Profile",
-            Some("Coordinates CPU EPP governor and thermal envelope."),
+            Some("Coordinates CPU EPP governor and thermal envelope via powerprofilesctl."),
             app.is_key_modified("power.toml", "profile"),
             seg_rail(
                 &[
@@ -1987,10 +2422,75 @@ fn build_power_domain(app: &SettingsApp, v2: &V2Tokens) -> Element {
             v2,
         ),
         hairline_row(
-            "80% Battery Conservation Limit",
-            Some("Caps AC charge threshold at 80% to preserve Li-Ion cycle longevity."),
-            app.is_key_modified("power.toml", "charge_limit_enabled"),
-            switch_0px(app.config.power.charge_limit_enabled, cid("power:limit80"), v2),
+            "Keep Awake · Prevent Auto-Lock & Sleep",
+            Some("Holds logind idle:sleep inhibitor and pauses automatic lock (also available as a sigv-control tile)."),
+            app.is_key_modified("power.toml", "inhibit_idle_lock"),
+            switch_0px(app.config.power.inhibit_idle_lock, cid("power:inhibit"), v2),
+            v2,
+        ),
+    ]);
+
+    let lid_sec = col().full_w().children([
+        section_kicker("02", "LID CLOSE & MEDIA-AWARE SLEEP POLICY", Some("POWER.TOML"), v2),
+        hairline_row(
+            "On AC Power · Close Laptop Lid",
+            Some("Default: Lock + Turn Off Screen while staying awake on wall power."),
+            app.is_key_modified("power.toml", "lid_action_ac"),
+            seg_rail(
+                &[
+                    ("Lock + Off", lid_ac == "lock-screen-off", cid("power:lid_ac:lock-screen-off")),
+                    ("Suspend", lid_ac == "suspend", cid("power:lid_ac:suspend")),
+                    ("Ignore", lid_ac == "ignore", cid("power:lid_ac:ignore")),
+                ],
+                v2,
+            ),
+            v2,
+        ),
+        hairline_row(
+            "On Battery · Close Laptop Lid",
+            Some("Lock + Turn Off Screen and enter sleep (respects media deferral below)."),
+            app.is_key_modified("power.toml", "lid_action_battery"),
+            seg_rail(
+                &[
+                    ("Suspend", lid_bat == "suspend", cid("power:lid_bat:suspend")),
+                    ("Lock + Off", lid_bat == "lock-screen-off", cid("power:lid_bat:lock-screen-off")),
+                    ("Ignore", lid_bat == "ignore", cid("power:lid_bat:ignore")),
+                ],
+                v2,
+            ),
+            v2,
+        ),
+        hairline_row(
+            "Wait For Media To Finish Before Sleep",
+            Some("When closing lid on battery during MPRIS2 playback, lock + screen off immediately and suspend once media stops."),
+            app.is_key_modified("power.toml", "defer_sleep_while_media"),
+            switch_0px(app.config.power.defer_sleep_while_media, cid("power:defer_media"), v2),
+            v2,
+        ),
+    ]);
+
+    let lock_sec = col().full_w().children([
+        section_kicker("03", "IDLE & SLEEP AUTO-LOCK (SIGV-LOCK)", Some("POWER.TOML"), v2),
+        hairline_row(
+            "Lock Before Suspend / Lid Close",
+            Some("Automatically engages ext-session-lock-v1 before displays power off or suspend."),
+            app.is_key_modified("power.toml", "lock_on_sleep"),
+            switch_0px(app.config.power.lock_on_sleep, cid("power:lock_sleep"), v2),
+            v2,
+        ),
+        hairline_row(
+            "Display Dim Inactivity Timeout",
+            Some("Dims backlight after idle period prior to screen lock."),
+            app.is_key_modified("power.toml", "idle_dim_secs"),
+            seg_rail(
+                &[
+                    ("2m", dim == 120, cid("power:dim:120")),
+                    ("3m", dim == 180, cid("power:dim:180")),
+                    ("5m", dim == 300, cid("power:dim:300")),
+                    ("Off", dim == 0, cid("power:dim:0")),
+                ],
+                v2,
+            ),
             v2,
         ),
         hairline_row(
@@ -2008,10 +2508,243 @@ fn build_power_domain(app: &SettingsApp, v2: &V2Tokens) -> Element {
             ),
             v2,
         ),
-    ])
+    ]);
+
+    // Battery telemetry bar & hardware charge limit (gracefully shows BIOS-MANAGED when unsupported)
+    let bat_pct = app.power_sys.battery_pct.unwrap_or(0);
+    let bat_frac = (bat_pct as f32 / 100.0).clamp(0.0, 1.0);
+    let bat_title = match (&app.power_sys.battery_name, app.power_sys.battery_pct) {
+        (Some(name), Some(p)) => format!("{name} · {p}% · {}", app.power_sys.battery_status.to_uppercase()),
+        _ => app.power_sys.battery_status.to_uppercase(),
+    };
+    let has_hw_cap = app.power_sys.charge_threshold_path.is_some();
+    let limit_on = has_hw_cap && app.config.power.charge_limit_enabled;
+    let bar_fill_col = v2.sig_vivid;
+    let bar_bg_col = v2.surface_base_solid;
+    let bar_border_col = v2.border_hairline;
+    let bar_tick_col = v2.sig_tertiary;
+
+    let bat_bar = canvas(Arc::new(move |rect, scale, cmds| {
+        let phys = rect.snap_physical(scale);
+        cmds.push(PaintCmd::SolidQuad {
+            rect: phys,
+            color: bar_bg_col,
+        });
+        push_outline_1px(cmds, phys, scale, bar_border_col);
+        let fw = ((phys.w as f32) * bat_frac).round() as i32;
+        if fw > 0 {
+            cmds.push(PaintCmd::SolidQuad {
+                rect: PhysicalRect {
+                    x: phys.x,
+                    y: phys.y,
+                    w: fw,
+                    h: phys.h,
+                },
+                color: bar_fill_col.with_alpha_f32(0.35),
+            });
+            let edge_w = snap_hairline_px(2.0, scale);
+            cmds.push(PaintCmd::SolidQuad {
+                rect: PhysicalRect {
+                    x: (phys.x + fw - edge_w).max(phys.x),
+                    y: phys.y,
+                    w: edge_w,
+                    h: phys.h,
+                },
+                color: bar_fill_col,
+            });
+        }
+        if limit_on {
+            let tx = phys.x + ((phys.w as f32) * 0.80).round() as i32;
+            cmds.push(PaintCmd::SolidQuad {
+                rect: PhysicalRect {
+                    x: tx,
+                    y: phys.y,
+                    w: snap_hairline_px(2.0, scale),
+                    h: phys.h,
+                },
+                color: bar_tick_col,
+            });
+        }
+    }))
+    .full_w()
+    .h(14.0);
+
+    let cap_row = if has_hw_cap {
+        let desc = match app.power_sys.charge_threshold_pct {
+            Some(cur) => format!("Caps AC charge threshold at 80% via sysfs (hardware currently {cur}%)."),
+            None => "Caps AC charge threshold at 80% via sysfs battery controller.".into(),
+        };
+        hairline_row(
+            "80% Battery Conservation Limit",
+            Some(&desc),
+            app.is_key_modified("power.toml", "charge_limit_enabled"),
+            switch_0px(app.config.power.charge_limit_enabled, cid("power:limit80"), v2),
+            v2,
+        )
+    } else {
+        hairline_row(
+            "Battery Charge Threshold",
+            Some("Kernel sysfs does not expose charge_control_end_threshold on this laptop; configure in BIOS/UEFI."),
+            false,
+            row()
+                .px(8.0)
+                .py(4.0)
+                .bg(v2.elev_sub)
+                .border_all(1.0, v2.border_hairline)
+                .child(text("BIOS MANAGED", FontRole::Mono, 9.0, v2.text_muted)),
+            v2,
+        )
+    };
+
+    let bat_sec = col().full_w().gap(8.0).children([
+        section_kicker("04", "BATTERY TELEMETRY & CHARGE CAP", Some(&bat_title), v2),
+        bat_bar,
+        cap_row,
+    ]);
+
+    col()
+        .full_w()
+        .gap(18.0)
+        .children([prof_sec, lid_sec, lock_sec, bat_sec])
 }
 
 fn build_system_domain(app: &SettingsApp, v2: &V2Tokens) -> Element {
+    let apps_tag = if app.default_apps.writable {
+        "XDG-MIME · LIVE"
+    } else if app.default_apps.live {
+        "XDG-MIME · READ-ONLY SANDBOX"
+    } else {
+        "XDG-MIME · ISOLATED MOCK"
+    };
+    let mut apps_sec = col().full_w().child(
+        row()
+            .full_w()
+            .pb(6.0)
+            .align_center()
+            .gap(8.0)
+            .border_bottom(1.0, v2.hair_soft)
+            .children([
+                text("01", FontRole::Mono, 9.5, v2.sig_vivid),
+                text("DEFAULT APPLICATIONS (10 CATEGORIES)", FontRole::Mono, 9.5, v2.text_primary),
+                spacer(),
+                text(apps_tag, FontRole::Mono, 9.0, v2.text_muted),
+                action_chip("REFRESH", false, "apps:refresh".into(), v2),
+            ]),
+    );
+    for (s_idx, slot) in app.default_apps.slots.iter().enumerate() {
+        let expanded = app.expanded_app_slot == Some(s_idx);
+        let subtitle = format!(
+            "{} · {} ({} installed)",
+            slot.mime,
+            if slot.current_id.is_empty() { "unset" } else { slot.current_id.as_str() },
+            slot.candidates.len()
+        );
+        let header_row = with_active_blade(
+            row()
+                .full_w()
+                .px(12.0)
+                .py(10.0)
+                .align_center()
+                .gap(12.0)
+                .bg(if expanded { v2.tint } else { Rgba8::rgba(0, 0, 0, 0) })
+                .hover_bg(if expanded { v2.tint } else { v2.elev_sub })
+                .border_bottom(1.0, v2.hair_soft)
+                .id(cid(format!("apps:toggle:{s_idx}")))
+                .children([
+                    col().grow(1.0).min_w(0.0).gap(2.0).children([
+                        text(
+                            slot.label,
+                            if expanded {
+                                FontRole::SansMedium
+                            } else {
+                                FontRole::SansRegular
+                            },
+                            12.5,
+                            v2.text_primary,
+                        ),
+                        text(subtitle, FontRole::Mono, 8.5, v2.text_muted),
+                    ]),
+                    row()
+                        .px(8.0)
+                        .py(4.0)
+                        .bg(v2.v_fill)
+                        .border_all(1.0, v2.sig_vivid)
+                        .child(text(&slot.current_name, FontRole::Mono, 9.5, v2.sig_vivid)),
+                    text(
+                        if expanded { "▴" } else { "▾" },
+                        FontRole::Mono,
+                        10.0,
+                        v2.text_secondary,
+                    ),
+                ]),
+            expanded,
+            v2,
+        );
+        apps_sec = apps_sec.child(header_row);
+
+        if expanded {
+            let mut list_box = col()
+                .full_w()
+                .bg(v2.zone_deep)
+                .border_bottom(1.0, v2.border_hairline);
+            if slot.candidates.is_empty() {
+                list_box = list_box.child(
+                    row().full_w().px(18.0).py(10.0).child(text(
+                        "No installed .desktop applications advertised support for this MIME type.",
+                        FontRole::Mono,
+                        9.5,
+                        v2.text_muted,
+                    )),
+                );
+            } else {
+                for (c_idx, cand) in slot.candidates.iter().enumerate() {
+                    let is_cur = cand.desktop_id == slot.current_id;
+                    let item = with_active_blade(
+                        row()
+                            .full_w()
+                            .px(18.0)
+                            .py(8.0)
+                            .align_center()
+                            .gap(10.0)
+                            .bg(if is_cur { v2.tint } else { Rgba8::rgba(0, 0, 0, 0) })
+                            .hover_bg(if is_cur { v2.tint } else { v2.elev_sub })
+                            .border_bottom(1.0, v2.hair_soft)
+                            .id(cid(format!("apps:set:{s_idx}:{c_idx}")))
+                            .children([
+                                square(5.0, if is_cur { v2.sig_vivid } else { v2.hair_soft }),
+                                text(
+                                    &cand.name,
+                                    if is_cur {
+                                        FontRole::SansMedium
+                                    } else {
+                                        FontRole::SansRegular
+                                    },
+                                    12.0,
+                                    if is_cur {
+                                        v2.text_primary
+                                    } else {
+                                        v2.text_secondary
+                                    },
+                                ),
+                                text(&cand.desktop_id, FontRole::Mono, 8.5, v2.text_muted),
+                                spacer(),
+                                text(
+                                    if is_cur { "ACTIVE" } else { "SET DEFAULT" },
+                                    FontRole::Mono,
+                                    8.5,
+                                    if is_cur { v2.sig_vivid } else { v2.text_secondary },
+                                ),
+                            ]),
+                        is_cur,
+                        v2,
+                    );
+                    list_box = list_box.child(item);
+                }
+            }
+            apps_sec = apps_sec.child(list_box);
+        }
+    }
+
     let badge = |label: &str, ok: bool| -> Element {
         row()
             .px(8.0)
@@ -2026,8 +2759,8 @@ fn build_system_domain(app: &SettingsApp, v2: &V2Tokens) -> Element {
             ))
     };
 
-    col().full_w().children([
-        section_kicker("01", "WAYLAND & NIRI 26.04 DIAGNOSTICS", Some("SYSTEM"), v2),
+    let diag_sec = col().full_w().children([
+        section_kicker("02", "WAYLAND & NIRI 26.04 DIAGNOSTICS", Some("SYSTEM"), v2),
         hairline_row(
             "Niri Layer-Rule & Background Effect",
             Some("Checks `match namespace=\"^sigv-\"` + `blur true` + `prefer-no-csd` in KDL."),
@@ -2069,7 +2802,9 @@ fn build_system_domain(app: &SettingsApp, v2: &V2Tokens) -> Element {
                 .child(text("Reset Defaults", FontRole::Mono, 10.0, v2.sig_tertiary)),
             v2,
         ),
-    ])
+    ]);
+
+    col().full_w().gap(18.0).children([apps_sec, diag_sec])
 }
 
 /* ---------------------------------------------------------------- Slide-Out Right Inspector */
@@ -2382,11 +3117,22 @@ fn build_inspector_config_diff(app: &SettingsApp, v2: &V2Tokens) -> Element {
 /* ---------------------------------------------------------------- Pure 0px Cubic-Bezier Canvas */
 
 fn bezier_curve_canvas(curve: CubicBezier, size_px: f32, v2: &V2Tokens) -> Element {
+    bezier_curve_canvas_interactive(curve, size_px, None, v2)
+}
+
+fn bezier_curve_canvas_interactive(
+    curve: CubicBezier,
+    size_px: f32,
+    active_handle: Option<u8>,
+    v2: &V2Tokens,
+) -> Element {
     let grid_col = v2.dot_grid;
     let border_col = v2.hair_soft;
     let accent = v2.sig_vivid;
     let handle_col = v2.sig_secondary;
     let diag_col = v2.tx_18;
+    let lever_col = v2.sig_secondary.with_alpha_f32(0.55);
+    let outline_col = v2.text_primary;
 
     canvas(Arc::new(move |rect, scale, cmds| {
         let phys = rect.snap_physical(scale);
@@ -2399,6 +3145,7 @@ fn bezier_curve_canvas(curve: CubicBezier, size_px: f32, v2: &V2Tokens) -> Eleme
         let w = (phys.w - 2 * pad).max(4);
         let h = (phys.h - 2 * pad).max(4);
         let dot = snap_hairline_px(2.0, scale);
+        let thin = snap_hairline_px(1.0, scale);
 
         // Subtle linear reference diagonal
         for i in 0..=24 {
@@ -2409,11 +3156,40 @@ fn bezier_curve_canvas(curve: CubicBezier, size_px: f32, v2: &V2Tokens) -> Eleme
                 rect: PhysicalRect {
                     x: px,
                     y: py,
-                    w: snap_hairline_px(1.0, scale),
-                    h: snap_hairline_px(1.0, scale),
+                    w: thin,
+                    h: thin,
                 },
                 color: diag_col,
             });
+        }
+
+        // Tangent control levers: (0,0)->P1 and (1,1)->P2
+        let p0 = (x0, y0 + h);
+        let p3 = (x0 + w, y0);
+        let p1 = (
+            x0 + (w as f32 * curve.x1.clamp(0.0, 1.0)).round() as i32,
+            y0 + (h as f32 * (1.0 - curve.y1.clamp(0.0, 1.0))).round() as i32,
+        );
+        let p2 = (
+            x0 + (w as f32 * curve.x2.clamp(0.0, 1.0)).round() as i32,
+            y0 + (h as f32 * (1.0 - curve.y2.clamp(0.0, 1.0))).round() as i32,
+        );
+        for (a, b) in [(p0, p1), (p3, p2)] {
+            let steps = ((a.0 - b.0).abs().max((a.1 - b.1).abs()) / 3).clamp(4, 64);
+            for s in 0..=steps {
+                let u = s as f32 / steps as f32;
+                let lx = a.0 + ((b.0 - a.0) as f32 * u).round() as i32;
+                let ly = a.1 + ((b.1 - a.1) as f32 * u).round() as i32;
+                cmds.push(PaintCmd::SolidQuad {
+                    rect: PhysicalRect {
+                        x: lx,
+                        y: ly,
+                        w: thin,
+                        h: thin,
+                    },
+                    color: lever_col,
+                });
+            }
         }
 
         // Sampled cubic-bezier curve (160 stepped 0px micro-quads for continuous steep rise)
@@ -2441,20 +3217,24 @@ fn bezier_curve_canvas(curve: CubicBezier, size_px: f32, v2: &V2Tokens) -> Eleme
             prev = Some((px, py));
         }
 
-        // Control point handles P1 & P2 (`6x6px` architectural squares)
-        let hsz = ((6.0 * scale).round() as i32).max(4);
-        for (cx, cy) in [(curve.x1, curve.y1), (curve.x2, curve.y2)] {
-            let px = x0 + (w as f32 * cx.clamp(0.0, 1.0)).round() as i32;
-            let py = y0 + (h as f32 * (1.0 - cy.clamp(0.0, 1.0))).round() as i32;
+        // Control point handles P1 & P2 (`8x8px` interactive architectural squares)
+        let base_sz = if active_handle.is_some() { 8.0 } else { 6.0 };
+        let hsz = ((base_sz * scale).round() as i32).max(5);
+        for (idx, (px, py)) in [(1_u8, p1), (2_u8, p2)] {
+            let is_act = active_handle == Some(idx);
+            let hr = PhysicalRect {
+                x: px - hsz / 2,
+                y: py - hsz / 2,
+                w: hsz,
+                h: hsz,
+            };
             cmds.push(PaintCmd::SolidQuad {
-                rect: PhysicalRect {
-                    x: px - hsz / 2,
-                    y: py - hsz / 2,
-                    w: hsz,
-                    h: hsz,
-                },
-                color: handle_col,
+                rect: hr,
+                color: if is_act { accent } else { handle_col },
             });
+            if is_act {
+                push_outline_1px(cmds, hr, scale, outline_col);
+            }
         }
     }))
     .w(size_px)

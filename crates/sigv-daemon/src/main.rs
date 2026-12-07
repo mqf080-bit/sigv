@@ -158,6 +158,8 @@ struct DaemonState {
     last_ws_occluded: Option<bool>,
     last_notified_net: Option<NetworkSnapshot>,
     last_notified_bt: Option<BluetoothSnapshot>,
+    last_lid_closed: Option<bool>,
+    pending_media_suspend: bool,
     next_cli_notify_id: AtomicU32,
     helpers: BTreeMap<String, ConnectedHelper>,
     shutdown: Arc<AtomicBool>,
@@ -355,6 +357,91 @@ fn diff_connectivity_events(
     out
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct LidPolicyDecision {
+    lock_screen: bool,
+    monitors_off: bool,
+    monitors_on: bool,
+    suspend_now: bool,
+    next_pending_media_suspend: bool,
+}
+
+/// Pure AC/Battery lid-switch & media-deferred sleep state machine.
+/// - AC (`!on_battery`): follows `lid_action_ac` (default `"lock-screen-off"` -> lock + screen off, no sleep).
+/// - Battery (`on_battery`): follows `lid_action_battery` (default `"suspend"`). If `defer_sleep_while_media`
+///   is enabled and MPRIS2 media is `Playing`, locks + turns off monitors and waits until media stops/pauses
+///   before suspending.
+/// - `inhibit_idle_lock` (`Keep Awake`) inhibits automatic suspend while active.
+fn evaluate_lid_sleep_policy(
+    prev_lid_closed: Option<bool>,
+    cur_lid_closed: bool,
+    on_battery: bool,
+    media_playing: bool,
+    pending_media_suspend: bool,
+    cfg: &sigv_config::PowerConfig,
+) -> LidPolicyDecision {
+    let mut dec = LidPolicyDecision {
+        next_pending_media_suspend: pending_media_suspend,
+        ..Default::default()
+    };
+
+    let Some(prev_closed) = prev_lid_closed else {
+        return dec;
+    };
+
+    // Lid opened: cancel any deferred sleep and wake displays.
+    if prev_closed && !cur_lid_closed {
+        dec.next_pending_media_suspend = false;
+        dec.monitors_on = true;
+        return dec;
+    }
+
+    // Lid just closed: evaluate AC vs Battery policy.
+    if !prev_closed && cur_lid_closed {
+        let action = if on_battery {
+            cfg.lid_action_battery.trim()
+        } else {
+            cfg.lid_action_ac.trim()
+        };
+        match action {
+            "ignore" => {
+                dec.next_pending_media_suspend = false;
+            }
+            "lock-screen-off" => {
+                dec.lock_screen = !cfg.inhibit_idle_lock || cfg.lock_on_sleep;
+                dec.monitors_off = true;
+                dec.next_pending_media_suspend = false;
+            }
+            _ => {
+                // "suspend"
+                dec.lock_screen = cfg.lock_on_sleep || !cfg.inhibit_idle_lock;
+                dec.monitors_off = true;
+                if cfg.inhibit_idle_lock {
+                    dec.next_pending_media_suspend = false;
+                } else if cfg.defer_sleep_while_media && media_playing {
+                    dec.next_pending_media_suspend = true;
+                } else {
+                    dec.suspend_now = true;
+                    dec.next_pending_media_suspend = false;
+                }
+            }
+        }
+        return dec;
+    }
+
+    // Lid remains closed while waiting for active media playback to finish.
+    if cur_lid_closed && pending_media_suspend {
+        if cfg.inhibit_idle_lock || (!on_battery && cfg.lid_action_ac.trim() != "suspend") {
+            dec.next_pending_media_suspend = false;
+        } else if !media_playing {
+            dec.next_pending_media_suspend = false;
+            dec.suspend_now = true;
+        }
+    }
+
+    dec
+}
+
 impl DaemonState {
     fn push_system_toast(&mut self, app_name: &str, summary: &str, body: String, now: Instant) {
         let id = 100_000 + self.next_cli_notify_id.fetch_add(1, Ordering::Relaxed);
@@ -375,6 +462,16 @@ impl DaemonState {
         }
     }
 
+    fn sync_power_inhibitors(&self) {
+        let need_lid_inhibit = self.config.power.lid_action_ac != "suspend"
+            || self.config.power.lid_action_battery != "suspend"
+            || self.config.power.defer_sleep_while_media
+            || self.config.power.inhibit_idle_lock;
+        self.sys_bus.send(SysCommand::SetLidInhibit(need_lid_inhibit));
+        self.sys_bus
+            .send(SysCommand::SetInhibitLock(self.config.power.inhibit_idle_lock));
+    }
+
     fn observe_connectivity_notifications(&mut self, now: Instant) {
         let sys = self.sys_bus.snapshot();
         if !sys.hydrated {
@@ -386,10 +483,49 @@ impl DaemonState {
             self.last_notified_bt.as_ref(),
             &sys.bluetooth,
         );
-        self.last_notified_net = Some(sys.network);
-        self.last_notified_bt = Some(sys.bluetooth);
+        self.last_notified_net = Some(sys.network.clone());
+        self.last_notified_bt = Some(sys.bluetooth.clone());
         for (app_name, summary, body) in events {
             self.push_system_toast(app_name, summary, body, now);
+        }
+
+        // Evaluate AC/Battery lid-switch & media-deferred sleep state machine.
+        let decision = evaluate_lid_sleep_policy(
+            self.last_lid_closed,
+            sys.battery.lid_closed,
+            sys.battery.on_battery,
+            sys.media.status == PlaybackStatus::Playing,
+            self.pending_media_suspend,
+            &self.config.power,
+        );
+        self.last_lid_closed = Some(sys.battery.lid_closed);
+        let was_pending = self.pending_media_suspend;
+        self.pending_media_suspend = decision.next_pending_media_suspend;
+
+        if decision.lock_screen && !self.lock.is_active() {
+            self.trigger_lock(now);
+        }
+        if std::env::var_os("SIGV_ISOLATED").is_none() {
+            if decision.monitors_off {
+                let _ = std::process::Command::new("niri")
+                    .args(["msg", "action", "power-off-monitors"])
+                    .spawn();
+            } else if decision.monitors_on {
+                let _ = std::process::Command::new("niri")
+                    .args(["msg", "action", "power-on-monitors"])
+                    .spawn();
+            }
+        }
+        if !was_pending && decision.next_pending_media_suspend {
+            self.push_system_toast(
+                "SIGV · POWER",
+                "Sleep Deferred",
+                "Waiting for media playback to finish before suspending".into(),
+                now,
+            );
+        }
+        if decision.suspend_now {
+            self.sys_bus.send(SysCommand::SystemSuspend);
         }
     }
     fn notify_ui(&self, signal: WakeSignal) {
@@ -753,10 +889,17 @@ impl DaemonState {
             LauncherAction::ReloadConfig => {
                 if let Ok(cfg) = SigvConfig::load_from_dir(&self.config_dir) {
                     self.config = cfg;
+                    let comp = self.compositor.snapshot();
+                    self.launcher
+                        .sync_configured_pins(self.config.controls.launcher_pinned_apps.clone(), &comp);
                     self.sync_theme_and_wallpaper();
                 }
             }
             LauncherAction::CopyClipboard(value) => copy_to_wayland_clipboard(&value),
+            LauncherAction::UpdatePinnedApps(pins) => {
+                self.config.controls.launcher_pinned_apps = Some(pins);
+                let _ = self.config.save_to_dir(&self.config_dir);
+            }
             LauncherAction::None => {}
         }
     }
@@ -795,6 +938,8 @@ impl DaemonState {
                     self.close_other_panels(Some(&SurfaceId::Launcher), motion, now);
                 }
                 let comp = self.compositor.snapshot();
+                self.launcher
+                    .sync_configured_pins(self.config.controls.launcher_pinned_apps.clone(), &comp);
                 self.launcher.toggle(&comp, motion, now);
                 self.sync_mapped_flags();
                 return Ok(if self.launcher.is_open_or_entering() {
@@ -1589,6 +1734,24 @@ impl ShellApp for DaemonShellApp {
                         sigv_sys::audio::set_mic_muted(guard.control.mic_muted);
                         true
                     }
+                    7 => {
+                        guard.config.power.inhibit_idle_lock =
+                            !guard.config.power.inhibit_idle_lock;
+                        let on = guard.config.power.inhibit_idle_lock;
+                        let _ = guard.config.save_to_dir(&guard.config_dir);
+                        guard.sync_power_inhibitors();
+                        guard.push_system_toast(
+                            "SIGV · POWER",
+                            if on { "Keep Awake On" } else { "Keep Awake Off" },
+                            if on {
+                                "Auto-lock and automatic sleep inhibited".into()
+                            } else {
+                                "Normal idle lock & sleep policy restored".into()
+                            },
+                            now,
+                        );
+                        true
+                    }
                     _ => false,
                 },
                 WidgetId::ControlMuteToggle => {
@@ -1777,6 +1940,28 @@ impl ShellApp for DaemonShellApp {
                     guard.sync_mapped_flags();
                     true
                 }
+                WidgetId::LauncherPinEditToggle => guard.launcher.toggle_pin_edit_mode(),
+                WidgetId::LauncherUnpin(idx) => {
+                    let comp = guard.compositor.snapshot();
+                    if let Some(pins) = guard.launcher.unpin_slot(idx, &comp) {
+                        guard.execute_launcher_action(LauncherAction::UpdatePinnedApps(pins));
+                    }
+                    true
+                }
+                WidgetId::LauncherPinMove(idx, dir) => {
+                    let comp = guard.compositor.snapshot();
+                    if let Some(pins) = guard.launcher.move_pin_slot(idx, dir, &comp) {
+                        guard.execute_launcher_action(LauncherAction::UpdatePinnedApps(pins));
+                    }
+                    true
+                }
+                WidgetId::LauncherTogglePin(idx) => {
+                    let comp = guard.compositor.snapshot();
+                    if let Some(pins) = guard.launcher.toggle_pin_for_entry(idx, &comp) {
+                        guard.execute_launcher_action(LauncherAction::UpdatePinnedApps(pins));
+                    }
+                    true
+                }
                 WidgetId::LauncherCalcCopy => {
                     let action = guard.launcher.activate_calc_copy();
                     guard.execute_launcher_action(action);
@@ -1855,7 +2040,37 @@ impl ShellApp for DaemonShellApp {
                     false
                 }
             }
+            ShellInteraction::MiddleClick {
+                surface: SurfaceId::Launcher,
+                widget: WidgetId::LauncherPin(idx),
+            } => {
+                let comp = guard.compositor.snapshot();
+                if let Some(pins) = guard.launcher.unpin_slot(idx, &comp) {
+                    guard.execute_launcher_action(LauncherAction::UpdatePinnedApps(pins));
+                }
+                true
+            }
             ShellInteraction::MiddleClick { .. } => false,
+            ShellInteraction::SecondaryClick {
+                surface: SurfaceId::Launcher,
+                widget: WidgetId::LauncherPin(idx),
+            } => {
+                let comp = guard.compositor.snapshot();
+                if let Some(pins) = guard.launcher.unpin_slot(idx, &comp) {
+                    guard.execute_launcher_action(LauncherAction::UpdatePinnedApps(pins));
+                }
+                true
+            }
+            ShellInteraction::SecondaryClick {
+                surface: SurfaceId::Launcher,
+                widget: WidgetId::LauncherItem(idx),
+            } => {
+                let comp = guard.compositor.snapshot();
+                if let Some(pins) = guard.launcher.toggle_pin_for_entry(idx, &comp) {
+                    guard.execute_launcher_action(LauncherAction::UpdatePinnedApps(pins));
+                }
+                true
+            }
             ShellInteraction::SecondaryClick {
                 surface: _,
                 widget: WidgetId::TrayItem(item_id),
@@ -1891,7 +2106,7 @@ impl ShellApp for DaemonShellApp {
                     WidgetId::ControlToggle(0) => Some("network"),
                     WidgetId::ControlToggle(1) => Some("bluetooth"),
                     WidgetId::ControlToggle(3 | 4) => Some("appearance"),
-                    WidgetId::ControlToggle(5) => Some("power"),
+                    WidgetId::ControlToggle(5 | 7) => Some("power"),
                     WidgetId::ControlToggle(6) | WidgetId::ControlSlider(0 | 2) => Some("audio"),
                     WidgetId::ControlSlider(1) => Some("displays"),
                     _ => None,
@@ -1911,25 +2126,43 @@ impl ShellApp for DaemonShellApp {
             } => match widget {
                 WidgetId::ControlSlider(0) => {
                     let pct = (fraction_x * 100.0).round().clamp(0.0, 100.0) as u32;
-                    guard.control.volume_pct = pct;
-                    guard.control.muted = false;
-                    sigv_sys::audio::set_audio_muted(false);
-                    sigv_sys::audio::set_audio_volume_pct(pct);
-                    true
+                    let mut changed = false;
+                    if guard.control.muted {
+                        guard.control.muted = false;
+                        sigv_sys::audio::set_audio_muted(false);
+                        changed = true;
+                    }
+                    if guard.control.volume_pct != pct {
+                        guard.control.volume_pct = pct;
+                        sigv_sys::audio::set_audio_volume_pct(pct);
+                        changed = true;
+                    }
+                    changed
                 }
                 WidgetId::ControlSlider(1) => {
                     let pct = (fraction_x * 100.0).round().clamp(5.0, 100.0) as u32;
-                    guard.control.brightness_pct = pct;
-                    guard.sys_bus.send(SysCommand::SetBacklightPct(pct));
-                    true
+                    if guard.control.brightness_pct != pct {
+                        guard.control.brightness_pct = pct;
+                        guard.sys_bus.send(SysCommand::SetBacklightPct(pct));
+                        true
+                    } else {
+                        false
+                    }
                 }
                 WidgetId::ControlSlider(2) => {
                     let pct = (fraction_x * 100.0).round().clamp(0.0, 100.0) as u32;
-                    guard.control.mic_pct = pct;
-                    guard.control.mic_muted = false;
-                    sigv_sys::audio::set_mic_muted(false);
-                    sigv_sys::audio::set_mic_volume_pct(pct);
-                    true
+                    let mut changed = false;
+                    if guard.control.mic_muted {
+                        guard.control.mic_muted = false;
+                        sigv_sys::audio::set_mic_muted(false);
+                        changed = true;
+                    }
+                    if guard.control.mic_pct != pct {
+                        guard.control.mic_pct = pct;
+                        sigv_sys::audio::set_mic_volume_pct(pct);
+                        changed = true;
+                    }
+                    changed
                 }
                 WidgetId::MediaSeek | WidgetId::WidgetMediaSeek => {
                     let sys = guard.sys_bus.snapshot();
@@ -1958,17 +2191,35 @@ impl ShellApp for DaemonShellApp {
                 target: Some(WidgetId::ControlSlider(slot)),
                 delta_y,
             } => {
-                let step: i32 = if delta_y < 0.0 { 4 } else { -4 };
+                if (delta_y > 0.0 && guard.control.slider_scroll_accum < 0.0)
+                    || (delta_y < 0.0 && guard.control.slider_scroll_accum > 0.0)
+                {
+                    guard.control.slider_scroll_accum = 0.0;
+                }
+                guard.control.slider_scroll_accum += delta_y;
+                // 12px per 1% -> 1 discrete wheel click (48px) = +-4%; touchpad adjusts smoothly 1% at a time.
+                let units = (-guard.control.slider_scroll_accum / 12.0).trunc() as i32;
+                if units == 0 {
+                    return false;
+                }
+                guard.control.slider_scroll_accum += f64::from(units) * 12.0;
+                let step = units.clamp(-12, 12);
                 if slot == 0 {
                     let next = (guard.control.volume_pct as i32 + step).clamp(0, 100) as u32;
+                    if guard.control.muted {
+                        guard.control.muted = false;
+                        sigv_sys::audio::set_audio_muted(false);
+                    }
                     guard.control.volume_pct = next;
-                    guard.control.muted = false;
                     sigv_sys::audio::set_audio_volume_pct(next);
                     true
                 } else if slot == 2 {
                     let next = (guard.control.mic_pct as i32 + step).clamp(0, 100) as u32;
+                    if guard.control.mic_muted {
+                        guard.control.mic_muted = false;
+                        sigv_sys::audio::set_mic_muted(false);
+                    }
                     guard.control.mic_pct = next;
-                    guard.control.mic_muted = false;
                     sigv_sys::audio::set_mic_volume_pct(next);
                     true
                 } else {
@@ -2857,6 +3108,8 @@ fn main() {
         last_ws_occluded: None,
         last_notified_net: None,
         last_notified_bt: None,
+        last_lid_closed: None,
+        pending_media_suspend: false,
         next_cli_notify_id: AtomicU32::new(1),
         helpers: BTreeMap::new(),
         shutdown: Arc::clone(&shutdown),
@@ -2867,6 +3120,7 @@ fn main() {
     if let Ok(mut guard) = state.lock() {
         guard.wallpaper_tx = Some(wp_tx);
         guard.sync_theme_and_wallpaper();
+        guard.sync_power_inhibitors();
     }
 
     // Serve live org.freedesktop.Notifications D-Bus daemon (zero-poll async-io reactor)
@@ -2914,11 +3168,15 @@ fn main() {
                                     continue;
                                 }
                                 guard.config = new_cfg;
+                                let comp = guard.compositor.snapshot();
+                                let pins = guard.config.controls.launcher_pinned_apps.clone();
+                                guard.launcher.sync_configured_pins(pins, &comp);
                                 let motion = guard.motion_spec();
                                 let cfg_clone = guard.config.clone();
                                 guard.widgets.sync_from_config(&cfg_clone, motion, Instant::now());
                                 guard.sync_mapped_flags();
                                 guard.sync_theme_and_wallpaper();
+                                guard.sync_power_inhibitors();
                                 apply_external_wallpaper_if_needed(&guard.config);
                                 guard.notify_ui(WakeSignal::Redraw);
                                 eprintln!("[sigv-daemon] hot-reloaded config ({changed:?})");
@@ -4487,5 +4745,41 @@ mod v2_phase3_snapshots {
 
         let ev = diff_connectivity_events(Some(&net_on), &net_on, Some(&bt_off), &bt_on);
         assert_eq!(ev[0].1, "Bluetooth On");
+    }
+
+    #[test]
+    fn ac_battery_lid_sleep_policy_and_media_defer_work() {
+        use super::evaluate_lid_sleep_policy;
+        let cfg = sigv_config::PowerConfig::default();
+
+        // 1) Plugged into AC: close lid -> lock + screen off, DO NOT sleep.
+        let d_ac = evaluate_lid_sleep_policy(Some(false), true, false, false, false, &cfg);
+        assert!(d_ac.lock_screen && d_ac.monitors_off);
+        assert!(!d_ac.suspend_now && !d_ac.next_pending_media_suspend);
+
+        // 2) On Battery + media Playing: close lid -> lock + screen off, DEFER sleep!
+        let d_bat_media = evaluate_lid_sleep_policy(Some(false), true, true, true, false, &cfg);
+        assert!(d_bat_media.lock_screen && d_bat_media.monitors_off);
+        assert!(!d_bat_media.suspend_now);
+        assert!(d_bat_media.next_pending_media_suspend);
+
+        // 3) While still closed on Battery, media finishes -> suspend immediately!
+        let d_bat_done = evaluate_lid_sleep_policy(Some(true), true, true, false, true, &cfg);
+        assert!(d_bat_done.suspend_now);
+        assert!(!d_bat_done.next_pending_media_suspend);
+
+        // 4) On Battery + no media -> lock + screen off + suspend immediately.
+        let d_bat_idle = evaluate_lid_sleep_policy(Some(false), true, true, false, false, &cfg);
+        assert!(d_bat_idle.lock_screen && d_bat_idle.monitors_off && d_bat_idle.suspend_now);
+
+        // 5) Lid opened while deferred -> cancel sleep & power monitors back on.
+        let d_open = evaluate_lid_sleep_policy(Some(true), false, true, true, true, &cfg);
+        assert!(d_open.monitors_on && !d_open.suspend_now && !d_open.next_pending_media_suspend);
+
+        // 6) Keep Awake (`inhibit_idle_lock = true`) blocks suspend even on battery.
+        let mut cfg_awake = cfg.clone();
+        cfg_awake.inhibit_idle_lock = true;
+        let d_awake = evaluate_lid_sleep_policy(Some(false), true, true, false, false, &cfg_awake);
+        assert!(!d_awake.suspend_now && !d_awake.next_pending_media_suspend);
     }
 }

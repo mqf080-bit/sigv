@@ -15,7 +15,7 @@ use std::time::Duration;
 
 use futures_lite::StreamExt;
 use zbus::names::{BusName, InterfaceName};
-use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
+use zbus::zvariant::{OwnedFd, OwnedObjectPath, OwnedValue, Value};
 use zbus::{Connection, MatchRule, MessageStream};
 
 use crate::dbusmenu::{TrayMenuSnapshot, fetch_dbus_menu, trigger_dbus_menu_item};
@@ -45,6 +45,9 @@ pub enum SysCommand {
     SetBacklightPct(u32),
     SetPowerProfile(PowerProfile),
     SystemPower(SystemPowerAction),
+    SystemSuspend,
+    SetInhibitLock(bool),
+    SetLidInhibit(bool),
     TrayActivate {
         service: String,
         object_path: String,
@@ -158,6 +161,8 @@ struct BusRoutes {
     real_system: Option<Connection>,
     local_sni_watcher: Option<Arc<Mutex<Vec<String>>>>,
     preferred_player: Mutex<Option<String>>,
+    idle_inhibit_fd: Mutex<Option<OwnedFd>>,
+    lid_inhibit_fd: Mutex<Option<OwnedFd>>,
 }
 
 impl BusRoutes {
@@ -262,6 +267,8 @@ async fn run_bus_loop(
         real_system,
         local_sni_watcher,
         preferred_player: Mutex::new(None),
+        idle_inhibit_fd: Mutex::new(None),
+        lid_inhibit_fd: Mutex::new(None),
     };
 
     // Initial one-shot hydration of all system services
@@ -941,6 +948,101 @@ async fn handle_command(
                     .await;
             }
         }
+        SysCommand::SystemSuspend => {
+            if !routes.policy.is_live(LiveDomain::Power)
+                || std::env::var_os("SIGV_ISOLATED").is_some()
+            {
+                eprintln!("[sigv-sys] blocked SystemSuspend in isolated session");
+                return (false, mask);
+            }
+            if let Some(sys_bus) = &routes.real_system {
+                let _ = sys_bus
+                    .call_method(
+                        Some("org.freedesktop.login1"),
+                        "/org/freedesktop/login1",
+                        Some("org.freedesktop.login1.Manager"),
+                        "Suspend",
+                        &(false,),
+                    )
+                    .await;
+            }
+        }
+        SysCommand::SetInhibitLock(enabled) => {
+            if !routes.policy.is_live(LiveDomain::Power)
+                || std::env::var_os("SIGV_ISOLATED").is_some()
+            {
+                return (false, mask);
+            }
+            if !enabled {
+                if let Ok(mut guard) = routes.idle_inhibit_fd.lock() {
+                    *guard = None;
+                }
+            } else if let Some(sys_bus) = &routes.real_system {
+                let already = routes
+                    .idle_inhibit_fd
+                    .lock()
+                    .ok()
+                    .is_some_and(|g| g.is_some());
+                if !already
+                    && let Ok(reply) = sys_bus
+                        .call_method(
+                            Some("org.freedesktop.login1"),
+                            "/org/freedesktop/login1",
+                            Some("org.freedesktop.login1.Manager"),
+                            "Inhibit",
+                            &(
+                                "idle:sleep",
+                                "SIGV",
+                                "Keep Awake (Prevent Auto-Lock)",
+                                "block",
+                            ),
+                        )
+                        .await
+                    && let Ok(fd) = reply.body().deserialize::<OwnedFd>()
+                    && let Ok(mut guard) = routes.idle_inhibit_fd.lock()
+                {
+                    *guard = Some(fd);
+                }
+            }
+        }
+        SysCommand::SetLidInhibit(enabled) => {
+            if !routes.policy.is_live(LiveDomain::Power)
+                || std::env::var_os("SIGV_ISOLATED").is_some()
+            {
+                return (false, mask);
+            }
+            if !enabled {
+                if let Ok(mut guard) = routes.lid_inhibit_fd.lock() {
+                    *guard = None;
+                }
+            } else if let Some(sys_bus) = &routes.real_system {
+                let already = routes
+                    .lid_inhibit_fd
+                    .lock()
+                    .ok()
+                    .is_some_and(|g| g.is_some());
+                if !already
+                    && let Ok(reply) = sys_bus
+                        .call_method(
+                            Some("org.freedesktop.login1"),
+                            "/org/freedesktop/login1",
+                            Some("org.freedesktop.login1.Manager"),
+                            "Inhibit",
+                            &(
+                                "handle-lid-switch",
+                                "SIGV",
+                                "SIGV AC/Battery & Media-Aware Lid Policy",
+                                "block",
+                            ),
+                        )
+                        .await
+                    && let Ok(fd) = reply.body().deserialize::<OwnedFd>()
+                    && let Ok(mut guard) = routes.lid_inhibit_fd.lock()
+                {
+                    *guard = Some(fd);
+                }
+            }
+        }
         SysCommand::TrayActivate {
             service,
             object_path,
@@ -1329,11 +1431,34 @@ async fn read_upower(hw_bus: &Connection) -> Option<crate::BatterySnapshot> {
         .await
         .and_then(|v| i64::try_from(v).ok())
         .unwrap_or(0);
+    let charging = matches!(state, 1 | 4);
+    let on_battery = get_prop(
+        hw_bus,
+        dest,
+        "/org/freedesktop/UPower",
+        "org.freedesktop.UPower",
+        "OnBattery",
+    )
+    .await
+    .and_then(|v| bool::try_from(v).ok())
+    .unwrap_or(!charging);
+    let lid_closed = get_prop(
+        hw_bus,
+        dest,
+        "/org/freedesktop/UPower",
+        "org.freedesktop.UPower",
+        "LidIsClosed",
+    )
+    .await
+    .and_then(|v| bool::try_from(v).ok())
+    .unwrap_or(false);
 
     Some(crate::BatterySnapshot {
         percentage: pct.clamp(0.0, 100.0),
-        charging: matches!(state, 1 | 4),
+        charging,
         time_to_empty_secs: tte,
+        on_battery,
+        lid_closed,
     })
 }
 

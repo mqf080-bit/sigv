@@ -133,11 +133,13 @@ pub enum LauncherAction {
     SetBarEdge(String),
     ReloadConfig,
     CopyClipboard(String),
+    UpdatePinnedApps(Vec<String>),
     None,
 }
 
 #[derive(Debug, Clone)]
 struct LauncherPin {
+    pin_id: String,
     glyph: String,
     icon: Option<RasterIcon>,
     name: String,
@@ -151,6 +153,7 @@ struct LauncherEntry {
     icon: Option<RasterIcon>,
     icon_candidates: Vec<String>,
     icon_resolved: bool,
+    pin_id: Option<String>,
     title: String,
     subtitle: String,
     ws_tag: Option<String>,
@@ -182,6 +185,9 @@ pub struct LauncherController {
     apps_loaded: bool,
     apps: Vec<DesktopApp>,
     icon_cache: DesktopIconCache,
+    configured_pins: Option<Vec<String>>,
+    pin_edit_mode: bool,
+    pin_notice: Option<String>,
     cached_pins: Vec<LauncherPin>,
     cached_entries: Vec<LauncherEntry>,
     output_logical_w: u32,
@@ -208,6 +214,9 @@ impl Default for LauncherController {
             apps_loaded: false,
             apps: Vec::new(),
             icon_cache: DesktopIconCache::new(),
+            configured_pins: None,
+            pin_edit_mode: false,
+            pin_notice: None,
             cached_pins: Vec::new(),
             cached_entries: Vec::new(),
             output_logical_w: 1920,
@@ -249,7 +258,13 @@ impl LauncherController {
             return false;
         }
         if !self.cached_pins.is_empty() {
-            self.cached_pins = build_pinned_launch(&self.apps, comp, &mut self.icon_cache, next_px);
+            self.cached_pins = build_pinned_launch(
+                &self.apps,
+                comp,
+                self.configured_pins.as_deref(),
+                &mut self.icon_cache,
+                next_px,
+            );
         }
         for entry in &mut self.cached_entries {
             if !entry.icon_candidates.is_empty() {
@@ -283,6 +298,8 @@ impl LauncherController {
         self.scroll_offset = 0;
         self.wheel_accum = 0.0;
         self.last_copied = None;
+        self.pin_edit_mode = false;
+        self.pin_notice = None;
         self.refresh_entries(comp);
         self.phase = if motion.enter_ms == 0 {
             LauncherPhase::Open
@@ -472,20 +489,19 @@ impl LauncherController {
         if max_scroll == 0 || delta_y == 0.0 {
             return false;
         }
-        let steps: isize = if delta_y.abs() <= 3.0 {
+        // Reset residual accumulator immediately when the user reverses scroll direction.
+        if (delta_y > 0.0 && self.wheel_accum < 0.0) || (delta_y < 0.0 && self.wheel_accum > 0.0) {
             self.wheel_accum = 0.0;
-            if delta_y > 0.0 { 1 } else { -1 }
-        } else {
-            self.wheel_accum += delta_y;
-            let s = (self.wheel_accum / 20.0).trunc() as isize;
-            if s != 0 {
-                self.wheel_accum -= (s as f64) * 20.0;
-            }
-            s
-        };
+        }
+        self.wheel_accum += delta_y;
+        // 36px per launcher row step: 1 discrete mouse wheel notch (48px) steps 1 row cleanly
+        // while smooth touchpad swipes feel snappy without overshooting.
+        const ROW_SCROLL_PX: f64 = 36.0;
+        let steps = (self.wheel_accum / ROW_SCROLL_PX).trunc() as isize;
         if steps == 0 {
             return false;
         }
+        self.wheel_accum -= (steps as f64) * ROW_SCROLL_PX;
         let next_off = (self.scroll_offset as isize + steps).clamp(0, max_scroll as isize) as usize;
         if next_off == self.scroll_offset {
             return false;
@@ -501,9 +517,121 @@ impl LauncherController {
         true
     }
 
+    pub fn sync_configured_pins(
+        &mut self,
+        pins: Option<Vec<String>>,
+        comp: &CompositorSnapshot,
+    ) {
+        if self.configured_pins == pins {
+            return;
+        }
+        self.configured_pins = pins;
+        if self.apps_loaded {
+            self.refresh_entries(comp);
+        }
+    }
+
+    pub fn toggle_pin_edit_mode(&mut self) -> bool {
+        self.pin_edit_mode = !self.pin_edit_mode;
+        self.pin_notice = None;
+        true
+    }
+
+    fn current_pin_ids(&self) -> Vec<String> {
+        if let Some(cfg) = &self.configured_pins {
+            cfg.iter().take(4).cloned().collect()
+        } else {
+            self.cached_pins
+                .iter()
+                .take(4)
+                .map(|p| p.pin_id.clone())
+                .collect()
+        }
+    }
+
+    fn is_pin_id_pinned(&self, pin_id: &str) -> bool {
+        self.cached_pins
+            .iter()
+            .any(|p| p.pin_id.eq_ignore_ascii_case(pin_id))
+    }
+
+    /// Pin or unpin the app represented by `cached_entries[entry_idx]`.
+    /// Returns `Some(updated_pin_ids)` when the persistent pin list changed.
+    pub fn toggle_pin_for_entry(
+        &mut self,
+        entry_idx: usize,
+        comp: &CompositorSnapshot,
+    ) -> Option<Vec<String>> {
+        let pin_id = self.cached_entries.get(entry_idx)?.pin_id.clone()?;
+        let mut ids = self.current_pin_ids();
+        if let Some(pos) = ids.iter().position(|id| id.eq_ignore_ascii_case(&pin_id)) {
+            ids.remove(pos);
+            self.pin_notice = None;
+        } else if ids.len() >= 4 {
+            self.pin_notice = Some("MAX 4 PINS · UNPIN ONE FIRST".into());
+            return None;
+        } else {
+            ids.push(pin_id);
+            self.pin_notice = None;
+        }
+        self.configured_pins = Some(ids.clone());
+        self.refresh_entries(comp);
+        Some(ids)
+    }
+
+    /// Remove the pin at slot `pin_idx` from the launcher pinned bar.
+    pub fn unpin_slot(
+        &mut self,
+        pin_idx: usize,
+        comp: &CompositorSnapshot,
+    ) -> Option<Vec<String>> {
+        let mut ids = self.current_pin_ids();
+        if pin_idx >= ids.len() {
+            return None;
+        }
+        ids.remove(pin_idx);
+        self.pin_notice = None;
+        self.configured_pins = Some(ids.clone());
+        self.refresh_entries(comp);
+        Some(ids)
+    }
+
+    /// Reorder a pinned slot left (`dir < 0`) or right (`dir > 0`).
+    pub fn move_pin_slot(
+        &mut self,
+        pin_idx: usize,
+        dir: i8,
+        comp: &CompositorSnapshot,
+    ) -> Option<Vec<String>> {
+        let mut ids = self.current_pin_ids();
+        if pin_idx >= ids.len() || dir == 0 {
+            return None;
+        }
+        let target = if dir < 0 {
+            pin_idx.checked_sub(1)?
+        } else {
+            let next = pin_idx + 1;
+            if next >= ids.len() {
+                return None;
+            }
+            next
+        };
+        ids.swap(pin_idx, target);
+        self.pin_notice = None;
+        self.configured_pins = Some(ids.clone());
+        self.refresh_entries(comp);
+        Some(ids)
+    }
+
     pub fn refresh_entries(&mut self, comp: &CompositorSnapshot) {
         let icon_px = self.icon_raster_px();
-        self.cached_pins = build_pinned_launch(&self.apps, comp, &mut self.icon_cache, icon_px);
+        self.cached_pins = build_pinned_launch(
+            &self.apps,
+            comp,
+            self.configured_pins.as_deref(),
+            &mut self.icon_cache,
+            icon_px,
+        );
         self.cached_entries = self.compute_entries(comp);
         self.sync_scroll_to_selection();
     }
@@ -535,11 +663,13 @@ impl LauncherController {
                             .map(|idx| format!("WS {idx:02} · RUNNING"))
                             .or_else(|| Some("RUNNING".into()));
                         let spawn_fallback = matched.map(|a| a.exec.clone());
+                        let pin_id = window_pin_id(matched, &w.app_id);
                         out.push(LauncherEntry {
                             badge: app_monogram(&app_label),
                             icon: None,
                             icon_candidates: window_icon_candidates(matched, &w.app_id),
                             icon_resolved: false,
+                            pin_id,
                             title: app_label,
                             subtitle: sub,
                             ws_tag,
@@ -574,11 +704,13 @@ impl LauncherController {
                             .map(|idx| format!("WS {idx:02} · RUNNING"))
                             .or_else(|| Some("RUNNING".into()));
                         let spawn_fallback = matched.map(|a| a.exec.clone());
+                        let pin_id = window_pin_id(matched, &w.app_id);
                         out.push(LauncherEntry {
                             badge: app_monogram(&app_label),
                             icon: None,
                             icon_candidates: window_icon_candidates(matched, &w.app_id),
                             icon_resolved: false,
+                            pin_id,
                             title: app_label,
                             subtitle: if w.title.is_empty() {
                                 w.app_id.clone()
@@ -668,6 +800,7 @@ impl LauncherController {
                             icon: None,
                             icon_candidates,
                             icon_resolved: false,
+                            pin_id: None,
                             title: name,
                             subtitle: p.display().to_string(),
                             ws_tag: None,
@@ -725,11 +858,16 @@ impl LauncherController {
         self.scroll_offset = 0;
         self.wheel_accum = 0.0;
         self.last_copied = None;
+        self.pin_edit_mode = false;
+        self.pin_notice = None;
         self.refresh_entries(comp);
         true
     }
 
     pub fn activate_pin(&mut self, idx: usize, motion: MotionSpec, now: Instant) -> LauncherAction {
+        if self.pin_edit_mode {
+            return LauncherAction::None;
+        }
         if let Some(pin) = self.cached_pins.get(idx) {
             let act = pin.action.clone();
             if !matches!(act, LauncherAction::None) {
@@ -913,6 +1051,14 @@ impl LauncherController {
                 return (self.input.move_end(), None);
             }
             _ => {}
+        }
+
+        if event.alt && !preedit_active {
+            if matches!(sym, 0x0070 | 0x0050) && self.effective_mode() == LauncherMode::Apps {
+                let updated = self.toggle_pin_for_entry(self.selected, comp);
+                return (true, updated.map(LauncherAction::UpdatePinnedApps));
+            }
+            return (false, None);
         }
 
         if event.ctrl && !preedit_active {
@@ -1313,6 +1459,11 @@ impl LauncherController {
             active_mode.label().to_string()
         };
 
+        let footer_hint = if active_mode == LauncherMode::Apps {
+            "↑↓ SELECT · ↵ OPEN · ALT+P PIN · TAB MODE · ESC"
+        } else {
+            "↑↓ SELECT · ↵ OPEN · CTRL+↵ COLUMN · TAB MODE · ESC"
+        };
         let footer = row()
             .full_w()
             .h(34.0)
@@ -1324,13 +1475,7 @@ impl LauncherController {
             .border_top(1.0, v2.hair_soft)
             .children([
                 square(4.0, v2.sig_vivid),
-                text(
-                    "↑↓ SELECT · ↵ OPEN · CTRL+↵ COLUMN · TAB MODE · ESC",
-                    FontRole::Mono,
-                    9.5,
-                    v2.text_muted,
-                )
-                .shrink(0.0),
+                text(footer_hint, FontRole::Mono, 9.5, v2.text_muted).shrink(0.0),
                 spacer(),
                 text(
                     foot_right,
@@ -1528,68 +1673,230 @@ impl LauncherController {
         let scroll_counter = (total > max_rows).then(|| format!("{:02} / {:02}", sel_clamped + 1, total));
 
         if show_pins {
-            // Section 1: 4-Col Hairline Pinned Quick Launch
-            body = body.child(
-                row()
-                    .full_w()
-                    .h(30.0)
-                    .px(24.0)
-                    .pt(6.0)
-                    .align_center()
-                    .shrink(0.0)
-                    .child(
-                        text("PINNED", FontRole::Mono, 9.5, v2.text_muted).shrink(0.0),
-                    ),
-            );
-
-            let mut pin_row = row().full_w().h(76.0).px(24.0).pb(10.0).gap(8.0).shrink(0.0);
-            for (idx, pin) in self.cached_pins.iter().take(4).enumerate() {
-                let is_first = idx == 0;
-                let pin_mark = if let Some(ic) = &pin.icon {
-                    rgba_image(ic.key.clone(), ic.size, ic.size, Arc::clone(&ic.rgba))
-                        .w(22.0)
-                        .h(22.0)
-                        .shrink(0.0)
+            // Section 1: 4-Col Hairline Pinned Quick Launch (editable in-place)
+            let pin_count = self.cached_pins.len().min(4);
+            let pin_hdr_sub = if let Some(msg) = &self.pin_notice {
+                Some((msg.as_str(), v2.sig_vivid))
+            } else if self.pin_edit_mode {
+                Some(("CLICK × TO REMOVE · ‹ › REORDER · PIN BELOW", v2.text_secondary))
+            } else {
+                None
+            };
+            let edit_btn = row()
+                .h(20.0)
+                .px(8.0)
+                .align_center()
+                .justify_center()
+                .bg(if self.pin_edit_mode {
+                    v2.sig_vivid
                 } else {
+                    v2.zone_deep
+                })
+                .hover_bg(if self.pin_edit_mode {
+                    v2.sig_vivid
+                } else {
+                    v2.tint
+                })
+                .border_all(
+                    1.0,
+                    if self.pin_edit_mode {
+                        v2.sig_vivid
+                    } else {
+                        v2.border_hairline
+                    },
+                )
+                .shrink(0.0)
+                .id(WidgetId::LauncherPinEditToggle)
+                .child(
                     text(
-                        &pin.glyph,
+                        if self.pin_edit_mode { "DONE" } else { "EDIT" },
                         FontRole::Mono,
-                        11.0,
-                        if is_first {
-                            v2.sig_vivid
+                        9.0,
+                        if self.pin_edit_mode {
+                            v2.on_vivid
                         } else {
                             v2.text_secondary
                         },
                     )
-                    .shrink(0.0)
-                };
-                let top = row().full_w().align_center().children([
-                    pin_mark,
-                    spacer(),
-                    if is_first {
-                        square(4.0, v2.sig_vivid)
+                    .shrink(0.0),
+                );
+
+            let mut pin_hdr = row()
+                .full_w()
+                .h(30.0)
+                .px(24.0)
+                .pt(4.0)
+                .align_center()
+                .gap(10.0)
+                .shrink(0.0)
+                .child(
+                    text(
+                        format!("PINNED · {pin_count}/4"),
+                        FontRole::Mono,
+                        9.5,
+                        v2.text_muted,
+                    )
+                    .shrink(0.0),
+                );
+            if let Some((msg, col)) = pin_hdr_sub {
+                pin_hdr = pin_hdr.child(text(msg, FontRole::Mono, 9.0, col).shrink(0.0));
+            }
+            pin_hdr = pin_hdr.child(spacer()).child(edit_btn);
+            body = body.child(pin_hdr);
+
+            let mut pin_row = row().full_w().h(76.0).px(24.0).pb(10.0).gap(8.0).shrink(0.0);
+            if pin_count == 0 {
+                pin_row = pin_row.child(
+                    row()
+                        .grow(1.0)
+                        .h(66.0)
+                        .px(16.0)
+                        .align_center()
+                        .justify_center()
+                        .bg(v2.zone_deep)
+                        .border_all(1.0, v2.border_hairline)
+                        .child(
+                            text(
+                                "NO PINNED APPS · CLICK PIN ON ANY APP OR PRESS ALT+P",
+                                FontRole::Mono,
+                                9.5,
+                                v2.text_muted,
+                            )
+                            .shrink(0.0),
+                        ),
+                );
+            } else {
+                for (idx, pin) in self.cached_pins.iter().take(4).enumerate() {
+                    let is_first = idx == 0;
+                    let pin_mark = if let Some(ic) = &pin.icon {
+                        rgba_image(ic.key.clone(), ic.size, ic.size, Arc::clone(&ic.rgba))
+                            .w(22.0)
+                            .h(22.0)
+                            .shrink(0.0)
+                    } else {
+                        text(
+                            &pin.glyph,
+                            FontRole::Mono,
+                            11.0,
+                            if is_first {
+                                v2.sig_vivid
+                            } else {
+                                v2.text_secondary
+                            },
+                        )
+                        .shrink(0.0)
+                    };
+                    let top_right = if self.pin_edit_mode {
+                        let mut ctrls = row().align_center().gap(3.0).shrink(0.0);
+                        if idx > 0 {
+                            ctrls = ctrls.child(
+                                row()
+                                    .w(18.0)
+                                    .h(18.0)
+                                    .align_center()
+                                    .justify_center()
+                                    .bg(v2.zone_deep)
+                                    .hover_bg(v2.tint)
+                                    .border_all(1.0, v2.border_hairline)
+                                    .id(WidgetId::LauncherPinMove(idx, -1))
+                                    .child(text("<", FontRole::Mono, 9.5, v2.text_secondary).shrink(0.0)),
+                            );
+                        }
+                        if idx + 1 < pin_count {
+                            ctrls = ctrls.child(
+                                row()
+                                    .w(18.0)
+                                    .h(18.0)
+                                    .align_center()
+                                    .justify_center()
+                                    .bg(v2.zone_deep)
+                                    .hover_bg(v2.tint)
+                                    .border_all(1.0, v2.border_hairline)
+                                    .id(WidgetId::LauncherPinMove(idx, 1))
+                                    .child(text(">", FontRole::Mono, 9.5, v2.text_secondary).shrink(0.0)),
+                            );
+                        }
+                        ctrls = ctrls.child(
+                            row()
+                                .w(18.0)
+                                .h(18.0)
+                                .align_center()
+                                .justify_center()
+                                .bg(v2.zone_deep)
+                                .hover_bg(v2.sig_vivid)
+                                .border_all(1.0, v2.v_48)
+                                .id(WidgetId::LauncherUnpin(idx))
+                                .child(text("×", FontRole::Mono, 10.5, v2.sig_vivid).shrink(0.0)),
+                        );
+                        ctrls
+                    } else if is_first {
+                        row().align_center().child(square(4.0, v2.sig_vivid))
                     } else if let Some(ws) = &pin.ws_tag {
-                        text(ws, FontRole::Mono, 9.0, v2.text_muted).shrink(0.0)
+                        row()
+                            .align_center()
+                            .child(text(ws, FontRole::Mono, 9.0, v2.text_muted).shrink(0.0))
                     } else {
                         row().w(1.0).h(1.0)
-                    },
-                ]);
-                let tile = col()
-                    .grow(1.0)
-                    .basis(0.0)
-                    .h(66.0)
-                    .px(12.0)
-                    .py(10.0)
-                    .justify_between()
-                    .bg(if is_first { v2.tint } else { v2.zone_hi })
-                    .hover_bg(v2.tint)
-                    .border_all(1.0, if is_first { v2.sig_vivid } else { v2.border_hairline })
-                    .id(WidgetId::LauncherPin(idx))
-                    .children([
-                        top,
-                        text(&pin.name, FontRole::SansMedium, 12.5, v2.text_primary).shrink(0.0),
-                    ]);
-                pin_row = pin_row.child(tile);
+                    };
+                    let top = row()
+                        .full_w()
+                        .align_center()
+                        .children([pin_mark, spacer(), top_right]);
+                    let tile = col()
+                        .grow(1.0)
+                        .basis(0.0)
+                        .h(66.0)
+                        .px(12.0)
+                        .py(10.0)
+                        .justify_between()
+                        .clip()
+                        .bg(if is_first && !self.pin_edit_mode {
+                            v2.tint
+                        } else {
+                            v2.zone_hi
+                        })
+                        .hover_bg(if self.pin_edit_mode { v2.zone_hi } else { v2.tint })
+                        .border_all(
+                            1.0,
+                            if self.pin_edit_mode {
+                                v2.v_48
+                            } else if is_first {
+                                v2.sig_vivid
+                            } else {
+                                v2.border_hairline
+                            },
+                        )
+                        .id(WidgetId::LauncherPin(idx))
+                        .children([
+                            top,
+                            text(
+                                truncate_chars(&pin.name, 14),
+                                FontRole::SansMedium,
+                                12.5,
+                                v2.text_primary,
+                            )
+                            .shrink(0.0),
+                        ]);
+                    pin_row = pin_row.child(tile);
+                }
+                if self.pin_edit_mode && pin_count < 4 {
+                    for _ in pin_count..4 {
+                        pin_row = pin_row.child(
+                            col()
+                                .grow(1.0)
+                                .basis(0.0)
+                                .h(66.0)
+                                .px(10.0)
+                                .align_center()
+                                .justify_center()
+                                .bg(v2.zone_deep)
+                                .border_all(1.0, v2.hair_soft)
+                                .child(
+                                    text("+ SLOT", FontRole::Mono, 9.5, v2.text_muted).shrink(0.0),
+                                ),
+                        );
+                    }
+                }
             }
             body = body.child(pin_row);
 
@@ -1773,7 +2080,44 @@ impl LauncherController {
                 .shrink(0.0),
             ]);
 
-            let mut right_badges = row().align_center().gap(8.0).shrink(0.0);
+            let mut right_badges = row().align_center().gap(6.0).shrink(0.0);
+            if active_mode == LauncherMode::Apps
+                && let Some(pid) = &item.pin_id
+            {
+                let pinned = self.is_pin_id_pinned(pid);
+                if pinned || is_sel || self.pin_edit_mode {
+                    right_badges = right_badges.child(
+                        row()
+                            .px(6.0)
+                            .py(2.0)
+                            .bg(if pinned { v2.tint } else { v2.zone_deep })
+                            .hover_bg(v2.tint)
+                            .border_all(
+                                1.0,
+                                if pinned {
+                                    v2.sig_vivid
+                                } else {
+                                    v2.border_hairline
+                                },
+                            )
+                            .shrink(0.0)
+                            .id(WidgetId::LauncherTogglePin(abs_idx))
+                            .child(
+                                text(
+                                    if pinned { "PINNED" } else { "PIN" },
+                                    FontRole::Mono,
+                                    9.0,
+                                    if pinned {
+                                        v2.sig_vivid
+                                    } else {
+                                        v2.text_secondary
+                                    },
+                                )
+                                .shrink(0.0),
+                            ),
+                    );
+                }
+            }
             if let Some(ws) = &item.ws_tag {
                 right_badges = right_badges.child(
                     row()
@@ -1976,16 +2320,35 @@ fn resolve_window_icon(
     cache.resolve_any(&refs, size_px)
 }
 
+fn window_pin_id(matched: Option<&DesktopApp>, app_id: &str) -> Option<String> {
+    if let Some(app) = matched
+        && !app.desktop_id.is_empty()
+    {
+        return Some(app.desktop_id.clone());
+    }
+    let trimmed = app_id.trim();
+    if !trimmed.is_empty() {
+        return Some(trimmed.to_string());
+    }
+    None
+}
+
 fn desktop_app_to_entry(app: &DesktopApp, ws_tag: Option<String>) -> LauncherEntry {
     let title = match &app.zh_name {
         Some(zh) if zh != &app.name => format!("{} ({})", app.name, zh),
         _ => app.name.clone(),
+    };
+    let pin_id = if app.desktop_id.is_empty() {
+        None
+    } else {
+        Some(app.desktop_id.clone())
     };
     LauncherEntry {
         badge: app_monogram(&app.name),
         icon: None,
         icon_candidates: app_icon_candidates(app),
         icon_resolved: false,
+        pin_id,
         title,
         subtitle: if app.comment.is_empty() {
             app.exec.clone()
@@ -2134,12 +2497,128 @@ fn app_monogram(name: &str) -> String {
     format!("{first}{second}").to_uppercase()
 }
 
-fn build_pinned_launch(
+fn resolve_single_pin(
+    raw_id: &str,
     apps: &[DesktopApp],
     comp: &CompositorSnapshot,
     icon_cache: &mut DesktopIconCache,
     icon_px: u32,
+) -> Option<LauncherPin> {
+    let id = raw_id.trim();
+    if id.is_empty() {
+        return None;
+    }
+    if id.eq_ignore_ascii_case("sigv-settings") {
+        let running = comp
+            .windows
+            .iter()
+            .find(|w| w.app_id.eq_ignore_ascii_case("sigv-settings"));
+        let settings_icon = icon_cache.resolve_any(
+            &["preferences-system", "preferences-desktop", "configure"],
+            icon_px,
+        );
+        return Some(LauncherPin {
+            pin_id: "sigv-settings".into(),
+            glyph: "SG".into(),
+            icon: settings_icon,
+            name: "Settings v2".into(),
+            ws_tag: running.and_then(|w| w.workspace_idx.map(|i| format!("WS {i:02}"))),
+            action: running
+                .map(|w| LauncherAction::FocusWindow(w.id))
+                .unwrap_or_else(|| LauncherAction::SpawnDesktop("sigv-settings".into())),
+        });
+    }
+
+    let low = id.to_ascii_lowercase();
+    let app = apps
+        .iter()
+        .find(|a| a.desktop_id.eq_ignore_ascii_case(id))
+        .or_else(|| find_app_for_window(apps, id))
+        .or_else(|| {
+            apps.iter().find(|a| {
+                a.name.to_ascii_lowercase().contains(&low)
+                    || a.exec.to_ascii_lowercase().contains(&low)
+            })
+        });
+
+    if let Some(app) = app {
+        let running = comp.windows.iter().find(|w| {
+            let win_low = w.app_id.to_ascii_lowercase();
+            let tail = win_low.rsplit('.').next().unwrap_or(&win_low);
+            let app_id_low = app.desktop_id.to_ascii_lowercase();
+            let app_tail = app_id_low.rsplit('.').next().unwrap_or(&app_id_low);
+            win_low == app_id_low
+                || tail == app_tail
+                || app
+                    .wm_class
+                    .as_deref()
+                    .is_some_and(|wm| wm.eq_ignore_ascii_case(&w.app_id) || wm.eq_ignore_ascii_case(tail))
+                || exec_binary_stem(&app.exec)
+                    .is_some_and(|bin| bin.eq_ignore_ascii_case(tail))
+        });
+        let icon = if let Some(win) = running {
+            resolve_window_icon(icon_cache, Some(app), &win.app_id, icon_px)
+        } else {
+            resolve_app_icon(icon_cache, app, icon_px)
+        };
+        let pin_id = if app.desktop_id.is_empty() {
+            id.to_string()
+        } else {
+            app.desktop_id.clone()
+        };
+        return Some(LauncherPin {
+            pin_id,
+            glyph: app_monogram(&app.name),
+            icon,
+            name: app.name.clone(),
+            ws_tag: running.and_then(|w| w.workspace_idx.map(|i| format!("WS {i:02}"))),
+            action: running
+                .map(|w| LauncherAction::FocusWindow(w.id))
+                .unwrap_or_else(|| LauncherAction::SpawnDesktop(app.exec.clone())),
+        });
+    }
+
+    let running = comp
+        .windows
+        .iter()
+        .find(|w| w.app_id.to_ascii_lowercase().contains(&low));
+    let label = display_app_id(id);
+    let icon = running
+        .and_then(|w| resolve_window_icon(icon_cache, None, &w.app_id, icon_px))
+        .or_else(|| icon_cache.resolve(&low, icon_px));
+    Some(LauncherPin {
+        pin_id: id.to_string(),
+        glyph: app_monogram(&label),
+        icon,
+        name: label,
+        ws_tag: running.and_then(|w| w.workspace_idx.map(|i| format!("WS {i:02}"))),
+        action: running
+            .map(|w| LauncherAction::FocusWindow(w.id))
+            .unwrap_or_else(|| LauncherAction::SpawnDesktop(id.to_string())),
+    })
+}
+
+fn build_pinned_launch(
+    apps: &[DesktopApp],
+    comp: &CompositorSnapshot,
+    configured_pins: Option<&[String]>,
+    icon_cache: &mut DesktopIconCache,
+    icon_px: u32,
 ) -> Vec<LauncherPin> {
+    if let Some(custom) = configured_pins {
+        let mut pins = Vec::new();
+        for raw_id in custom.iter().take(4) {
+            if let Some(pin) = resolve_single_pin(raw_id, apps, comp, icon_cache, icon_px)
+                && !pins
+                    .iter()
+                    .any(|p: &LauncherPin| p.pin_id.eq_ignore_ascii_case(&pin.pin_id))
+            {
+                pins.push(pin);
+            }
+        }
+        return pins;
+    }
+
     let preferred: &[(&str, &str, &str)] = &[
         ("zed", "Zed", "ZD"),
         ("foot", "Foot", "FT"),
@@ -2164,7 +2643,12 @@ fn build_pinned_launch(
             let matched = find_app_for_window(apps, &win.app_id);
             let icon = resolve_window_icon(icon_cache, matched, &win.app_id, icon_px)
                 .or_else(|| icon_cache.resolve(needle, icon_px));
+            let pin_id = matched
+                .map(|a| a.desktop_id.clone())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| needle.into());
             pins.push(LauncherPin {
+                pin_id,
                 glyph: glyph.into(),
                 icon,
                 name: short_name.into(),
@@ -2179,7 +2663,13 @@ fn build_pinned_launch(
         {
             let icon = resolve_app_icon(icon_cache, app, icon_px)
                 .or_else(|| icon_cache.resolve(needle, icon_px));
+            let pin_id = if app.desktop_id.is_empty() {
+                needle.into()
+            } else {
+                app.desktop_id.clone()
+            };
             pins.push(LauncherPin {
+                pin_id,
                 glyph: glyph.into(),
                 icon,
                 name: short_name.into(),
@@ -2202,6 +2692,7 @@ fn build_pinned_launch(
         if !pins.iter().any(|p| p.name == name) {
             let icon = icon_cache.resolve(cmd, icon_px);
             pins.push(LauncherPin {
+                pin_id: cmd.into(),
                 glyph: glyph.into(),
                 icon,
                 name: name.into(),
@@ -2211,12 +2702,13 @@ fn build_pinned_launch(
         }
     }
 
-    // 4th pin is always SIGV Settings v2 for instant desktop control access
+    // 4th pin is always SIGV Settings v2 in auto-default mode
     let settings_icon = icon_cache.resolve_any(
         &["preferences-system", "preferences-desktop", "configure"],
         icon_px,
     );
     pins.push(LauncherPin {
+        pin_id: "sigv-settings".into(),
         glyph: "SG".into(),
         icon: settings_icon,
         name: "Settings v2".into(),
@@ -2233,6 +2725,7 @@ fn builtin_commands() -> Vec<LauncherEntry> {
             icon: None,
             icon_candidates: Vec::new(),
             icon_resolved: true,
+            pin_id: None,
             title: "Open SIGV Settings v2".into(),
             subtitle: "sigv-settings · 11-Domain Architectural Control Center".into(),
             ws_tag: None,
@@ -2245,6 +2738,7 @@ fn builtin_commands() -> Vec<LauncherEntry> {
             icon: None,
             icon_candidates: Vec::new(),
             icon_resolved: true,
+            pin_id: None,
             title: "Toggle Spatial Dashboard".into(),
             subtitle: "sigv toggle dashboard · 12-Col Swiss Overlay".into(),
             ws_tag: None,
@@ -2257,6 +2751,7 @@ fn builtin_commands() -> Vec<LauncherEntry> {
             icon: None,
             icon_candidates: Vec::new(),
             icon_resolved: true,
+            pin_id: None,
             title: "Switch Bar Form (Rail A <-> Tri-Island B)".into(),
             subtitle: "sigv bar form toggle · 38px floating".into(),
             ws_tag: None,
@@ -2269,6 +2764,7 @@ fn builtin_commands() -> Vec<LauncherEntry> {
             icon: None,
             icon_candidates: Vec::new(),
             icon_resolved: true,
+            pin_id: None,
             title: "Cycle Desktop Widget Style (Wireframe / Frosted / Matte)".into(),
             subtitle: "sigv widget style toggle · Layer::Bottom corner widgets".into(),
             ws_tag: None,
@@ -2281,6 +2777,7 @@ fn builtin_commands() -> Vec<LauncherEntry> {
             icon: None,
             icon_candidates: Vec::new(),
             icon_resolved: true,
+            pin_id: None,
             title: "Lock Session (Two-Stage sigv-lock)".into(),
             subtitle: "sigv lock · ext-session-lock-v1".into(),
             ws_tag: None,
@@ -2293,6 +2790,7 @@ fn builtin_commands() -> Vec<LauncherEntry> {
             icon: None,
             icon_candidates: Vec::new(),
             icon_resolved: true,
+            pin_id: None,
             title: "Toggle Dark / Light Polarity".into(),
             subtitle: "Instant zero-decode dual polarity calibration".into(),
             ws_tag: None,
@@ -2305,6 +2803,7 @@ fn builtin_commands() -> Vec<LauncherEntry> {
             icon: None,
             icon_candidates: Vec::new(),
             icon_resolved: true,
+            pin_id: None,
             title: "Toggle Frosted Blur / Matte Solid".into(),
             subtitle: "Switch Niri ext-background-effect-v1 surface material".into(),
             ws_tag: None,
@@ -2317,6 +2816,7 @@ fn builtin_commands() -> Vec<LauncherEntry> {
             icon: None,
             icon_candidates: Vec::new(),
             icon_resolved: true,
+            pin_id: None,
             title: "Niri Overview Mode".into(),
             subtitle: "niri msg action toggle-overview".into(),
             ws_tag: None,
@@ -2329,6 +2829,7 @@ fn builtin_commands() -> Vec<LauncherEntry> {
             icon: None,
             icon_candidates: Vec::new(),
             icon_resolved: true,
+            pin_id: None,
             title: "Consume Window into Column".into(),
             subtitle: "niri msg action consume-window-into-column".into(),
             ws_tag: None,
@@ -2343,6 +2844,7 @@ fn builtin_commands() -> Vec<LauncherEntry> {
             icon: None,
             icon_candidates: Vec::new(),
             icon_resolved: true,
+            pin_id: None,
             title: "Bar Edge -> Left 48px".into(),
             subtitle: "Mirror floating sigv-bar to left vertical rail".into(),
             ws_tag: None,
@@ -2355,6 +2857,7 @@ fn builtin_commands() -> Vec<LauncherEntry> {
             icon: None,
             icon_candidates: Vec::new(),
             icon_resolved: true,
+            pin_id: None,
             title: "Bar Edge -> Bottom 38px".into(),
             subtitle: "Restore default bottom floating bar".into(),
             ws_tag: None,
@@ -2367,6 +2870,7 @@ fn builtin_commands() -> Vec<LauncherEntry> {
             icon: None,
             icon_candidates: Vec::new(),
             icon_resolved: true,
+            pin_id: None,
             title: "Reload SIGV Configuration".into(),
             subtitle: "Reload all modular ~/.config/sigv/*.toml files".into(),
             ws_tag: None,
@@ -2405,6 +2909,7 @@ fn curated_config_files() -> Vec<LauncherEntry> {
             icon: None,
             icon_candidates: vec!["text-x-generic".into(), "application-x-generic".into()],
             icon_resolved: false,
+            pin_id: None,
             title: name.into(),
             subtitle: format!("{} · {}", path.display(), desc),
             ws_tag: None,
@@ -2688,14 +3193,23 @@ mod tests {
         assert_eq!(lc.selected, 6);
         assert_eq!(lc.scroll_offset, 2);
 
-        // Wheel scroll down until hitting max_scroll (`total - visible_rows`) and keep selection visible.
+        // Wheel scroll down (48px per discrete detent) until hitting max_scroll (`total - visible_rows`).
         let total = lc.cached_entries.len();
         let max_scroll = total - lc.visible_rows();
         while lc.scroll_offset < max_scroll {
-            assert!(lc.scroll_list(1.0));
+            assert!(lc.scroll_list(48.0));
         }
         assert_eq!(lc.scroll_offset, max_scroll);
-        assert!(!lc.scroll_list(1.0));
+        assert!(!lc.scroll_list(48.0));
+
+        // Smooth touchpad micro-deltas (e.g. 2.5px each) must accumulate cleanly instead of jumping a row per event.
+        let mut moved_up = 0usize;
+        for _ in 0..15 {
+            if lc.scroll_list(-2.5) {
+                moved_up += 1;
+            }
+        }
+        assert_eq!(moved_up, 1, "37.5px of smooth touchpad swipe should scroll exactly 1 row");
 
         // Wrap around from index 0 with Up jumps to bottom entry & max scroll.
         lc.select_test_index(0);
@@ -2704,5 +3218,116 @@ mod tests {
         assert!(changed);
         assert_eq!(lc.selected, total - 1);
         assert_eq!(lc.scroll_offset, max_scroll);
+    }
+
+    #[test]
+    fn launcher_pins_support_edit_unpin_reorder_and_max_four_cap() {
+        let comp = MockCompositorBackend::default().snapshot();
+        let motion = MotionSpec::default();
+        let now = Instant::now();
+        let mut lc = LauncherController {
+            apps_loaded: true,
+            apps: vec![
+                DesktopApp {
+                    desktop_id: "firefox".into(),
+                    name: "Firefox".into(),
+                    zh_name: None,
+                    comment: "Web Browser".into(),
+                    exec: "firefox".into(),
+                    icon: None,
+                    wm_class: Some("firefox".into()),
+                    keywords: String::new(),
+                },
+                DesktopApp {
+                    desktop_id: "kitty".into(),
+                    name: "Kitty".into(),
+                    zh_name: None,
+                    comment: "Terminal".into(),
+                    exec: "kitty".into(),
+                    icon: None,
+                    wm_class: Some("kitty".into()),
+                    keywords: String::new(),
+                },
+                DesktopApp {
+                    desktop_id: "org.kde.dolphin".into(),
+                    name: "Dolphin".into(),
+                    zh_name: None,
+                    comment: "Files".into(),
+                    exec: "dolphin".into(),
+                    icon: None,
+                    wm_class: Some("dolphin".into()),
+                    keywords: String::new(),
+                },
+                DesktopApp {
+                    desktop_id: "gimp".into(),
+                    name: "GIMP".into(),
+                    zh_name: None,
+                    comment: "Image Editor".into(),
+                    exec: "gimp".into(),
+                    icon: None,
+                    wm_class: Some("gimp".into()),
+                    keywords: String::new(),
+                },
+                DesktopApp {
+                    desktop_id: "mpv".into(),
+                    name: "mpv".into(),
+                    zh_name: None,
+                    comment: "Media Player".into(),
+                    exec: "mpv".into(),
+                    icon: None,
+                    wm_class: Some("mpv".into()),
+                    keywords: String::new(),
+                },
+            ],
+            ..Default::default()
+        };
+        lc.sync_configured_pins(Some(vec!["firefox".into(), "kitty".into()]), &comp);
+        lc.open(&comp, motion, now);
+        assert_eq!(lc.cached_pins.len(), 2);
+        assert_eq!(lc.cached_pins[0].pin_id, "firefox");
+        assert_eq!(lc.cached_pins[1].pin_id, "kitty");
+
+        // Reorder slot 1 -> left swaps Kitty to slot 0.
+        let moved = lc.move_pin_slot(1, -1, &comp).expect("reordered");
+        assert_eq!(moved, vec!["kitty".to_string(), "firefox".to_string()]);
+        assert_eq!(lc.cached_pins[0].pin_id, "kitty");
+
+        // Pin Dolphin and GIMP via entry toggle until hitting cap of 4.
+        let dolphin_idx = lc
+            .cached_entries
+            .iter()
+            .position(|e| e.pin_id.as_deref() == Some("org.kde.dolphin"))
+            .expect("dolphin entry");
+        let after_dolphin = lc.toggle_pin_for_entry(dolphin_idx, &comp).expect("pinned dolphin");
+        assert_eq!(after_dolphin.len(), 3);
+
+        let gimp_idx = lc
+            .cached_entries
+            .iter()
+            .position(|e| e.pin_id.as_deref() == Some("gimp"))
+            .expect("gimp entry");
+        let after_gimp = lc.toggle_pin_for_entry(gimp_idx, &comp).expect("pinned gimp");
+        assert_eq!(after_gimp.len(), 4);
+
+        // Attempting to pin a 5th app sets a clear max-4 notice without dropping existing pins.
+        let mpv_idx = lc
+            .cached_entries
+            .iter()
+            .position(|e| e.pin_id.as_deref() == Some("mpv"))
+            .expect("mpv entry");
+        assert!(lc.toggle_pin_for_entry(mpv_idx, &comp).is_none());
+        assert!(lc.pin_notice.as_deref().is_some_and(|s| s.contains("MAX 4")));
+
+        // Unpinning slot 0 frees space and allows pinning mpv cleanly.
+        let after_unpin = lc.unpin_slot(0, &comp).expect("unpinned slot 0");
+        assert_eq!(after_unpin.len(), 3);
+        let mpv_idx = lc
+            .cached_entries
+            .iter()
+            .position(|e| e.pin_id.as_deref() == Some("mpv"))
+            .expect("mpv entry");
+        let after_mpv = lc.toggle_pin_for_entry(mpv_idx, &comp).expect("pinned mpv");
+        assert_eq!(after_mpv.len(), 4);
+        assert!(after_mpv.contains(&"mpv".to_string()));
     }
 }

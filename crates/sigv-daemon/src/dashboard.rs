@@ -554,14 +554,15 @@ impl DashboardController {
             text_lh(day_str, display_role, day_sz, day_sz * 1.10, v2.sig_vivid).shrink(0.0),
         ]);
 
-        let motto_bar = row()
+        let session_footer = format_hero_session_line();
+        let footer_bar = row()
             .full_w()
             .pt(12.0)
             .border_top(1.0, v2.hair_soft)
             .align_center()
             .children([
                 text(
-                    "BOUNDLESS PRECISION · SIGNAL OVER NOISE",
+                    truncate_chars(&session_footer, if compact { 30 } else { 38 }),
                     FontRole::Mono,
                     9.5,
                     v2.text_secondary,
@@ -578,7 +579,7 @@ impl DashboardController {
             .py(py)
             .shrink(0.0)
             .justify_between()
-            .children([center_copy, motto_bar]);
+            .children([center_copy, footer_bar]);
 
         self.module_chrome(0, card, v2, ctx.config.theme.outline_1px)
     }
@@ -1542,6 +1543,36 @@ fn workspace_card_label(
 
 fn fmt_mm_ss(total_secs: u64) -> String {
     format!("{:02}:{:02}", total_secs / 60, total_secs % 60)
+}
+
+fn format_hero_session_line() -> String {
+    let uptime = std::fs::read_to_string("/proc/uptime")
+        .ok()
+        .and_then(|raw| raw.split_whitespace().next()?.parse::<f64>().ok())
+        .map(|secs| {
+            let total_mins = (secs.max(0.0) as u64) / 60;
+            let days = total_mins / (24 * 60);
+            let hours = (total_mins % (24 * 60)) / 60;
+            let mins = total_mins % 60;
+            if days > 0 {
+                format!("UPTIME {days}D {hours:02}H")
+            } else if hours > 0 {
+                format!("UPTIME {hours}H {mins:02}M")
+            } else {
+                format!("UPTIME {mins}M")
+            }
+        });
+    let host = std::fs::read_to_string("/proc/sys/kernel/hostname")
+        .ok()
+        .map(|h| h.trim().to_ascii_uppercase())
+        .filter(|h| !h.is_empty());
+
+    match (uptime, host) {
+        (Some(up), Some(h)) => format!("{up} · {h}"),
+        (Some(up), None) => format!("{up} · NIRI WAYLAND"),
+        (None, Some(h)) => format!("{h} · NIRI WAYLAND"),
+        (None, None) => "NIRI WAYLAND".into(),
+    }
 }
 
 fn truncate_chars(s: &str, max: usize) -> String {
