@@ -340,7 +340,7 @@ fn build_center_pane(app: &SettingsApp, v2: &V2Tokens, pane_w: f32, pane_h: f32)
                     square(5.0, v2.sig_vivid),
                     text(msg, FontRole::Mono, 10.0, v2.text_secondary),
                     spacer(),
-                    text("HOT-RELOAD SYNCED", FontRole::Mono, 9.0, v2.sig_vivid),
+                    text(app.status_tag, FontRole::Mono, 9.0, v2.sig_vivid),
                 ]),
         );
     }
@@ -998,64 +998,897 @@ fn build_displays_domain(app: &SettingsApp, v2: &V2Tokens) -> Element {
     ])
 }
 
+fn action_chip(label: &str, primary: bool, action: String, v2: &V2Tokens) -> Element {
+    row()
+        .h(24.0)
+        .px(9.0)
+        .align_center()
+        .justify_center()
+        .shrink(0.0)
+        .bg(if primary { v2.sig_vivid } else { v2.elev_sub })
+        .hover_bg(if primary { v2.sig_vivid } else { v2.tint })
+        .border_all(
+            1.0,
+            if primary {
+                v2.sig_vivid
+            } else {
+                v2.border_hairline
+            },
+        )
+        .id(cid(action))
+        .child(text(
+            label,
+            FontRole::Mono,
+            9.0,
+            if primary {
+                v2.on_vivid
+            } else {
+                v2.text_primary
+            },
+        ))
+}
+
+fn danger_chip(label: &str, action: String, v2: &V2Tokens) -> Element {
+    row()
+        .h(24.0)
+        .px(8.0)
+        .align_center()
+        .justify_center()
+        .shrink(0.0)
+        .bg(v2.t_tint)
+        .hover_bg(v2.sig_tertiary)
+        .border_all(1.0, v2.sig_tertiary)
+        .id(cid(action))
+        .child(text(label, FontRole::Mono, 9.0, v2.sig_tertiary))
+}
+
+fn with_active_blade(el: Element, active: bool, v2: &V2Tokens) -> Element {
+    if !active {
+        return el;
+    }
+    let blade_col = v2.sig_vivid;
+    el.bg_canvas(Arc::new(move |rect, scale, cmds| {
+        let phys = rect.snap_physical(scale);
+        let bw = snap_hairline_px(2.0, scale);
+        cmds.push(PaintCmd::SolidQuad {
+            rect: PhysicalRect {
+                x: phys.x,
+                y: phys.y,
+                w: bw,
+                h: phys.h,
+            },
+            color: blade_col,
+        });
+    }))
+}
+
+fn signal_bars_0px(signal_pct: u8, active: bool, v2: &V2Tokens) -> Element {
+    let filled = match signal_pct {
+        0..=15 => 1usize,
+        16..=45 => 2,
+        46..=72 => 3,
+        _ => 4,
+    };
+    let on_col = if active { v2.sig_vivid } else { v2.text_primary };
+    let off_col = v2.hair_soft;
+    canvas(Arc::new(move |rect, scale, cmds| {
+        let phys = rect.snap_physical(scale);
+        let bar_w = snap_hairline_px(3.0, scale);
+        let gap = snap_hairline_px(2.0, scale);
+        let heights = [4.0_f32, 7.0, 10.0, 13.0];
+        for (i, &h_log) in heights.iter().enumerate() {
+            let bh = (h_log * scale).round().max(2.0) as i32;
+            let bx = phys.x + (i as i32) * (bar_w + gap);
+            let by = phys.y + phys.h - bh;
+            cmds.push(PaintCmd::SolidQuad {
+                rect: PhysicalRect {
+                    x: bx,
+                    y: by,
+                    w: bar_w,
+                    h: bh,
+                },
+                color: if i < filled { on_col } else { off_col },
+            });
+        }
+    }))
+    .w(20.0)
+    .h(14.0)
+    .shrink(0.0)
+}
+
 fn build_network_domain(app: &SettingsApp, v2: &V2Tokens) -> Element {
-    col().full_w().children([
-        section_kicker("01", "WIRELESS & TUNNEL INTERFACES", Some("NETWORKMANAGER"), v2),
+    let mode_tag = if app.net_state.live {
+        "NMCLI · LIVE"
+    } else {
+        "NMCLI · ISOLATED MOCK"
+    };
+
+    let radio_sec = col().full_w().children([
+        section_kicker("01", "WIRELESS RADIO & INTERFACES", Some(mode_tag), v2),
         hairline_row(
             "Wi-Fi Radio",
-            Some("Event-driven NetworkManager D-Bus radio toggle."),
+            Some("Toggle wireless hardware radio or rescan nearby access points via nmcli."),
             false,
-            switch_0px(app.wifi_enabled, cid("net:wifi"), v2),
+            row().align_center().gap(8.0).children([
+                action_chip(
+                    if app.net_scanning { "SCANNING..." } else { "SCAN WI-FI" },
+                    false,
+                    "net:scan".into(),
+                    v2,
+                ),
+                switch_0px(app.net_state.wifi_enabled, cid("net:wifi"), v2),
+            ]),
             v2,
         ),
         hairline_row(
-            "Tailscale Exit Node Routing",
-            Some("Route outbound traffic through encrypted WireGuard mesh exit node."),
+            "Wired Ethernet Link",
+            Some("Active NetworkManager 802-3-ethernet interface status."),
             false,
-            switch_0px(app.tailscale_exit, cid("net:tailscale"), v2),
+            {
+                let connected = app.net_state.ethernet_status.starts_with("Connected");
+                row()
+                    .px(8.0)
+                    .py(4.0)
+                    .bg(if connected { v2.v_fill } else { v2.elev_sub })
+                    .border_all(
+                        1.0,
+                        if connected {
+                            v2.sig_vivid
+                        } else {
+                            v2.border_hairline
+                        },
+                    )
+                    .child(text(
+                        app.net_state.ethernet_status.to_uppercase(),
+                        FontRole::Mono,
+                        9.0,
+                        if connected {
+                            v2.sig_vivid
+                        } else {
+                            v2.text_muted
+                        },
+                    ))
+            },
             v2,
         ),
-    ])
+    ]);
+
+    let mut sections = vec![radio_sec];
+
+    // Inline 0px passphrase prompt when connecting to an unsaved secured SSID
+    if let Some(ssid) = &app.wifi_pass_ssid {
+        let masked = if app.wifi_pass_input.is_empty() {
+            "Type Wi-Fi passphrase and press Enter...".to_string()
+        } else {
+            "•".repeat(app.wifi_pass_input.chars().count())
+        };
+        let input_color = if app.wifi_pass_input.is_empty() {
+            v2.text_muted
+        } else {
+            v2.text_primary
+        };
+        let pass_box = col()
+            .full_w()
+            .p(14.0)
+            .gap(10.0)
+            .bg(v2.zone_deep)
+            .border_all(1.0, v2.sig_vivid)
+            .children([
+                row().full_w().align_center().children([
+                    text(
+                        format!("CONNECT TO SECURED NETWORK · {ssid}"),
+                        FontRole::Mono,
+                        9.5,
+                        v2.sig_vivid,
+                    ),
+                    spacer(),
+                    text("ESC CANCEL · ENTER SUBMIT", FontRole::Mono, 8.5, v2.text_muted),
+                ]),
+                row().full_w().align_center().gap(8.0).children([
+                    row()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .h(30.0)
+                        .px(10.0)
+                        .align_center()
+                        .gap(4.0)
+                        .bg(v2.surface_base_solid)
+                        .border_all(1.0, v2.sig_vivid)
+                        .children([
+                            text(masked, FontRole::Mono, 11.0, input_color),
+                            row().w(2.0).h(13.0).bg(v2.sig_vivid),
+                        ]),
+                    action_chip("CONNECT", true, "net:pass:submit".into(), v2),
+                    action_chip("CANCEL", false, "net:pass:cancel".into(), v2),
+                ]),
+            ]);
+        sections.push(pass_box);
+    }
+
+    // Available & Saved Wi-Fi Access Points
+    let wifi_count = format!("{} AP", app.net_state.wifi_list.len());
+    let mut wifi_sec = col().full_w().child(section_kicker(
+        "02",
+        "WI-FI ACCESS POINTS",
+        Some(&wifi_count),
+        v2,
+    ));
+
+    if !app.net_state.wifi_enabled {
+        wifi_sec = wifi_sec.child(
+            row()
+                .full_w()
+                .py(14.0)
+                .border_bottom(1.0, v2.hair_soft)
+                .child(text(
+                    "Wi-Fi radio is disabled. Enable Wi-Fi above to list access points.",
+                    FontRole::Mono,
+                    10.0,
+                    v2.text_muted,
+                )),
+        );
+    } else if app.net_state.wifi_list.is_empty() {
+        wifi_sec = wifi_sec.child(
+            row()
+                .full_w()
+                .py(14.0)
+                .border_bottom(1.0, v2.hair_soft)
+                .child(text(
+                    "No Wi-Fi networks cached. Click SCAN WI-FI to discover nearby access points.",
+                    FontRole::Mono,
+                    10.0,
+                    v2.text_muted,
+                )),
+        );
+    } else {
+        for (idx, wifi) in app.net_state.wifi_list.iter().take(10).enumerate() {
+            let status_txt = if wifi.active {
+                "CONNECTED"
+            } else if wifi.saved {
+                "SAVED"
+            } else {
+                "AVAILABLE"
+            };
+            let mut actions = row().align_center().gap(6.0).shrink(0.0);
+            if wifi.active {
+                actions = actions.child(action_chip(
+                    "DISCONNECT",
+                    false,
+                    format!("net:disconnect:{idx}"),
+                    v2,
+                ));
+                if wifi.saved {
+                    actions = actions.child(danger_chip(
+                        "FORGET",
+                        format!("net:forget:{idx}"),
+                        v2,
+                    ));
+                }
+            } else {
+                actions = actions.child(action_chip(
+                    "CONNECT",
+                    false,
+                    format!("net:connect:{idx}"),
+                    v2,
+                ));
+                if wifi.saved {
+                    actions = actions.child(danger_chip(
+                        "FORGET",
+                        format!("net:forget:{idx}"),
+                        v2,
+                    ));
+                }
+            }
+
+            let ap_row = with_active_blade(
+                row()
+                    .full_w()
+                    .px(12.0)
+                    .py(10.0)
+                    .align_center()
+                    .gap(12.0)
+                    .bg(if wifi.active {
+                        v2.tint
+                    } else {
+                        Rgba8::rgba(0, 0, 0, 0)
+                    })
+                    .border_bottom(1.0, v2.hair_soft)
+                    .children([
+                        signal_bars_0px(wifi.signal, wifi.active, v2),
+                        col().grow(1.0).min_w(0.0).gap(2.0).children([
+                            text(
+                                &wifi.ssid,
+                                if wifi.active {
+                                    FontRole::SansMedium
+                                } else {
+                                    FontRole::SansRegular
+                                },
+                                12.5,
+                                if wifi.active {
+                                    v2.text_primary
+                                } else {
+                                    v2.text_secondary
+                                },
+                            ),
+                            text(
+                                format!("{}% · {} · {}", wifi.signal, wifi.security, status_txt),
+                                FontRole::Mono,
+                                9.0,
+                                if wifi.active {
+                                    v2.sig_vivid
+                                } else {
+                                    v2.text_muted
+                                },
+                            ),
+                        ]),
+                        actions,
+                    ]),
+                wifi.active,
+                v2,
+            );
+            wifi_sec = wifi_sec.child(ap_row);
+        }
+    }
+    sections.push(wifi_sec);
+
+    // VPN & WireGuard profiles
+    let vpn_tag = format!("{} PROFILES", app.net_state.vpns.len());
+    let mut vpn_sec = col().full_w().child(section_kicker(
+        "03",
+        "VPN & WIREGUARD TUNNELS",
+        Some(&vpn_tag),
+        v2,
+    ));
+    if app.net_state.vpns.is_empty() {
+        vpn_sec = vpn_sec.child(
+            row()
+                .full_w()
+                .py(14.0)
+                .border_bottom(1.0, v2.hair_soft)
+                .child(text(
+                    "No NetworkManager VPN or WireGuard profiles detected.",
+                    FontRole::Mono,
+                    10.0,
+                    v2.text_muted,
+                )),
+        );
+    } else {
+        for (idx, vpn) in app.net_state.vpns.iter().enumerate() {
+            vpn_sec = vpn_sec.child(hairline_row(
+                &vpn.name,
+                Some(&format!(
+                    "{} · {}",
+                    vpn.conn_type.to_uppercase(),
+                    if vpn.active { "ACTIVE TUNNEL" } else { "INACTIVE" }
+                )),
+                vpn.active,
+                switch_0px(vpn.active, cid(format!("net:vpn:{idx}")), v2),
+                v2,
+            ));
+        }
+    }
+    sections.push(vpn_sec);
+
+    col().full_w().gap(18.0).children(sections)
 }
 
 fn build_bluetooth_domain(app: &SettingsApp, v2: &V2Tokens) -> Element {
-    col().full_w().children([
-        section_kicker("01", "BLUEZ ADAPTER & AUDIO CODEC", Some("BLUEZ"), v2),
+    let mode_tag = if app.bt_state.live {
+        "BLUEZ · LIVE"
+    } else {
+        "BLUEZ · ISOLATED MOCK"
+    };
+
+    let adapter_sec = col().full_w().children([
+        section_kicker("01", "BLUEZ ADAPTER & DISCOVERY", Some(mode_tag), v2),
+        hairline_row(
+            "Bluetooth Adapter Power",
+            Some("Power host BlueZ controller on or off and run a 5-second device scan."),
+            false,
+            row().align_center().gap(8.0).children([
+                action_chip(
+                    if app.bt_scan_busy { "SCANNING..." } else { "SCAN 5S" },
+                    false,
+                    "bt:scan".into(),
+                    v2,
+                ),
+                action_chip("REFRESH", false, "bt:refresh".into(), v2),
+                switch_0px(app.bt_state.powered, cid("bt:power"), v2),
+            ]),
+            v2,
+        ),
         hairline_row(
             "Adapter Discoverable Mode",
-            Some("Temporarily advertise host over Bluetooth LE for pairing."),
+            Some("Temporarily advertise host over Bluetooth LE for incoming pairing."),
             false,
-            switch_0px(app.bt_discoverable, cid("bt:discoverable"), v2),
+            switch_0px(app.bt_state.discoverable, cid("bt:discoverable"), v2),
             v2,
         ),
-        hairline_row(
-            "Preferred A2DP Audio Codec",
-            Some("PipeWire Bluetooth sink codec priority."),
-            false,
-            seg_rail(
-                &[
-                    ("LDAC", app.bt_codec == "LDAC", cid("bt:codec:LDAC")),
-                    ("AAC", app.bt_codec == "AAC", cid("bt:codec:AAC")),
-                    ("SBC", app.bt_codec == "SBC", cid("bt:codec:SBC")),
-                ],
+    ]);
+
+    let dev_tag = format!("{} DEVICES", app.bt_state.devices.len());
+    let mut dev_sec = col().full_w().child(section_kicker(
+        "02",
+        "PAIRED & DISCOVERED PERIPHERALS",
+        Some(&dev_tag),
+        v2,
+    ));
+
+    if !app.bt_state.powered {
+        dev_sec = dev_sec.child(
+            row()
+                .full_w()
+                .py(14.0)
+                .border_bottom(1.0, v2.hair_soft)
+                .child(text(
+                    "Bluetooth adapter is powered off.",
+                    FontRole::Mono,
+                    10.0,
+                    v2.text_muted,
+                )),
+        );
+    } else if app.bt_state.devices.is_empty() {
+        dev_sec = dev_sec.child(
+            row()
+                .full_w()
+                .py(14.0)
+                .border_bottom(1.0, v2.hair_soft)
+                .child(text(
+                    "No paired or discovered devices. Click SCAN 5S to search nearby peripherals.",
+                    FontRole::Mono,
+                    10.0,
+                    v2.text_muted,
+                )),
+        );
+    } else {
+        for (idx, dev) in app.bt_state.devices.iter().take(10).enumerate() {
+            let state_label = if dev.connected {
+                "CONNECTED"
+            } else if dev.paired {
+                "PAIRED"
+            } else {
+                "DISCOVERED"
+            };
+            let meta_line = match dev.battery_pct {
+                Some(pct) => format!("{} · {} · BAT {}%", dev.mac, state_label, pct),
+                None => format!("{} · {}", dev.mac, state_label),
+            };
+
+            let mut actions = row().align_center().gap(6.0).shrink(0.0);
+            if dev.connected {
+                actions = actions.child(action_chip(
+                    "DISCONNECT",
+                    false,
+                    format!("bt:dev:disconnect:{idx}"),
+                    v2,
+                ));
+                actions = actions.child(danger_chip(
+                    "REMOVE",
+                    format!("bt:dev:remove:{idx}"),
+                    v2,
+                ));
+            } else if dev.paired {
+                actions = actions.child(action_chip(
+                    "CONNECT",
+                    false,
+                    format!("bt:dev:connect:{idx}"),
+                    v2,
+                ));
+                actions = actions.child(danger_chip(
+                    "REMOVE",
+                    format!("bt:dev:remove:{idx}"),
+                    v2,
+                ));
+            } else {
+                actions = actions.child(action_chip(
+                    "PAIR & CONNECT",
+                    false,
+                    format!("bt:dev:pair:{idx}"),
+                    v2,
+                ));
+            }
+
+            let dev_row = with_active_blade(
+                row()
+                    .full_w()
+                    .px(12.0)
+                    .py(10.0)
+                    .align_center()
+                    .gap(12.0)
+                    .bg(if dev.connected {
+                        v2.tint
+                    } else {
+                        Rgba8::rgba(0, 0, 0, 0)
+                    })
+                    .border_bottom(1.0, v2.hair_soft)
+                    .children([
+                        square(
+                            6.0,
+                            if dev.connected {
+                                v2.sig_vivid
+                            } else if dev.paired {
+                                v2.text_secondary
+                            } else {
+                                v2.hair_soft
+                            },
+                        ),
+                        col().grow(1.0).min_w(0.0).gap(2.0).children([
+                            text(
+                                &dev.name,
+                                if dev.connected {
+                                    FontRole::SansMedium
+                                } else {
+                                    FontRole::SansRegular
+                                },
+                                12.5,
+                                if dev.connected {
+                                    v2.text_primary
+                                } else {
+                                    v2.text_secondary
+                                },
+                            ),
+                            text(
+                                meta_line,
+                                FontRole::Mono,
+                                9.0,
+                                if dev.connected {
+                                    v2.sig_vivid
+                                } else {
+                                    v2.text_muted
+                                },
+                            ),
+                        ]),
+                        actions,
+                    ]),
+                dev.connected,
                 v2,
-            ),
+            );
+            dev_sec = dev_sec.child(dev_row);
+        }
+    }
+
+    let mut codec_sec = col().full_w().child(section_kicker(
+        "03",
+        "PIPEWIRE A2DP AUDIO CODEC",
+        Some("PACTL CARD"),
+        v2,
+    ));
+    if app.bt_state.codec_profiles.is_empty() {
+        codec_sec = codec_sec.child(
+            row()
+                .full_w()
+                .py(14.0)
+                .border_bottom(1.0, v2.hair_soft)
+                .child(text(
+                    "Connect a Bluetooth audio headset to switch PipeWire A2DP / HFP codec profiles.",
+                    FontRole::Mono,
+                    10.0,
+                    v2.text_muted,
+                )),
+        );
+    } else {
+        let items: Vec<(&str, bool, WidgetId)> = app
+            .bt_state
+            .codec_profiles
+            .iter()
+            .enumerate()
+            .map(|(idx, p)| (p.label.as_str(), p.active, cid(format!("bt:codec:{idx}"))))
+            .collect();
+        codec_sec = codec_sec.child(hairline_row(
+            "Active Bluetooth Audio Profile",
+            Some("Switches live PipeWire bluez_card codec profile via pactl set-card-profile."),
+            false,
+            seg_rail(&items, v2),
             v2,
-        ),
-    ])
+        ));
+    }
+
+    col()
+        .full_w()
+        .gap(18.0)
+        .children([adapter_sec, dev_sec, codec_sec])
 }
 
 fn build_audio_domain(app: &SettingsApp, v2: &V2Tokens) -> Element {
+    let mode_tag = if app.audio_topo.live {
+        "PIPEWIRE · LIVE"
+    } else {
+        "PIPEWIRE · ISOLATED MOCK"
+    };
     let over_frac = ((app.config.controls.overdrive_threshold_pct as f32 - 70.0) / 50.0).clamp(0.0, 1.0);
-    col().full_w().gap(10.0).children([
-        section_kicker("01", "PIPEWIRE ACOUSTIC CONSOLE", Some("CONTROLS.TOML"), v2),
-        recessed_fader_42(
-            "MASTER OUTPUT VOLUME",
-            &format!("{}%", app.master_vol_pct),
-            (app.master_vol_pct as f32 / 100.0).clamp(0.0, 1.0),
-            cid("fader:master_vol"),
-            v2,
-        ),
+
+    let mute_btn = |muted: bool, action: &str| -> Element {
+        row()
+            .w(68.0)
+            .h(42.0)
+            .align_center()
+            .justify_center()
+            .shrink(0.0)
+            .bg(if muted { v2.t_tint } else { v2.zone_deep })
+            .hover_bg(if muted { v2.t_tint } else { v2.tint })
+            .border_all(1.0, if muted { v2.sig_tertiary } else { v2.border_hairline })
+            .id(cid(action))
+            .child(text(
+                if muted { "MUTED" } else { "MUTE" },
+                FontRole::Mono,
+                9.5,
+                if muted {
+                    v2.sig_tertiary
+                } else {
+                    v2.text_secondary
+                },
+            ))
+    };
+
+    let levels_sec = col().full_w().gap(10.0).children([
+        section_kicker("01", "PIPEWIRE GAIN & MUTE CONSOLE", Some(mode_tag), v2),
+        row().full_w().align_center().gap(8.0).children([
+            row().grow(1.0).min_w(0.0).child(recessed_fader_42(
+                "MASTER OUTPUT VOLUME",
+                &if app.master_muted {
+                    "MUTED".to_string()
+                } else {
+                    format!("{}%", app.master_vol_pct)
+                },
+                (app.master_vol_pct as f32 / 100.0).clamp(0.0, 1.0),
+                cid("fader:master_vol"),
+                v2,
+            )),
+            mute_btn(app.master_muted, "audio:mute"),
+        ]),
+        row().full_w().align_center().gap(8.0).children([
+            row().grow(1.0).min_w(0.0).child(recessed_fader_42(
+                "MICROPHONE INPUT GAIN",
+                &if app.mic_muted {
+                    "MUTED".to_string()
+                } else {
+                    format!("{}%", app.mic_vol_pct)
+                },
+                (app.mic_vol_pct as f32 / 100.0).clamp(0.0, 1.0),
+                cid("fader:mic_vol"),
+                v2,
+            )),
+            mute_btn(app.mic_muted, "audio:mic_mute"),
+        ]),
+    ]);
+
+    // Output devices (Sinks)
+    let sink_tag = format!("{} SINKS", app.audio_topo.sinks.len());
+    let mut sinks_sec = col().full_w().child(
+        row()
+            .full_w()
+            .pb(6.0)
+            .align_center()
+            .gap(8.0)
+            .border_bottom(1.0, v2.hair_soft)
+            .children([
+                text("02", FontRole::Mono, 9.5, v2.sig_vivid),
+                text("OUTPUT DEVICES (SINKS)", FontRole::Mono, 9.5, v2.text_primary),
+                spacer(),
+                text(&sink_tag, FontRole::Mono, 9.0, v2.text_muted),
+                action_chip("REFRESH", false, "audio:refresh".into(), v2),
+            ]),
+    );
+    if app.audio_topo.sinks.is_empty() {
+        sinks_sec = sinks_sec.child(
+            row()
+                .full_w()
+                .py(14.0)
+                .border_bottom(1.0, v2.hair_soft)
+                .child(text(
+                    "No PipeWire output sinks found.",
+                    FontRole::Mono,
+                    10.0,
+                    v2.text_muted,
+                )),
+        );
+    } else {
+        for (idx, sink) in app.audio_topo.sinks.iter().enumerate() {
+            let status_txt = if sink.muted {
+                format!("{}% · MUTED", sink.volume_pct)
+            } else {
+                format!("{}%", sink.volume_pct)
+            };
+            let sink_row = with_active_blade(
+                row()
+                    .full_w()
+                    .px(12.0)
+                    .py(10.0)
+                    .align_center()
+                    .gap(12.0)
+                    .bg(if sink.is_default {
+                        v2.tint
+                    } else {
+                        Rgba8::rgba(0, 0, 0, 0)
+                    })
+                    .hover_bg(if sink.is_default { v2.tint } else { v2.elev_sub })
+                    .border_bottom(1.0, v2.hair_soft)
+                    .id(cid(format!("audio:sink:{idx}")))
+                    .children([
+                        square(
+                            6.0,
+                            if sink.is_default {
+                                v2.sig_vivid
+                            } else {
+                                v2.hair_soft
+                            },
+                        ),
+                        col().grow(1.0).min_w(0.0).gap(2.0).children([
+                            text(
+                                &sink.description,
+                                if sink.is_default {
+                                    FontRole::SansMedium
+                                } else {
+                                    FontRole::SansRegular
+                                },
+                                12.5,
+                                if sink.is_default {
+                                    v2.text_primary
+                                } else {
+                                    v2.text_secondary
+                                },
+                            ),
+                            text(&sink.name, FontRole::Mono, 8.5, v2.text_muted),
+                        ]),
+                        text(
+                            status_txt,
+                            FontRole::Mono,
+                            9.5,
+                            if sink.is_default {
+                                v2.sig_vivid
+                            } else {
+                                v2.text_muted
+                            },
+                        ),
+                        row()
+                            .px(7.0)
+                            .py(3.0)
+                            .bg(if sink.is_default {
+                                v2.v_fill
+                            } else {
+                                v2.elev_sub
+                            })
+                            .border_all(
+                                1.0,
+                                if sink.is_default {
+                                    v2.sig_vivid
+                                } else {
+                                    v2.border_hairline
+                                },
+                            )
+                            .child(text(
+                                if sink.is_default { "DEFAULT" } else { "SELECT" },
+                                FontRole::Mono,
+                                8.5,
+                                if sink.is_default {
+                                    v2.sig_vivid
+                                } else {
+                                    v2.text_secondary
+                                },
+                            )),
+                    ]),
+                sink.is_default,
+                v2,
+            );
+            sinks_sec = sinks_sec.child(sink_row);
+        }
+    }
+
+    // Input devices (Sources)
+    let src_tag = format!("{} SOURCES", app.audio_topo.sources.len());
+    let mut sources_sec = col().full_w().child(section_kicker(
+        "03",
+        "INPUT DEVICES (MICROPHONES)",
+        Some(&src_tag),
+        v2,
+    ));
+    if app.audio_topo.sources.is_empty() {
+        sources_sec = sources_sec.child(
+            row()
+                .full_w()
+                .py(14.0)
+                .border_bottom(1.0, v2.hair_soft)
+                .child(text(
+                    "No PipeWire input microphones found.",
+                    FontRole::Mono,
+                    10.0,
+                    v2.text_muted,
+                )),
+        );
+    } else {
+        for (idx, src) in app.audio_topo.sources.iter().enumerate() {
+            let status_txt = if src.muted {
+                format!("{}% · MUTED", src.volume_pct)
+            } else {
+                format!("{}%", src.volume_pct)
+            };
+            let src_row = with_active_blade(
+                row()
+                    .full_w()
+                    .px(12.0)
+                    .py(10.0)
+                    .align_center()
+                    .gap(12.0)
+                    .bg(if src.is_default {
+                        v2.tint
+                    } else {
+                        Rgba8::rgba(0, 0, 0, 0)
+                    })
+                    .hover_bg(if src.is_default { v2.tint } else { v2.elev_sub })
+                    .border_bottom(1.0, v2.hair_soft)
+                    .id(cid(format!("audio:source:{idx}")))
+                    .children([
+                        square(
+                            6.0,
+                            if src.is_default {
+                                v2.sig_vivid
+                            } else {
+                                v2.hair_soft
+                            },
+                        ),
+                        col().grow(1.0).min_w(0.0).gap(2.0).children([
+                            text(
+                                &src.description,
+                                if src.is_default {
+                                    FontRole::SansMedium
+                                } else {
+                                    FontRole::SansRegular
+                                },
+                                12.5,
+                                if src.is_default {
+                                    v2.text_primary
+                                } else {
+                                    v2.text_secondary
+                                },
+                            ),
+                            text(&src.name, FontRole::Mono, 8.5, v2.text_muted),
+                        ]),
+                        text(
+                            status_txt,
+                            FontRole::Mono,
+                            9.5,
+                            if src.is_default {
+                                v2.sig_vivid
+                            } else {
+                                v2.text_muted
+                            },
+                        ),
+                        row()
+                            .px(7.0)
+                            .py(3.0)
+                            .bg(if src.is_default {
+                                v2.v_fill
+                            } else {
+                                v2.elev_sub
+                            })
+                            .border_all(
+                                1.0,
+                                if src.is_default {
+                                    v2.sig_vivid
+                                } else {
+                                    v2.border_hairline
+                                },
+                            )
+                            .child(text(
+                                if src.is_default { "DEFAULT" } else { "SELECT" },
+                                FontRole::Mono,
+                                8.5,
+                                if src.is_default {
+                                    v2.sig_vivid
+                                } else {
+                                    v2.text_secondary
+                                },
+                            )),
+                    ]),
+                src.is_default,
+                v2,
+            );
+            sources_sec = sources_sec.child(src_row);
+        }
+    }
+
+    let engine_sec = col().full_w().gap(10.0).children([
+        section_kicker("04", "ACOUSTIC ENGINE & MEDIA VISUALS", Some("CONTROLS.TOML"), v2),
         recessed_fader_42(
             "OSD OVERDRIVE WARNING THRESHOLD",
             &format!("{}%", app.config.controls.overdrive_threshold_pct),
@@ -1088,7 +1921,12 @@ fn build_audio_domain(app: &SettingsApp, v2: &V2Tokens) -> Element {
             switch_0px(app.noise_suppress, cid("audio:noise"), v2),
             v2,
         ),
-    ])
+    ]);
+
+    col()
+        .full_w()
+        .gap(18.0)
+        .children([levels_sec, sinks_sec, sources_sec, engine_sec])
 }
 
 fn build_input_domain(app: &SettingsApp, v2: &V2Tokens) -> Element {

@@ -607,7 +607,7 @@ const LONG_PRESS_DRAG_PX: f32 = 6.0;
 
 struct PendingLongPress {
     id: u64,
-    token: RegistrationToken,
+    token: Option<RegistrationToken>,
     surface: SurfaceId,
     widget: WidgetId,
     rect: LogicalRect,
@@ -2583,16 +2583,19 @@ impl PointerHandler for HostState {
 
             match ev.kind {
                 PointerEventKind::Enter { .. } | PointerEventKind::Motion { .. } => {
-                    if let Some(lp) = &self.pending_long_press
+                    if let Some(lp) = self.pending_long_press.as_mut()
                         && lp.surface == sid
                     {
                         let dx = x - lp.press_pos.0;
                         let dy = y - lp.press_pos.1;
-                        if (dx * dx + dy * dy).sqrt() >= LONG_PRESS_DRAG_PX
-                            && let Some(cancelled) = self.pending_long_press.take()
-                        {
-                            self.loop_handle.remove(cancelled.token);
-                            if cancelled.is_slider {
+                        let moved = (dx * dx + dy * dy).sqrt();
+                        if lp.is_slider {
+                            if moved >= LONG_PRESS_DRAG_PX
+                                && let Some(cancelled) = self.pending_long_press.take()
+                            {
+                                if let Some(tok) = cancelled.token {
+                                    self.loop_handle.remove(tok);
+                                }
                                 let frac = ((x - cancelled.rect.x) / cancelled.rect.w.max(1.0))
                                     .clamp(0.0, 1.0);
                                 self.active_drag = Some((
@@ -2613,6 +2616,25 @@ impl PointerHandler for HostState {
                                     needs_sync = true;
                                 }
                                 continue;
+                            }
+                        } else {
+                            // For non-slider tiles (Wi-Fi, Bluetooth, etc.): slight pointer jitter
+                            // cancels the long-press timer but preserves Click on release as long
+                            // as the cursor remains inside the tile rectangle.
+                            let inside = x >= lp.rect.x
+                                && x <= lp.rect.x + lp.rect.w
+                                && y >= lp.rect.y
+                                && y <= lp.rect.y + lp.rect.h;
+                            if !inside {
+                                if let Some(cancelled) = self.pending_long_press.take()
+                                    && let Some(tok) = cancelled.token
+                                {
+                                    self.loop_handle.remove(tok);
+                                }
+                            } else if moved >= LONG_PRESS_DRAG_PX * 2.0
+                                && let Some(tok) = lp.token.take()
+                            {
+                                self.loop_handle.remove(tok);
                             }
                         }
                     }
@@ -2672,8 +2694,10 @@ impl PointerHandler for HostState {
                 }
                 PointerEventKind::Leave { .. } => {
                     self.active_drag = None;
-                    if let Some(cancelled) = self.pending_long_press.take() {
-                        self.loop_handle.remove(cancelled.token);
+                    if let Some(cancelled) = self.pending_long_press.take()
+                        && let Some(tok) = cancelled.token
+                    {
+                        self.loop_handle.remove(tok);
                     }
                     let now = Instant::now();
                     let motion_scale = self.app.interaction_motion_scale();
@@ -2711,8 +2735,10 @@ impl PointerHandler for HostState {
                     }
                 }
                 PointerEventKind::Press { button: 0x110, .. } => {
-                    if let Some(prev) = self.pending_long_press.take() {
-                        self.loop_handle.remove(prev.token);
+                    if let Some(prev) = self.pending_long_press.take()
+                        && let Some(tok) = prev.token
+                    {
+                        self.loop_handle.remove(tok);
                     }
                     if let Some((widget, rect)) = hit_for(self, &sid, &ev.surface, x, y) {
                         let now = Instant::now();
@@ -2760,7 +2786,7 @@ impl PointerHandler for HostState {
                             ) {
                                 self.pending_long_press = Some(PendingLongPress {
                                     id: lp_id,
-                                    token,
+                                    token: Some(token),
                                     surface: sid,
                                     widget,
                                     rect,
@@ -2835,7 +2861,9 @@ impl PointerHandler for HostState {
                 PointerEventKind::Release { button: 0x110, .. } => {
                     self.active_drag = None;
                     if let Some(lp) = self.pending_long_press.take() {
-                        self.loop_handle.remove(lp.token);
+                        if let Some(tok) = lp.token {
+                            self.loop_handle.remove(tok);
+                        }
                         if lp.is_slider {
                             let frac =
                                 ((x - lp.rect.x) / lp.rect.w.max(1.0)).clamp(0.0, 1.0);

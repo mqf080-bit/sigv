@@ -59,7 +59,9 @@ use sigv_render::wayland::{
     BarGeometry, OverlaySpec, ReadyWallpaper, RenderTelemetry, ShellApp, ShellInteraction,
     ShellKeyEvent, WakeSignal, run_wayland_shell,
 };
-use sigv_sys::{PlaybackStatus, PowerProfile, SystemPowerAction};
+use sigv_sys::{
+    BluetoothSnapshot, NetworkSnapshot, PlaybackStatus, PowerProfile, SystemPowerAction,
+};
 use sigv_sys::bus::{SysCommand, SystemBusClient, spawn_system_bus};
 use sigv_sys::notifications::{
     IncomingNotification, NotificationBusEvent, NotifyUrgency, spawn_notification_daemon,
@@ -154,6 +156,8 @@ struct DaemonState {
     supervisor: Option<HelperSupervisor>,
     last_inbox_visible: bool,
     last_ws_occluded: Option<bool>,
+    last_notified_net: Option<NetworkSnapshot>,
+    last_notified_bt: Option<BluetoothSnapshot>,
     next_cli_notify_id: AtomicU32,
     helpers: BTreeMap<String, ConnectedHelper>,
     shutdown: Arc<AtomicBool>,
@@ -253,7 +257,141 @@ fn apply_external_wallpaper_if_needed(cfg: &SigvConfig) {
     });
 }
 
+fn is_real_wifi_ssid(label: &str) -> bool {
+    let t = label.trim();
+    !t.is_empty()
+        && !matches!(
+            t,
+            "Off" | "Disconnected" | "Connecting…" | "Connected" | "Wi-Fi" | "Wired LAN"
+        )
+}
+
+/// Diff two consecutive hydrated network/Bluetooth snapshots into user-facing toast notifications.
+/// Returns empty on initial seed (`prev == None`) so daemon startup never spams notifications.
+fn diff_connectivity_events(
+    prev_net: Option<&NetworkSnapshot>,
+    cur_net: &NetworkSnapshot,
+    prev_bt: Option<&BluetoothSnapshot>,
+    cur_bt: &BluetoothSnapshot,
+) -> Vec<(&'static str, &'static str, String)> {
+    let mut out = Vec::new();
+    if let Some(prev) = prev_net
+        && prev != cur_net
+    {
+        if prev.wifi_enabled && !cur_net.wifi_enabled {
+            out.push((
+                "SIGV · NETWORK",
+                "Wi-Fi Off",
+                "Wireless radio disabled".into(),
+            ));
+        } else if !prev.wifi_enabled && cur_net.wifi_enabled {
+            let body = if cur_net.connected && is_real_wifi_ssid(&cur_net.label) {
+                format!("Connected to {}", cur_net.label)
+            } else {
+                "Wireless radio enabled".into()
+            };
+            out.push(("SIGV · NETWORK", "Wi-Fi On", body));
+        } else if cur_net.wifi_enabled {
+            let prev_ssid = (prev.connected && is_real_wifi_ssid(&prev.label))
+                .then_some(prev.label.as_str());
+            let cur_ssid = (cur_net.connected && is_real_wifi_ssid(&cur_net.label))
+                .then_some(cur_net.label.as_str());
+            match (prev_ssid, cur_ssid) {
+                (None, Some(ssid)) => {
+                    out.push((
+                        "SIGV · NETWORK",
+                        "Wi-Fi Connected",
+                        format!("Connected to {ssid}"),
+                    ));
+                }
+                (Some(old), Some(ssid)) if old != ssid => {
+                    out.push((
+                        "SIGV · NETWORK",
+                        "Wi-Fi Connected",
+                        format!("Switched to {ssid}"),
+                    ));
+                }
+                (Some(old), None) => {
+                    out.push((
+                        "SIGV · NETWORK",
+                        "Wi-Fi Disconnected",
+                        format!("Disconnected from {old}"),
+                    ));
+                }
+                _ => {}
+            }
+        }
+    }
+
+    if let Some(prev) = prev_bt
+        && prev != cur_bt
+    {
+        if prev.powered && !cur_bt.powered {
+            out.push((
+                "SIGV · BLUETOOTH",
+                "Bluetooth Off",
+                "Bluetooth adapter powered off".into(),
+            ));
+        } else if !prev.powered && cur_bt.powered {
+            let body = if !cur_bt.connected_devices.is_empty() {
+                format!("Connected to {}", cur_bt.connected_devices.join(", "))
+            } else {
+                "Bluetooth adapter ready".into()
+            };
+            out.push(("SIGV · BLUETOOTH", "Bluetooth On", body));
+        } else if cur_bt.powered && prev.connected_devices != cur_bt.connected_devices {
+            for dev in &cur_bt.connected_devices {
+                if !prev.connected_devices.contains(dev) {
+                    out.push(("SIGV · BLUETOOTH", "Bluetooth Connected", dev.clone()));
+                }
+            }
+            for old in &prev.connected_devices {
+                if !cur_bt.connected_devices.contains(old) {
+                    out.push(("SIGV · BLUETOOTH", "Bluetooth Disconnected", old.clone()));
+                }
+            }
+        }
+    }
+    out
+}
+
 impl DaemonState {
+    fn push_system_toast(&mut self, app_name: &str, summary: &str, body: String, now: Instant) {
+        let id = 100_000 + self.next_cli_notify_id.fetch_add(1, Ordering::Relaxed);
+        let max_vis = self.config.controls.notify_max_visible;
+        let item = IncomingNotification {
+            id,
+            app_name: app_name.into(),
+            summary: summary.into(),
+            body,
+            urgency: NotifyUrgency::Normal,
+            actions: Vec::new(),
+            expire_timeout_ms: 3200,
+        };
+        self.inbox.archive_notification(item.clone());
+        if !self.control.dnd_enabled {
+            self.notify.push(item, 3200, max_vis, now);
+            self.sync_mapped_flags();
+        }
+    }
+
+    fn observe_connectivity_notifications(&mut self, now: Instant) {
+        let sys = self.sys_bus.snapshot();
+        if !sys.hydrated {
+            return;
+        }
+        let events = diff_connectivity_events(
+            self.last_notified_net.as_ref(),
+            &sys.network,
+            self.last_notified_bt.as_ref(),
+            &sys.bluetooth,
+        );
+        self.last_notified_net = Some(sys.network);
+        self.last_notified_bt = Some(sys.bluetooth);
+        for (app_name, summary, body) in events {
+            self.push_system_toast(app_name, summary, body, now);
+        }
+    }
     fn notify_ui(&self, signal: WakeSignal) {
         if let Some(tx) = &self.wake_tx {
             let _ = tx.send(signal);
@@ -684,6 +822,19 @@ impl DaemonState {
             SurfaceId::Control => {
                 if !self.control.is_open_or_entering() {
                     self.close_other_panels(Some(&SurfaceId::Control), motion, now);
+                    if let Some((vol, muted)) = sigv_sys::audio::read_audio_volume() {
+                        self.control.volume_pct = vol.min(100);
+                        self.control.muted = muted;
+                    }
+                    if let Some((mic, mic_muted)) = sigv_sys::audio::read_mic_volume() {
+                        self.control.mic_pct = mic.min(100);
+                        self.control.mic_muted = mic_muted;
+                    }
+                    if let Some(bri) = sigv_sys::audio::read_backlight_pct() {
+                        self.control.brightness_pct = bri.min(100);
+                    }
+                    self.sys_bus.send(SysCommand::RefreshNetwork);
+                    self.sys_bus.send(SysCommand::RefreshBluetooth);
                 }
                 self.control.toggle(motion, now);
                 self.sync_mapped_flags();
@@ -1892,14 +2043,15 @@ impl ShellApp for DaemonShellApp {
     }
 
     fn on_tick_or_wake(&mut self) -> bool {
+        let now = Instant::now();
         let now_min = Local::now().minute();
         let minute_rolled = now_min != self.last_minute;
         self.last_minute = now_min;
-        if minute_rolled
-            && let Ok(mut guard) = self.state.lock()
-            && guard.widgets.needs_live_telemetry()
-        {
-            guard.control.sample_telemetry_now(Instant::now());
+        if let Ok(mut guard) = self.state.lock() {
+            if minute_rolled && guard.widgets.needs_live_telemetry() {
+                guard.control.sample_telemetry_now(now);
+            }
+            guard.observe_connectivity_notifications(now);
         }
         true
     }
@@ -2703,6 +2855,8 @@ fn main() {
         supervisor: None,
         last_inbox_visible: false,
         last_ws_occluded: None,
+        last_notified_net: None,
+        last_notified_bt: None,
         next_cli_notify_id: AtomicU32::new(1),
         helpers: BTreeMap::new(),
         shutdown: Arc::clone(&shutdown),
@@ -4241,5 +4395,97 @@ mod v2_phase3_snapshots {
             )
             .expect("render phase3 lock shutter png");
         assert!(shutter_png.exists());
+    }
+
+    #[test]
+    fn connectivity_notifications_cover_wifi_and_bluetooth_transitions() {
+        use super::{BluetoothSnapshot, NetworkSnapshot, diff_connectivity_events};
+
+        let net_on = NetworkSnapshot {
+            wifi_enabled: true,
+            connected: true,
+            primary_type: "802-11-wireless".into(),
+            label: "Studio-5G".into(),
+        };
+        let bt_on = BluetoothSnapshot {
+            powered: true,
+            alias: "Ready".into(),
+            connected_devices: Vec::new(),
+        };
+
+        // Initial seed emits zero notifications.
+        assert!(diff_connectivity_events(None, &net_on, None, &bt_on).is_empty());
+
+        // Wi-Fi Off -> On -> Connected -> Disconnected
+        let net_off = NetworkSnapshot {
+            wifi_enabled: false,
+            connected: false,
+            primary_type: String::new(),
+            label: "Off".into(),
+        };
+        let ev = diff_connectivity_events(Some(&net_on), &net_off, Some(&bt_on), &bt_on);
+        assert_eq!(ev.len(), 1);
+        assert_eq!(ev[0].1, "Wi-Fi Off");
+
+        let net_enabling = NetworkSnapshot {
+            wifi_enabled: true,
+            connected: false,
+            primary_type: String::new(),
+            label: "Connecting…".into(),
+        };
+        let ev = diff_connectivity_events(Some(&net_off), &net_enabling, Some(&bt_on), &bt_on);
+        assert_eq!(ev[0].1, "Wi-Fi On");
+
+        let ev = diff_connectivity_events(Some(&net_enabling), &net_on, Some(&bt_on), &bt_on);
+        assert_eq!(ev[0].1, "Wi-Fi Connected");
+        assert!(ev[0].2.contains("Studio-5G"));
+
+        let net_disc = NetworkSnapshot {
+            wifi_enabled: true,
+            connected: false,
+            primary_type: String::new(),
+            label: "Disconnected".into(),
+        };
+        let ev = diff_connectivity_events(Some(&net_on), &net_disc, Some(&bt_on), &bt_on);
+        assert_eq!(ev[0].1, "Wi-Fi Disconnected");
+        assert!(ev[0].2.contains("Studio-5G"));
+
+        // Bluetooth Multi-Device Connected -> Second Device Added -> Disconnected -> Adapter Off -> On
+        let bt_conn = BluetoothSnapshot {
+            powered: true,
+            alias: "WH-1000XM5".into(),
+            connected_devices: vec!["WH-1000XM5".into()],
+        };
+        let ev = diff_connectivity_events(Some(&net_on), &net_on, Some(&bt_on), &bt_conn);
+        assert_eq!(ev[0].1, "Bluetooth Connected");
+        assert_eq!(ev[0].2, "WH-1000XM5");
+
+        let bt_two = BluetoothSnapshot {
+            powered: true,
+            alias: "MX Master 3S +1".into(),
+            connected_devices: vec!["MX Master 3S".into(), "WH-1000XM5".into()],
+        };
+        let ev = diff_connectivity_events(Some(&net_on), &net_on, Some(&bt_conn), &bt_two);
+        assert_eq!(ev.len(), 1);
+        assert_eq!(ev[0].1, "Bluetooth Connected");
+        assert_eq!(ev[0].2, "MX Master 3S");
+
+        // Unchanged multi-device snapshot must never emit duplicate notifications.
+        assert!(diff_connectivity_events(Some(&net_on), &net_on, Some(&bt_two), &bt_two).is_empty());
+
+        let ev = diff_connectivity_events(Some(&net_on), &net_on, Some(&bt_conn), &bt_on);
+        assert_eq!(ev[0].1, "Bluetooth Disconnected");
+        assert_eq!(ev[0].2, "WH-1000XM5");
+
+        let bt_off = BluetoothSnapshot {
+            powered: false,
+            alias: "Off".into(),
+            connected_devices: Vec::new(),
+        };
+        let ev = diff_connectivity_events(Some(&net_on), &net_on, Some(&bt_on), &bt_off);
+        assert_eq!(ev[0].1, "Bluetooth Off");
+
+        let ev = diff_connectivity_events(Some(&net_on), &net_on, Some(&bt_off), &bt_on);
+        assert_eq!(ev[0].1, "Bluetooth On");
     }
 }

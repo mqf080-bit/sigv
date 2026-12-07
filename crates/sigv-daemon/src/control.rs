@@ -597,7 +597,7 @@ impl ControlController {
                     "ctrl-wifi",
                     ICON_WIFI_SVG,
                     "Wi-Fi",
-                    sys.network.label.as_str(),
+                    if wifi_on { sys.network.label.as_str() } else { "Off" },
                     "Wi-Fi",
                     wifi_on,
                     false,

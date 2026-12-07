@@ -58,7 +58,7 @@ fn main() {
     let initial_domain = cli.domain.as_deref().and_then(DomainId::parse);
     let initial_inspector = cli.inspector.as_deref().and_then(parse_inspector_arg);
 
-    let app = SettingsApp::load(cfg_dir, initial_domain, initial_inspector);
+    let mut app = SettingsApp::load(cfg_dir, initial_domain, initial_inspector);
 
     if cli.print_status || std::env::var_os("WAYLAND_DISPLAY").is_none() {
         let diffs = app.modified_diffs();
@@ -94,6 +94,7 @@ fn main() {
     let _ = fs::create_dir_all(runtime_dir());
     let _ = fs::remove_file(&sock_path);
     let (ext_tx, ext_rx) = xdg_channel::<String>();
+    app.set_wakeup_sender(ext_tx.clone());
     if let Ok(listener) = UnixListener::bind(&sock_path) {
         thread::spawn(move || {
             for stream in listener.incoming().flatten() {
@@ -322,6 +323,147 @@ mod tests {
             )
             .expect("render settings narrow half-tile png");
         assert!(out_narrow.exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn s2_part1_connectivity_and_audio_interactions() {
+        use sigv_render::wayland::{Keysym, ShellKeyEvent};
+
+        let dir = temp_config_dir("s2-part1");
+        let now = Instant::now();
+        let mut app = SettingsApp::load(dir.clone(), Some(DomainId::Appearance), None);
+        app.inject_mock_backends();
+
+        // 1) Network: clicking unsaved secured SSID opens passphrase prompt; typing + Enter connects.
+        app.domain = DomainId::Network;
+        assert!(app.on_click(WidgetId::Custom("net:connect:2".into()), now));
+        assert_eq!(app.wifi_pass_ssid.as_deref(), Some("Cafe-Guest"));
+        for ch in "secret99".chars() {
+            assert!(app.on_key(
+                ShellKeyEvent {
+                    keysym: Keysym::a,
+                    utf8: Some(ch.to_string()),
+                    ctrl: false,
+                    alt: false,
+                    shift: false,
+                },
+                now,
+            ));
+        }
+        assert_eq!(app.wifi_pass_input, "secret99");
+        assert!(app.on_key(
+            ShellKeyEvent {
+                keysym: Keysym::Return,
+                utf8: None,
+                ctrl: false,
+                alt: false,
+                shift: false,
+            },
+            now,
+        ));
+        assert!(app.wifi_pass_ssid.is_none());
+        assert!(
+            app.net_state
+                .wifi_list
+                .iter()
+                .any(|w| w.ssid == "Cafe-Guest" && w.active && w.saved)
+        );
+        // Toggle VPN profile 0 on.
+        assert!(app.on_click(WidgetId::Custom("net:vpn:0".into()), now));
+        assert!(app.net_state.vpns[0].active);
+
+        // 2) Bluetooth: pair device 2 & switch A2DP codec to AAC (idx 1).
+        app.domain = DomainId::Bluetooth;
+        assert!(app.on_click(WidgetId::Custom("bt:dev:pair:2".into()), now));
+        assert!(app.bt_state.devices[2].paired && app.bt_state.devices[2].connected);
+        assert!(app.on_click(WidgetId::Custom("bt:codec:1".into()), now));
+        assert!(app.bt_state.codec_profiles[1].active);
+        assert_eq!(app.nav_telemetry(DomainId::Bluetooth), "AAC");
+
+        // 3) Audio: switch output sink 1, input source 1, and mute mic.
+        app.domain = DomainId::Audio;
+        assert!(app.on_click(WidgetId::Custom("audio:sink:1".into()), now));
+        assert!(app.audio_topo.sinks[1].is_default);
+        assert_eq!(app.master_vol_pct, 55);
+        assert!(app.on_click(WidgetId::Custom("audio:source:1".into()), now));
+        assert!(app.audio_topo.sources[1].is_default);
+        assert!(app.on_click(WidgetId::Custom("audio:mic_mute".into()), now));
+        assert!(app.mic_muted);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn s2_part1_visual_snapshots() {
+        let mut renderer = match OffscreenRenderer::new() {
+            Ok(r) => r,
+            Err(SnapshotError::Gpu(_)) => {
+                eprintln!("skipping s2_part1_visual_snapshots: no GPU adapter available");
+                return;
+            }
+            Err(err) => panic!("unexpected OffscreenRenderer init error: {err}"),
+        };
+        let dir = temp_config_dir("s2-part1-snap");
+        let now = Instant::now();
+        let clear_dark = Rgba8::rgb(12, 13, 15);
+
+        // 1) Network domain with inline passphrase prompt open
+        let mut app_net = SettingsApp::load(dir.clone(), Some(DomainId::Appearance), None);
+        app_net.inject_mock_backends();
+        app_net.domain = DomainId::Network;
+        app_net.wifi_pass_ssid = Some("Cafe-Guest".into());
+        app_net.wifi_pass_input = "hunter22".into();
+        let out_net = PathBuf::from("/tmp/sigv-s2-part1-network.png");
+        renderer
+            .render_element_to_png(
+                app_net.build(1280.0, 800.0, 1.25, now),
+                1280,
+                800,
+                1.25,
+                clear_dark,
+                SceneInteraction::default(),
+                &out_net,
+            )
+            .expect("render s2-part1 network png");
+        assert!(out_net.exists());
+
+        // 2) Bluetooth domain with devices, battery badge, and PipeWire A2DP codecs
+        let mut app_bt = SettingsApp::load(dir.clone(), Some(DomainId::Appearance), None);
+        app_bt.inject_mock_backends();
+        app_bt.domain = DomainId::Bluetooth;
+        let out_bt = PathBuf::from("/tmp/sigv-s2-part1-bluetooth.png");
+        renderer
+            .render_element_to_png(
+                app_bt.build(1280.0, 800.0, 1.25, now),
+                1280,
+                800,
+                1.25,
+                clear_dark,
+                SceneInteraction::default(),
+                &out_bt,
+            )
+            .expect("render s2-part1 bluetooth png");
+        assert!(out_bt.exists());
+
+        // 3) Audio domain with Master + Mic faders, Output Sinks, and Input Sources
+        let mut app_audio = SettingsApp::load(dir.clone(), Some(DomainId::Appearance), None);
+        app_audio.inject_mock_backends();
+        app_audio.domain = DomainId::Audio;
+        let out_audio = PathBuf::from("/tmp/sigv-s2-part1-audio.png");
+        renderer
+            .render_element_to_png(
+                app_audio.build(1280.0, 800.0, 1.25, now),
+                1280,
+                800,
+                1.25,
+                clear_dark,
+                SceneInteraction::default(),
+                &out_audio,
+            )
+            .expect("render s2-part1 audio png");
+        assert!(out_audio.exists());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -1816,6 +1816,7 @@ dependencies = [
  "async-channel",
  "futures-lite",
  "serde",
+ "serde_json",
  "thiserror",
  "zbus",
 ]

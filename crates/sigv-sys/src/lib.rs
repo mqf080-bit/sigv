@@ -10,6 +10,7 @@ pub mod dbusmenu;
 pub mod isolation;
 pub mod notifications;
 pub mod proc_metrics;
+pub mod settings_sys;
 pub mod sni;
 
 pub use dbusmenu::{TrayMenuEntry, TrayMenuSnapshot};
@@ -129,6 +130,9 @@ impl Default for NetworkSnapshot {
 pub struct BluetoothSnapshot {
     pub powered: bool,
     pub alias: String,
+    /// Sorted list of currently connected remote Bluetooth peripheral names.
+    #[serde(default)]
+    pub connected_devices: Vec<String>,
 }
 
 impl Default for BluetoothSnapshot {
@@ -136,6 +140,7 @@ impl Default for BluetoothSnapshot {
         Self {
             powered: true,
             alias: "Ready".into(),
+            connected_devices: Vec::new(),
         }
     }
 }
@@ -241,6 +246,7 @@ pub enum SystemPowerAction {
 /// Aggregated live snapshot of hardware, media, and tray state hydrated over D-Bus.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct SystemSnapshot {
+    pub hydrated: bool,
     pub media: MediaSnapshot,
     pub battery: BatterySnapshot,
     pub network: NetworkSnapshot,

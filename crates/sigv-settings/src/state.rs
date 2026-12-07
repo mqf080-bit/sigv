@@ -9,7 +9,8 @@ use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::thread;
 use std::time::{Instant, UNIX_EPOCH};
 
 use sigv_chroma::{
@@ -24,7 +25,14 @@ use sigv_render::atlas::DisplayFontPreset;
 use sigv_render::layout::{Element, WidgetId};
 use sigv_render::wallpaper::{decode_wallpaper_image, rasterize_dynamic_image_rgba8};
 use sigv_render::wayland::{Keysym, ShellKeyEvent};
-use sigv_render::xdg_window::XdgWindowApp;
+use sigv_render::xdg_window::{Sender as XdgSender, XdgWindowApp};
+use sigv_sys::settings_sys::{
+    AudioTopology, BluetoothState, NetworkState, bt_device_action, bt_scan_burst_secs,
+    connect_wifi_network, disconnect_wifi_network, forget_wifi_network, query_audio_topology,
+    query_bluetooth_state, query_network_state, set_bt_card_profile, set_bt_discoverable,
+    set_bt_powered, set_default_audio_sink, set_default_audio_source, set_wifi_radio,
+    toggle_vpn_connection,
+};
 
 use crate::ui::build_settings_window;
 
@@ -208,6 +216,19 @@ pub struct DisplayOutputInfo {
     pub primary: bool,
 }
 
+enum AsyncBackendMsg {
+    NetworkRefreshed {
+        state: NetworkState,
+        banner: Option<String>,
+        tag: &'static str,
+    },
+    BluetoothRefreshed {
+        state: BluetoothState,
+        banner: Option<String>,
+        tag: &'static str,
+    },
+}
+
 /// Complete live state powering the native Wayland `sigv-settings` v2 window.
 pub struct SettingsApp {
     pub config_dir: PathBuf,
@@ -232,14 +253,30 @@ pub struct SettingsApp {
     // Canvas vertical scroll offset
     pub canvas_scroll: f32,
 
+    // Async background worker wakeup channel (Zero-Idle calloop integration)
+    wakeup_tx: Option<XdgSender<String>>,
+    async_inbox: Arc<Mutex<Vec<AsyncBackendMsg>>>,
+
     // Live hardware / session controls
-    pub wifi_enabled: bool,
-    pub tailscale_exit: bool,
-    pub bt_discoverable: bool,
-    pub bt_codec: String,
+    pub audio_topo: AudioTopology,
+    audio_loaded: bool,
     pub master_vol_pct: u32,
+    pub master_muted: bool,
+    pub mic_vol_pct: u32,
+    pub mic_muted: bool,
     pub brightness_pct: u32,
     pub noise_suppress: bool,
+
+    pub net_state: NetworkState,
+    net_loaded: bool,
+    pub net_scanning: bool,
+    pub wifi_pass_ssid: Option<String>,
+    pub wifi_pass_input: String,
+
+    pub bt_state: BluetoothState,
+    bt_loaded: bool,
+    pub bt_scan_busy: bool,
+
     pub accel_profile: String,
     pub natural_scroll: bool,
     pub displays: Vec<DisplayOutputInfo>,
@@ -247,6 +284,7 @@ pub struct SettingsApp {
     pub niri_kdl_health: niri_kdl::NiriKdlHealth,
     pub wallpapers: Vec<WallpaperThumb>,
     pub status_banner: Option<String>,
+    pub status_tag: &'static str,
     pub should_close: bool,
 }
 
@@ -267,8 +305,10 @@ impl SettingsApp {
 
         let inspector_open = initial_inspector.is_some();
         let inspector_mode = initial_inspector.unwrap_or(InspectorMode::LiveStage);
+        let domain = initial_domain.unwrap_or(DomainId::Appearance);
+        let brightness_pct = sigv_sys::audio::read_backlight_pct().unwrap_or(72);
 
-        Self {
+        let mut app = Self {
             config_dir,
             config,
             extraction,
@@ -276,7 +316,7 @@ impl SettingsApp {
             cached_diffs,
             cached_mod_keys,
             tokens,
-            domain: initial_domain.unwrap_or(DomainId::Appearance),
+            domain,
             inspector_open,
             inspector_mode,
             inspector_anim_from: if inspector_open { 1.0 } else { 0.0 },
@@ -284,13 +324,24 @@ impl SettingsApp {
             search_focused: false,
             search_query: String::new(),
             canvas_scroll: 0.0,
-            wifi_enabled: true,
-            tailscale_exit: false,
-            bt_discoverable: false,
-            bt_codec: "LDAC".into(),
+            wakeup_tx: None,
+            async_inbox: Arc::new(Mutex::new(Vec::new())),
+            audio_topo: AudioTopology::default(),
+            audio_loaded: false,
             master_vol_pct: 68,
-            brightness_pct: 72,
+            master_muted: false,
+            mic_vol_pct: 80,
+            mic_muted: false,
+            brightness_pct,
             noise_suppress: true,
+            net_state: NetworkState::default(),
+            net_loaded: false,
+            net_scanning: false,
+            wifi_pass_ssid: None,
+            wifi_pass_input: String::new(),
+            bt_state: BluetoothState::default(),
+            bt_loaded: false,
+            bt_scan_busy: false,
             accel_profile: "flat".into(),
             natural_scroll: true,
             displays,
@@ -298,8 +349,201 @@ impl SettingsApp {
             niri_kdl_health,
             wallpapers,
             status_banner: None,
+            status_tag: "HOT-RELOAD SYNCED",
             should_close: false,
+        };
+        app.ensure_domain_hydrated(domain);
+        app
+    }
+
+    /// Attach the Wayland event-loop wakeup sender so blocking CLI queries (`nmcli --rescan`,
+    /// `bluetoothctl --timeout 5 scan on`, etc.) run on worker threads without freezing the UI.
+    pub fn set_wakeup_sender(&mut self, tx: XdgSender<String>) {
+        self.wakeup_tx = Some(tx);
+        self.maybe_auto_scan_domain(self.domain);
+    }
+
+    /// Trigger a non-blocking background scan automatically when entering Network or Bluetooth
+    /// in live GUI mode so nearby Wi-Fi APs and Bluetooth peripherals populate without extra clicks.
+    pub fn maybe_auto_scan_domain(&mut self, domain: DomainId) {
+        if self.wakeup_tx.is_none() {
+            return;
         }
+        match domain {
+            DomainId::Network
+                if self.net_state.live && self.net_state.wifi_enabled && !self.net_scanning =>
+            {
+                self.spawn_async_network("Scanning nearby Wi-Fi access points...", || {
+                    let state = query_network_state(true);
+                    let count = state.wifi_list.len();
+                    (state, Some(format!("Found {count} Wi-Fi network(s)")), "LIVE HARDWARE")
+                });
+            }
+            DomainId::Bluetooth
+                if self.bt_state.live && self.bt_state.powered && !self.bt_scan_busy =>
+            {
+                self.spawn_async_bluetooth("Scanning Bluetooth devices (5s)...", || {
+                    let _ = bt_scan_burst_secs(5);
+                    let state = query_bluetooth_state();
+                    let count = state.devices.len();
+                    (
+                        state,
+                        Some(format!("Bluetooth scan complete · {count} device(s)")),
+                        "LIVE HARDWARE",
+                    )
+                });
+            }
+            _ => {}
+        }
+    }
+
+    pub fn ensure_domain_hydrated(&mut self, domain: DomainId) {
+        match domain {
+            DomainId::Audio if !self.audio_loaded => self.refresh_audio(),
+            DomainId::Network if !self.net_loaded => self.refresh_network(false),
+            DomainId::Bluetooth if !self.bt_loaded => self.refresh_bluetooth(),
+            _ => {}
+        }
+    }
+
+    pub fn refresh_audio(&mut self) {
+        let topo = query_audio_topology();
+        if let Some((vol, muted)) = sigv_sys::audio::read_audio_volume() {
+            self.master_vol_pct = vol.min(120);
+            self.master_muted = muted;
+        } else if let Some(def) = topo.sinks.iter().find(|s| s.is_default).or(topo.sinks.first()) {
+            self.master_vol_pct = def.volume_pct.min(120);
+            self.master_muted = def.muted;
+        }
+        if let Some((vol, muted)) = sigv_sys::audio::read_mic_volume() {
+            self.mic_vol_pct = vol.min(100);
+            self.mic_muted = muted;
+        } else if let Some(def) = topo
+            .sources
+            .iter()
+            .find(|s| s.is_default)
+            .or(topo.sources.first())
+        {
+            self.mic_vol_pct = def.volume_pct.min(100);
+            self.mic_muted = def.muted;
+        }
+        self.audio_topo = topo;
+        self.audio_loaded = true;
+    }
+
+    pub fn refresh_network(&mut self, rescan: bool) {
+        self.net_state = query_network_state(rescan);
+        self.net_loaded = true;
+        self.net_scanning = false;
+    }
+
+    pub fn refresh_bluetooth(&mut self) {
+        self.bt_state = query_bluetooth_state();
+        self.bt_loaded = true;
+        self.bt_scan_busy = false;
+    }
+
+    #[cfg(test)]
+    pub fn inject_mock_backends(&mut self) {
+        self.audio_topo = sigv_sys::settings_sys::mock_audio_topology();
+        self.audio_loaded = true;
+        self.master_vol_pct = 68;
+        self.master_muted = false;
+        self.mic_vol_pct = 80;
+        self.mic_muted = false;
+        self.net_state = sigv_sys::settings_sys::mock_network_state();
+        self.net_loaded = true;
+        self.bt_state = sigv_sys::settings_sys::mock_bluetooth_state();
+        self.bt_loaded = true;
+    }
+
+    fn spawn_async_network<F>(&mut self, busy_msg: &str, job: F)
+    where
+        F: FnOnce() -> (NetworkState, Option<String>, &'static str) + Send + 'static,
+    {
+        if let Some(tx) = self.wakeup_tx.clone() {
+            self.net_scanning = true;
+            self.status_banner = Some(busy_msg.to_string());
+            self.status_tag = "WORKING";
+            let inbox = Arc::clone(&self.async_inbox);
+            thread::spawn(move || {
+                let (state, banner, tag) = job();
+                if let Ok(mut q) = inbox.lock() {
+                    q.push(AsyncBackendMsg::NetworkRefreshed { state, banner, tag });
+                }
+                let _ = tx.send("__async_inbox".to_string());
+            });
+        } else {
+            let (state, banner, tag) = job();
+            self.net_state = state;
+            self.net_loaded = true;
+            self.net_scanning = false;
+            if let Some(b) = banner {
+                self.status_banner = Some(b);
+                self.status_tag = tag;
+            }
+        }
+    }
+
+    fn spawn_async_bluetooth<F>(&mut self, busy_msg: &str, job: F)
+    where
+        F: FnOnce() -> (BluetoothState, Option<String>, &'static str) + Send + 'static,
+    {
+        if let Some(tx) = self.wakeup_tx.clone() {
+            self.bt_scan_busy = true;
+            self.status_banner = Some(busy_msg.to_string());
+            self.status_tag = "WORKING";
+            let inbox = Arc::clone(&self.async_inbox);
+            thread::spawn(move || {
+                let (state, banner, tag) = job();
+                if let Ok(mut q) = inbox.lock() {
+                    q.push(AsyncBackendMsg::BluetoothRefreshed { state, banner, tag });
+                }
+                let _ = tx.send("__async_inbox".to_string());
+            });
+        } else {
+            let (state, banner, tag) = job();
+            self.bt_state = state;
+            self.bt_loaded = true;
+            self.bt_scan_busy = false;
+            if let Some(b) = banner {
+                self.status_banner = Some(b);
+                self.status_tag = tag;
+            }
+        }
+    }
+
+    fn drain_async_inbox(&mut self) -> bool {
+        let msgs: Vec<AsyncBackendMsg> = match self.async_inbox.lock() {
+            Ok(mut q) => q.drain(..).collect(),
+            Err(_) => return false,
+        };
+        if msgs.is_empty() {
+            return false;
+        }
+        for msg in msgs {
+            match msg {
+                AsyncBackendMsg::NetworkRefreshed { state, banner, tag } => {
+                    self.net_state = state;
+                    self.net_loaded = true;
+                    self.net_scanning = false;
+                    if let Some(b) = banner {
+                        self.status_banner = Some(b);
+                        self.status_tag = tag;
+                    }
+                }
+                AsyncBackendMsg::BluetoothRefreshed { state, banner, tag } => {
+                    self.bt_state = state;
+                    self.bt_loaded = true;
+                    self.bt_scan_busy = false;
+                    if let Some(b) = banner {
+                        self.status_banner = Some(b);
+                        self.status_tag = tag;
+                    }
+                }
+            }
+        }
+        true
     }
 
     pub fn motion_spec(&self) -> MotionSpec {
@@ -396,9 +640,46 @@ impl SettingsApp {
     /// Quiet right-aligned live micro-telemetry string for the Left Navigation Rail.
     pub fn nav_telemetry(&self, id: DomainId) -> String {
         match id {
-            DomainId::Network => if self.wifi_enabled { "Wi-Fi" } else { "Off" }.into(),
-            DomainId::Bluetooth => self.bt_codec.clone(),
-            DomainId::Audio => format!("{}%", self.master_vol_pct),
+            DomainId::Network => {
+                if !self.net_loaded {
+                    "Wi-Fi".into()
+                } else if !self.net_state.wifi_enabled {
+                    "Off".into()
+                } else if let Some(act) = self.net_state.wifi_list.iter().find(|w| w.active) {
+                    let mut s: String = act.ssid.chars().take(10).collect();
+                    if act.ssid.chars().count() > 10 {
+                        s.push('…');
+                    }
+                    s
+                } else if self.net_state.ethernet_status.starts_with("Connected") {
+                    "Eth".into()
+                } else {
+                    "Ready".into()
+                }
+            }
+            DomainId::Bluetooth => {
+                if !self.bt_loaded {
+                    "BlueZ".into()
+                } else if !self.bt_state.powered {
+                    "Off".into()
+                } else if let Some(prof) = self.bt_state.codec_profiles.iter().find(|p| p.active) {
+                    prof.label.clone()
+                } else {
+                    let conn = self.bt_state.devices.iter().filter(|d| d.connected).count();
+                    if conn > 0 {
+                        format!("{conn} conn")
+                    } else {
+                        "On".into()
+                    }
+                }
+            }
+            DomainId::Audio => {
+                if self.master_muted {
+                    "MUTE".into()
+                } else {
+                    format!("{}%", self.master_vol_pct)
+                }
+            }
             DomainId::Displays => {
                 if let Some(d) = self.displays.get(self.selected_display) {
                     format!("{}× {:.2}x", self.displays.len(), d.scale)
@@ -459,8 +740,14 @@ impl SettingsApp {
             .map(|d| format!("{}::{}", d.file, d.key))
             .collect();
         match self.config.save_to_dir(&self.config_dir) {
-            Ok(()) => self.status_banner = Some(msg.into()),
-            Err(err) => self.status_banner = Some(format!("Save error: {err}")),
+            Ok(()) => {
+                self.status_banner = Some(msg.into());
+                self.status_tag = "HOT-RELOAD SYNCED";
+            }
+            Err(err) => {
+                self.status_banner = Some(format!("Save error: {err}"));
+                self.status_tag = "ERROR";
+            }
         }
     }
 
@@ -470,6 +757,10 @@ impl SettingsApp {
                 self.domain = dom;
                 self.canvas_scroll = 0.0;
                 self.search_focused = false;
+                self.wifi_pass_ssid = None;
+                self.wifi_pass_input.clear();
+                self.ensure_domain_hydrated(dom);
+                self.maybe_auto_scan_domain(dom);
                 return true;
             }
             return false;
@@ -743,22 +1034,482 @@ impl SettingsApp {
             return true;
         }
 
+        // Audio device & mute actions (S2 Part 1)
+        if let Some(idx_s) = action.strip_prefix("audio:sink:")
+            && let Ok(idx) = idx_s.parse::<usize>()
+            && let Some(node) = self.audio_topo.sinks.get(idx).cloned()
+        {
+            if self.audio_topo.live {
+                let ok = set_default_audio_sink(&node.name);
+                self.refresh_audio();
+                let applied = self
+                    .audio_topo
+                    .sinks
+                    .iter()
+                    .any(|s| s.name == node.name && s.is_default);
+                if ok && applied {
+                    self.status_banner = Some(format!("Switched output device to {}", node.description));
+                    self.status_tag = "LIVE HARDWARE";
+                } else {
+                    self.status_banner = Some(format!(
+                        "Cannot switch output to {} (device unavailable)",
+                        node.description
+                    ));
+                    self.status_tag = "UNAVAILABLE";
+                }
+            } else {
+                for (i, s) in self.audio_topo.sinks.iter_mut().enumerate() {
+                    s.is_default = i == idx;
+                }
+                self.master_vol_pct = node.volume_pct.min(120);
+                self.master_muted = node.muted;
+                self.status_banner = Some(format!("Output set to {} (mock)", node.description));
+                self.status_tag = "ISOLATED MOCK";
+            }
+            return true;
+        }
+        if let Some(idx_s) = action.strip_prefix("audio:source:")
+            && let Ok(idx) = idx_s.parse::<usize>()
+            && let Some(node) = self.audio_topo.sources.get(idx).cloned()
+        {
+            if self.audio_topo.live {
+                let ok = set_default_audio_source(&node.name);
+                self.refresh_audio();
+                let applied = self
+                    .audio_topo
+                    .sources
+                    .iter()
+                    .any(|s| s.name == node.name && s.is_default);
+                if ok && applied {
+                    self.status_banner = Some(format!("Switched input device to {}", node.description));
+                    self.status_tag = "LIVE HARDWARE";
+                } else {
+                    self.status_banner = Some(format!(
+                        "Cannot switch input to {} (device unavailable)",
+                        node.description
+                    ));
+                    self.status_tag = "UNAVAILABLE";
+                }
+            } else {
+                for (i, s) in self.audio_topo.sources.iter_mut().enumerate() {
+                    s.is_default = i == idx;
+                }
+                self.mic_vol_pct = node.volume_pct.min(100);
+                self.mic_muted = node.muted;
+                self.status_banner = Some(format!("Input set to {} (mock)", node.description));
+                self.status_tag = "ISOLATED MOCK";
+            }
+            return true;
+        }
+
+        // Network actions (S2 Part 1)
+        if let Some(idx_s) = action.strip_prefix("net:connect:")
+            && let Ok(idx) = idx_s.parse::<usize>()
+            && let Some(wifi) = self.net_state.wifi_list.get(idx).cloned()
+        {
+            if !wifi.saved && wifi.security != "OPEN" {
+                self.wifi_pass_ssid = Some(wifi.ssid.clone());
+                self.wifi_pass_input.clear();
+                self.search_focused = false;
+                self.status_banner = Some(format!("Enter Wi-Fi passphrase for {} and press Enter", wifi.ssid));
+                self.status_tag = "PASSPHRASE";
+                return true;
+            }
+            if self.net_state.live {
+                let ssid = wifi.ssid.clone();
+                self.spawn_async_network(&format!("Connecting to {ssid}..."), move || {
+                    let msg = match connect_wifi_network(&ssid, None) {
+                        Ok(m) => m,
+                        Err(e) => format!("Wi-Fi error: {e}"),
+                    };
+                    let state = query_network_state(false);
+                    (state, Some(msg), "LIVE HARDWARE")
+                });
+            } else {
+                for w in &mut self.net_state.wifi_list {
+                    w.active = w.ssid == wifi.ssid;
+                    if w.active {
+                        w.saved = true;
+                    }
+                }
+                self.status_banner = Some(format!("Connected to {} (mock)", wifi.ssid));
+                self.status_tag = "ISOLATED MOCK";
+            }
+            return true;
+        }
+        if let Some(idx_s) = action.strip_prefix("net:disconnect:")
+            && let Ok(idx) = idx_s.parse::<usize>()
+            && let Some(wifi) = self.net_state.wifi_list.get(idx).cloned()
+        {
+            if self.net_state.live {
+                let ssid = wifi.ssid.clone();
+                self.spawn_async_network(&format!("Disconnecting {ssid}..."), move || {
+                    let ok = disconnect_wifi_network(&ssid);
+                    let state = query_network_state(false);
+                    let msg = if ok {
+                        format!("Disconnected from {ssid}")
+                    } else {
+                        format!("Failed to disconnect {ssid}")
+                    };
+                    (state, Some(msg), "LIVE HARDWARE")
+                });
+            } else {
+                if let Some(w) = self.net_state.wifi_list.get_mut(idx) {
+                    w.active = false;
+                }
+                self.status_banner = Some(format!("Disconnected {} (mock)", wifi.ssid));
+                self.status_tag = "ISOLATED MOCK";
+            }
+            return true;
+        }
+        if let Some(idx_s) = action.strip_prefix("net:forget:")
+            && let Ok(idx) = idx_s.parse::<usize>()
+            && let Some(wifi) = self.net_state.wifi_list.get(idx).cloned()
+        {
+            if self.net_state.live {
+                let ssid = wifi.ssid.clone();
+                self.spawn_async_network(&format!("Forgetting {ssid}..."), move || {
+                    let ok = forget_wifi_network(&ssid);
+                    let state = query_network_state(false);
+                    let msg = if ok {
+                        format!("Forgot saved network {ssid}")
+                    } else {
+                        format!("Failed to forget {ssid}")
+                    };
+                    (state, Some(msg), "LIVE HARDWARE")
+                });
+            } else {
+                if let Some(w) = self.net_state.wifi_list.get_mut(idx) {
+                    w.active = false;
+                    w.saved = false;
+                }
+                self.status_banner = Some(format!("Forgot {} (mock)", wifi.ssid));
+                self.status_tag = "ISOLATED MOCK";
+            }
+            return true;
+        }
+        if let Some(idx_s) = action.strip_prefix("net:vpn:")
+            && let Ok(idx) = idx_s.parse::<usize>()
+            && let Some(vpn) = self.net_state.vpns.get(idx).cloned()
+        {
+            let activate = !vpn.active;
+            if self.net_state.live {
+                let name = vpn.name.clone();
+                self.spawn_async_network(
+                    &format!("{} VPN {name}...", if activate { "Starting" } else { "Stopping" }),
+                    move || {
+                        let ok = toggle_vpn_connection(&name, activate);
+                        let state = query_network_state(false);
+                        let msg = if ok {
+                            format!(
+                                "VPN {name} {}",
+                                if activate { "connected" } else { "disconnected" }
+                            )
+                        } else {
+                            format!("Failed to toggle VPN {name}")
+                        };
+                        (state, Some(msg), "LIVE HARDWARE")
+                    },
+                );
+            } else {
+                if let Some(v) = self.net_state.vpns.get_mut(idx) {
+                    v.active = activate;
+                }
+                self.status_banner = Some(format!(
+                    "VPN {} {} (mock)",
+                    vpn.name,
+                    if activate { "up" } else { "down" }
+                ));
+                self.status_tag = "ISOLATED MOCK";
+            }
+            return true;
+        }
+
+        // Bluetooth actions (S2 Part 1)
+        if let Some(rest) = action.strip_prefix("bt:dev:")
+            && let Some((verb, idx_s)) = rest.split_once(':')
+            && let Ok(idx) = idx_s.parse::<usize>()
+            && let Some(dev) = self.bt_state.devices.get(idx).cloned()
+        {
+            if self.bt_state.live {
+                let verb_s = verb.to_string();
+                let mac = dev.mac.clone();
+                let name = dev.name.clone();
+                self.spawn_async_bluetooth(&format!("Bluetooth {verb_s} {name}..."), move || {
+                    let ok = if verb_s == "pair" {
+                        let p = bt_device_action(&mac, "pair");
+                        let _ = bt_device_action(&mac, "trust");
+                        let _ = bt_device_action(&mac, "connect");
+                        p
+                    } else {
+                        bt_device_action(&mac, &verb_s)
+                    };
+                    let state = query_bluetooth_state();
+                    let msg = if ok {
+                        format!("Bluetooth {verb_s} succeeded for {name}")
+                    } else {
+                        format!("Bluetooth {verb_s} failed for {name}")
+                    };
+                    (state, Some(msg), "LIVE HARDWARE")
+                });
+            } else {
+                match verb {
+                    "connect" => {
+                        if let Some(d) = self.bt_state.devices.get_mut(idx) {
+                            d.connected = true;
+                            d.paired = true;
+                        }
+                    }
+                    "disconnect" => {
+                        if let Some(d) = self.bt_state.devices.get_mut(idx) {
+                            d.connected = false;
+                        }
+                    }
+                    "pair" => {
+                        if let Some(d) = self.bt_state.devices.get_mut(idx) {
+                            d.paired = true;
+                            d.trusted = true;
+                            d.connected = true;
+                        }
+                    }
+                    "remove" => {
+                        self.bt_state.devices.remove(idx);
+                    }
+                    _ => {}
+                }
+                self.status_banner = Some(format!("Bluetooth {verb} {} (mock)", dev.name));
+                self.status_tag = "ISOLATED MOCK";
+            }
+            return true;
+        }
+        if let Some(idx_s) = action.strip_prefix("bt:codec:")
+            && let Ok(idx) = idx_s.parse::<usize>()
+            && let Some(prof) = self.bt_state.codec_profiles.get(idx).cloned()
+        {
+            if self.bt_state.live {
+                let ok = set_bt_card_profile(&prof.card_name, &prof.profile_id);
+                self.refresh_bluetooth();
+                self.status_banner = Some(if ok {
+                    format!("Switched Bluetooth A2DP codec to {}", prof.label)
+                } else {
+                    format!("Failed to switch Bluetooth codec to {}", prof.label)
+                });
+                self.status_tag = "LIVE HARDWARE";
+            } else {
+                for (i, p) in self.bt_state.codec_profiles.iter_mut().enumerate() {
+                    p.active = i == idx;
+                }
+                self.status_banner = Some(format!("Bluetooth codec set to {} (mock)", prof.label));
+                self.status_tag = "ISOLATED MOCK";
+            }
+            return true;
+        }
+
         // Connectivity / Audio / Input / Power / System toggles
         match action {
             "net:wifi" => {
-                self.wifi_enabled = !self.wifi_enabled;
+                let next = !self.net_state.wifi_enabled;
+                if !next {
+                    self.wifi_pass_ssid = None;
+                    self.wifi_pass_input.clear();
+                }
+                if self.net_state.live {
+                    self.spawn_async_network(
+                        if next { "Enabling Wi-Fi radio & scanning..." } else { "Disabling Wi-Fi radio..." },
+                        move || {
+                            let ok = set_wifi_radio(next);
+                            let state = query_network_state(next);
+                            let msg = if ok {
+                                if next {
+                                    format!("Wi-Fi radio enabled · {} AP(s)", state.wifi_list.len())
+                                } else {
+                                    "Wi-Fi radio disabled".into()
+                                }
+                            } else {
+                                "Failed to toggle Wi-Fi radio".into()
+                            };
+                            (state, Some(msg), "LIVE HARDWARE")
+                        },
+                    );
+                } else {
+                    self.net_state.wifi_enabled = next;
+                    self.status_banner = Some(format!(
+                        "Wi-Fi radio {} (mock)",
+                        if next { "enabled" } else { "disabled" }
+                    ));
+                    self.status_tag = "ISOLATED MOCK";
+                }
                 true
             }
-            "net:tailscale" => {
-                self.tailscale_exit = !self.tailscale_exit;
+            "net:scan" => {
+                let live = self.net_state.live;
+                self.spawn_async_network("Scanning nearby Wi-Fi access points...", move || {
+                    let state = query_network_state(true);
+                    let count = state.wifi_list.len();
+                    let tag = if live { "LIVE HARDWARE" } else { "ISOLATED MOCK" };
+                    (state, Some(format!("Found {count} Wi-Fi network(s)")), tag)
+                });
+                true
+            }
+            "net:pass:cancel" => {
+                self.wifi_pass_ssid = None;
+                self.wifi_pass_input.clear();
+                self.status_banner = Some("Cancelled Wi-Fi passphrase prompt".into());
+                self.status_tag = "NETWORK";
+                true
+            }
+            "net:pass:submit" => {
+                let Some(ssid) = self.wifi_pass_ssid.take() else {
+                    return false;
+                };
+                let pw = std::mem::take(&mut self.wifi_pass_input);
+                if pw.is_empty() {
+                    self.wifi_pass_ssid = Some(ssid);
+                    self.status_banner = Some("Enter a passphrase before connecting".into());
+                    self.status_tag = "PASSPHRASE";
+                    return true;
+                }
+                if self.net_state.live {
+                    self.spawn_async_network(&format!("Authenticating with {ssid}..."), move || {
+                        let msg = match connect_wifi_network(&ssid, Some(&pw)) {
+                            Ok(m) => m,
+                            Err(e) => format!("Wi-Fi auth failed: {e}"),
+                        };
+                        let state = query_network_state(false);
+                        (state, Some(msg), "LIVE HARDWARE")
+                    });
+                } else {
+                    for w in &mut self.net_state.wifi_list {
+                        w.active = w.ssid == ssid;
+                        if w.active {
+                            w.saved = true;
+                        }
+                    }
+                    self.status_banner = Some(format!("Connected to {ssid} (mock)"));
+                    self.status_tag = "ISOLATED MOCK";
+                }
+                true
+            }
+            "bt:power" => {
+                let next = !self.bt_state.powered;
+                if self.bt_state.live {
+                    self.spawn_async_bluetooth(
+                        if next { "Powering on Bluetooth & scanning..." } else { "Powering off Bluetooth..." },
+                        move || {
+                            let ok = set_bt_powered(next);
+                            if ok && next {
+                                thread::sleep(std::time::Duration::from_millis(300));
+                                let _ = bt_scan_burst_secs(4);
+                            }
+                            let state = query_bluetooth_state();
+                            let msg = if ok {
+                                if next {
+                                    format!("Bluetooth powered on · {} device(s)", state.devices.len())
+                                } else {
+                                    "Bluetooth adapter powered off".into()
+                                }
+                            } else {
+                                "Failed to toggle Bluetooth power".into()
+                            };
+                            (state, Some(msg), "LIVE HARDWARE")
+                        },
+                    );
+                } else {
+                    self.bt_state.powered = next;
+                    if !next {
+                        self.bt_state.discoverable = false;
+                    }
+                    self.status_banner = Some(format!(
+                        "Bluetooth {} (mock)",
+                        if next { "on" } else { "off" }
+                    ));
+                    self.status_tag = "ISOLATED MOCK";
+                }
                 true
             }
             "bt:discoverable" => {
-                self.bt_discoverable = !self.bt_discoverable;
+                let next = !self.bt_state.discoverable;
+                if self.bt_state.live {
+                    let ok = set_bt_discoverable(next);
+                    self.refresh_bluetooth();
+                    self.status_banner = Some(if ok {
+                        format!("Bluetooth discoverable {}", if next { "enabled" } else { "disabled" })
+                    } else {
+                        "Failed to toggle Bluetooth discoverable".into()
+                    });
+                    self.status_tag = "LIVE HARDWARE";
+                } else {
+                    self.bt_state.discoverable = next;
+                    self.status_banner = Some(format!(
+                        "Bluetooth discoverable {} (mock)",
+                        if next { "on" } else { "off" }
+                    ));
+                    self.status_tag = "ISOLATED MOCK";
+                }
                 true
             }
-            "bt:codec:LDAC" | "bt:codec:AAC" | "bt:codec:SBC" => {
-                self.bt_codec = action.trim_start_matches("bt:codec:").to_string();
+            "bt:scan" => {
+                let live = self.bt_state.live;
+                self.spawn_async_bluetooth("Scanning Bluetooth devices (5s burst)...", move || {
+                    if live {
+                        let _ = bt_scan_burst_secs(5);
+                    }
+                    let state = query_bluetooth_state();
+                    let count = state.devices.len();
+                    let tag = if live { "LIVE HARDWARE" } else { "ISOLATED MOCK" };
+                    (state, Some(format!("Bluetooth scan complete · {count} device(s)")), tag)
+                });
+                true
+            }
+            "bt:refresh" => {
+                self.refresh_bluetooth();
+                self.status_banner = Some(format!(
+                    "Refreshed Bluetooth state ({} device(s))",
+                    self.bt_state.devices.len()
+                ));
+                self.status_tag = if self.bt_state.live { "LIVE HARDWARE" } else { "ISOLATED MOCK" };
+                true
+            }
+            "audio:refresh" => {
+                self.refresh_audio();
+                self.status_banner = Some(format!(
+                    "Refreshed PipeWire topology ({} out · {} in)",
+                    self.audio_topo.sinks.len(),
+                    self.audio_topo.sources.len()
+                ));
+                self.status_tag = if self.audio_topo.live { "LIVE HARDWARE" } else { "ISOLATED MOCK" };
+                true
+            }
+            "audio:mute" => {
+                self.master_muted = !self.master_muted;
+                if self.audio_topo.live {
+                    sigv_sys::audio::set_audio_muted(self.master_muted);
+                }
+                if let Some(s) = self.audio_topo.sinks.iter_mut().find(|s| s.is_default) {
+                    s.muted = self.master_muted;
+                }
+                self.status_banner = Some(if self.master_muted {
+                    "Muted default output device".into()
+                } else {
+                    "Unmuted default output device".into()
+                });
+                self.status_tag = if self.audio_topo.live { "LIVE HARDWARE" } else { "ISOLATED MOCK" };
+                true
+            }
+            "audio:mic_mute" => {
+                self.mic_muted = !self.mic_muted;
+                if self.audio_topo.live {
+                    sigv_sys::audio::set_mic_muted(self.mic_muted);
+                }
+                if let Some(s) = self.audio_topo.sources.iter_mut().find(|s| s.is_default) {
+                    s.muted = self.mic_muted;
+                }
+                self.status_banner = Some(if self.mic_muted {
+                    "Muted default microphone".into()
+                } else {
+                    "Unmuted default microphone".into()
+                });
+                self.status_tag = if self.audio_topo.live { "LIVE HARDWARE" } else { "ISOLATED MOCK" };
                 true
             }
             "audio:noise" => {
@@ -877,10 +1628,31 @@ impl XdgWindowApp for SettingsApp {
     }
 
     fn on_external_message(&mut self, msg: String, _now: Instant) -> bool {
+        if msg == "__async_inbox" {
+            return self.drain_async_inbox();
+        }
         if let Some(domain) = DomainId::parse(&msg) {
             self.domain = domain;
+            self.canvas_scroll = 0.0;
             self.search_focused = false;
-            self.status_banner = Some(format!("Opened {} via control center", domain.meta().name));
+            self.wifi_pass_ssid = None;
+            self.wifi_pass_input.clear();
+            match domain {
+                DomainId::Audio => self.refresh_audio(),
+                DomainId::Network => {
+                    self.refresh_network(false);
+                    self.maybe_auto_scan_domain(domain);
+                }
+                DomainId::Bluetooth => {
+                    self.refresh_bluetooth();
+                    self.maybe_auto_scan_domain(domain);
+                }
+                _ => {}
+            }
+            if !self.net_scanning && !self.bt_scan_busy {
+                self.status_banner = Some(format!("Opened {} via control center", domain.meta().name));
+                self.status_tag = "DEEP LINK";
+            }
             return true;
         }
         false
@@ -905,7 +1677,26 @@ impl XdgWindowApp for SettingsApp {
                 let val = (f * 100.0).round() as u32;
                 if self.master_vol_pct != val {
                     self.master_vol_pct = val;
-                    sigv_sys::audio::set_audio_volume_pct(val);
+                    if self.audio_topo.live {
+                        sigv_sys::audio::set_audio_volume_pct(val);
+                    }
+                    if let Some(s) = self.audio_topo.sinks.iter_mut().find(|s| s.is_default) {
+                        s.volume_pct = val;
+                    }
+                    return true;
+                }
+                false
+            }
+            "fader:mic_vol" => {
+                let val = (f * 100.0).round() as u32;
+                if self.mic_vol_pct != val {
+                    self.mic_vol_pct = val;
+                    if self.audio_topo.live {
+                        sigv_sys::audio::set_mic_volume_pct(val);
+                    }
+                    if let Some(s) = self.audio_topo.sources.iter_mut().find(|s| s.is_default) {
+                        s.volume_pct = val;
+                    }
                     return true;
                 }
                 false
@@ -934,7 +1725,7 @@ impl XdgWindowApp for SettingsApp {
 
     fn on_scroll(&mut self, _target: Option<WidgetId>, delta_y: f64, _now: Instant) -> bool {
         let step = if delta_y > 0.0 { 44.0 } else { -44.0 };
-        let next = (self.canvas_scroll + step).clamp(0.0, 680.0);
+        let next = (self.canvas_scroll + step).clamp(0.0, 1100.0);
         if (next - self.canvas_scroll).abs() > 0.5 {
             self.canvas_scroll = next;
             true
@@ -953,6 +1744,11 @@ impl XdgWindowApp for SettingsApp {
             return true;
         }
         if event.keysym == Keysym::Escape {
+            if self.wifi_pass_ssid.is_some() {
+                self.wifi_pass_ssid = None;
+                self.wifi_pass_input.clear();
+                return true;
+            }
             if self.search_focused || !self.search_query.is_empty() {
                 self.search_query.clear();
                 self.search_focused = false;
@@ -964,6 +1760,30 @@ impl XdgWindowApp for SettingsApp {
             }
             return false;
         }
+        if self.wifi_pass_ssid.is_some() {
+            match event.keysym {
+                Keysym::BackSpace => {
+                    self.wifi_pass_input.pop();
+                    return true;
+                }
+                Keysym::Return | Keysym::KP_Enter => {
+                    return self.handle_custom_action("net:pass:submit", now);
+                }
+                _ => {
+                    if !event.ctrl
+                        && !event.alt
+                        && let Some(txt) = event.utf8.as_deref()
+                    {
+                        let clean: String = txt.chars().filter(|c| !c.is_control()).collect();
+                        if !clean.is_empty() && self.wifi_pass_input.chars().count() < 64 {
+                            self.wifi_pass_input.push_str(&clean);
+                            return true;
+                        }
+                    }
+                }
+            }
+            return false;
+        }
         if self.search_focused {
             match event.keysym {
                 Keysym::BackSpace => {
@@ -972,8 +1792,11 @@ impl XdgWindowApp for SettingsApp {
                 }
                 Keysym::Return | Keysym::KP_Enter => {
                     if let Some(first) = self.filtered_domains().first() {
-                        self.domain = first.id;
+                        let id = first.id;
+                        self.domain = id;
                         self.canvas_scroll = 0.0;
+                        self.ensure_domain_hydrated(id);
+                        self.maybe_auto_scan_domain(id);
                     }
                     self.search_focused = false;
                     return true;
@@ -987,8 +1810,10 @@ impl XdgWindowApp for SettingsApp {
                         if !clean.is_empty() && self.search_query.len() < 32 {
                             self.search_query.push_str(&clean);
                             if let Some(first) = self.filtered_domains().first() {
-                                self.domain = first.id;
+                                let id = first.id;
+                                self.domain = id;
                                 self.canvas_scroll = 0.0;
+                                self.ensure_domain_hydrated(id);
                             }
                             return true;
                         }

@@ -11,9 +11,10 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::Duration;
 
 use futures_lite::StreamExt;
-use zbus::names::InterfaceName;
+use zbus::names::{BusName, InterfaceName};
 use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
 use zbus::{Connection, MatchRule, MessageStream};
 
@@ -66,8 +67,51 @@ pub enum SysCommand {
         menu_path: String,
         menu_item_id: i32,
     },
+    RefreshNetwork,
+    RefreshBluetooth,
     RefreshAll,
 }
+
+#[derive(Debug, Clone, Copy, Default)]
+struct RefreshMask {
+    media: bool,
+    tray: bool,
+    battery: bool,
+    network: bool,
+    bluetooth: bool,
+    power_profile: bool,
+}
+
+impl RefreshMask {
+    const ALL: Self = Self {
+        media: true,
+        tray: true,
+        battery: true,
+        network: true,
+        bluetooth: true,
+        power_profile: true,
+    };
+
+    const fn any(self) -> bool {
+        self.media
+            || self.tray
+            || self.battery
+            || self.network
+            || self.bluetooth
+            || self.power_profile
+    }
+
+    fn merge(&mut self, other: Self) {
+        self.media |= other.media;
+        self.tray |= other.tray;
+        self.battery |= other.battery;
+        self.network |= other.network;
+        self.bluetooth |= other.bluetooth;
+        self.power_profile |= other.power_profile;
+    }
+}
+
+const DBUS_METHOD_TIMEOUT: Duration = Duration::from_millis(1800);
 
 /// Handle to the background event-driven D-Bus state synchronizer.
 pub struct SystemBusClient {
@@ -144,7 +188,10 @@ async fn run_bus_loop(
     cmd_rx: async_channel::Receiver<SysCommand>,
     on_change: Arc<dyn Fn() + Send + Sync>,
 ) {
-    let Ok(private_session) = Connection::session().await else {
+    let Ok(private_session) = (match zbus::connection::Builder::session() {
+        Ok(b) => b.method_timeout(DBUS_METHOD_TIMEOUT).build().await,
+        Err(err) => Err(err),
+    }) else {
         eprintln!("[sigv-sys] session D-Bus unavailable; system telemetry idle");
         return;
     };
@@ -156,7 +203,7 @@ async fn run_bus_loop(
         && let Some(addr) = policy.host_session_bus.as_deref()
     {
         match zbus::connection::Builder::address(addr) {
-            Ok(b) => match b.build().await {
+            Ok(b) => match b.method_timeout(DBUS_METHOD_TIMEOUT).build().await {
                 Ok(c) => Some(c),
                 Err(err) => {
                     eprintln!("[sigv-sys] host session bus connect failed ({err}); falling back to private bus");
@@ -173,10 +220,16 @@ async fn run_bus_loop(
     };
 
     let real_system = if policy.needs_real_system_bus() {
-        match Connection::system().await {
-            Ok(c) => Some(c),
+        match zbus::connection::Builder::system() {
+            Ok(b) => match b.method_timeout(DBUS_METHOD_TIMEOUT).build().await {
+                Ok(c) => Some(c),
+                Err(err) => {
+                    eprintln!("[sigv-sys] system D-Bus unavailable ({err}); falling back to private bus");
+                    None
+                }
+            },
             Err(err) => {
-                eprintln!("[sigv-sys] system D-Bus unavailable ({err}); falling back to private bus");
+                eprintln!("[sigv-sys] system D-Bus builder failed ({err}); falling back to private bus");
                 None
             }
         }
@@ -212,7 +265,11 @@ async fn run_bus_loop(
     };
 
     // Initial one-shot hydration of all system services
-    if refresh_all(&routes, &snapshot).await {
+    let init_changed = refresh_masked(&routes, &snapshot, RefreshMask::ALL).await;
+    if let Ok(mut guard) = snapshot.lock() {
+        guard.hydrated = true;
+    }
+    if init_changed {
         on_change();
     }
 
@@ -228,34 +285,28 @@ async fn run_bus_loop(
     };
 
     let mut hw_stream = if let Some(sys) = &routes.real_system {
-        let _ = add_signal_match(sys, "org.freedesktop.DBus.Properties", "PropertiesChanged").await;
+        subscribe_system_signals(sys).await;
         Some(MessageStream::from(sys))
     } else {
         None
     };
 
-    let is_relevant_signal = |msg: &zbus::Message| -> bool {
-        if msg.message_type() != zbus::message::Type::Signal {
-            return false;
-        }
-        let hdr = msg.header();
-        let member = hdr.member().map(|m| m.as_str()).unwrap_or("");
-        matches!(
-            member,
-            "PropertiesChanged"
-                | "Seeked"
-                | "StatusNotifierItemRegistered"
-                | "StatusNotifierItemUnregistered"
-                | "NewIcon"
-                | "NewAttentionIcon"
-                | "NewTitle"
-                | "NewStatus"
-                | "NewToolTip"
-                | "NameOwnerChanged"
-        )
-    };
-
     loop {
+        // Prioritize user UI commands ahead of any queued D-Bus signal burst so toggle clicks
+        // are never starved by rapid NetworkManager/BlueZ/tray signal floods.
+        while let Ok(cmd) = cmd_rx.try_recv() {
+            let (direct_changed, mask) =
+                handle_command(&routes, &snapshot, &cmd_tx, cmd).await;
+            let refreshed = if mask.any() {
+                refresh_masked(&routes, &snapshot, mask).await
+            } else {
+                false
+            };
+            if direct_changed || refreshed {
+                on_change();
+            }
+        }
+
         enum Wake {
             Cmd(SysCommand),
             Signal(zbus::Message),
@@ -305,46 +356,162 @@ async fn run_bus_loop(
         match wake {
             Wake::Closed => break,
             Wake::Cmd(cmd) => {
-                let menu_updated = handle_command(&routes, &snapshot, cmd).await;
-                if menu_updated || refresh_all(&routes, &snapshot).await {
+                let (direct_changed, mask) =
+                    handle_command(&routes, &snapshot, &cmd_tx, cmd).await;
+                let refreshed = if mask.any() {
+                    refresh_masked(&routes, &snapshot, mask).await
+                } else {
+                    false
+                };
+                if direct_changed || refreshed {
                     on_change();
                 }
             }
             Wake::Signal(msg) => {
-                // CRITICAL: Ignore MethodReturn replies produced by our own refresh_all() queries
-                // to prevent an infinite D-Bus self-wakeup storm!
+                // CRITICAL: Ignore MethodReturn replies produced by our own queries to prevent
+                // self-wakeup storms, and only refresh the exact domain(s) matching the signal.
                 if let Some(store) = &routes.local_sni_watcher {
                     maybe_prune_from_signal(store, &msg);
                 }
-                let mut should_refresh = is_relevant_signal(&msg);
+                let mut mask = classify_signal_mask(&msg);
                 while let Some(Some(Ok(queued))) =
                     futures_lite::future::poll_once(sess_stream.next()).await
                 {
                     if let Some(store) = &routes.local_sni_watcher {
                         maybe_prune_from_signal(store, &queued);
                     }
-                    should_refresh |= is_relevant_signal(&queued);
+                    mask.merge(classify_signal_mask(&queued));
                 }
                 if let Some(s) = &mut host_sess_stream {
                     while let Some(Some(Ok(queued))) =
                         futures_lite::future::poll_once(s.next()).await
                     {
-                        should_refresh |= is_relevant_signal(&queued);
+                        mask.merge(classify_signal_mask(&queued));
                     }
                 }
                 if let Some(s) = &mut hw_stream {
                     while let Some(Some(Ok(queued))) =
                         futures_lite::future::poll_once(s.next()).await
                     {
-                        should_refresh |= is_relevant_signal(&queued);
+                        mask.merge(classify_signal_mask(&queued));
                     }
                 }
-                if should_refresh && refresh_all(&routes, &snapshot).await {
+                if mask.any() && refresh_masked(&routes, &snapshot, mask).await {
                     on_change();
                 }
             }
         }
     }
+}
+
+fn classify_signal_mask(msg: &zbus::Message) -> RefreshMask {
+    if msg.message_type() != zbus::message::Type::Signal {
+        return RefreshMask::default();
+    }
+    let hdr = msg.header();
+    let member = hdr.member().map(|m| m.as_str()).unwrap_or("");
+    let path = hdr.path().map(|p| p.as_str()).unwrap_or("");
+    let mut mask = RefreshMask::default();
+
+    match member {
+        "Seeked" => mask.media = true,
+        "StatusNotifierItemRegistered"
+        | "StatusNotifierItemUnregistered"
+        | "NewIcon"
+        | "NewAttentionIcon"
+        | "NewTitle"
+        | "NewStatus"
+        | "NewToolTip" => mask.tray = true,
+        "StateChanged" => {
+            if path.starts_with("/org/freedesktop/NetworkManager") {
+                mask.network = true;
+            }
+        }
+        "PropertiesChanged" => {
+            if path.starts_with("/org/freedesktop/NetworkManager") {
+                mask.network = true;
+            } else if path.starts_with("/org/bluez") {
+                mask.bluetooth = true;
+            } else if path.starts_with("/org/freedesktop/UPower/PowerProfiles")
+                || path.starts_with("/net/hadess/PowerProfiles")
+            {
+                mask.power_profile = true;
+            } else if path.starts_with("/org/freedesktop/UPower") {
+                mask.battery = true;
+            } else if path.starts_with("/org/mpris/MediaPlayer2") {
+                mask.media = true;
+            } else if path.contains("StatusNotifier") || path.starts_with("/org/ayatana") {
+                mask.tray = true;
+            }
+        }
+        "NameOwnerChanged" => {
+            if let Ok((name, _, _)) = msg.body().deserialize::<(String, String, String)>() {
+                if name.starts_with("org.mpris.MediaPlayer2.") {
+                    mask.media = true;
+                } else if name.contains("StatusNotifier") || name.starts_with(':') {
+                    mask.tray = true;
+                }
+            }
+        }
+        _ => {}
+    }
+    mask
+}
+
+async fn subscribe_system_signals(conn: &Connection) {
+    for (sender, iface, member) in [
+        (
+            "org.freedesktop.NetworkManager",
+            "org.freedesktop.DBus.Properties",
+            "PropertiesChanged",
+        ),
+        (
+            "org.freedesktop.NetworkManager",
+            "org.freedesktop.NetworkManager",
+            "StateChanged",
+        ),
+        (
+            "org.bluez",
+            "org.freedesktop.DBus.Properties",
+            "PropertiesChanged",
+        ),
+        (
+            "org.freedesktop.UPower",
+            "org.freedesktop.DBus.Properties",
+            "PropertiesChanged",
+        ),
+        (
+            "org.freedesktop.UPower.PowerProfiles",
+            "org.freedesktop.DBus.Properties",
+            "PropertiesChanged",
+        ),
+        (
+            "net.hadess.PowerProfiles",
+            "org.freedesktop.DBus.Properties",
+            "PropertiesChanged",
+        ),
+    ] {
+        let _ = add_sender_signal_match(conn, sender, iface, member).await;
+    }
+}
+
+async fn add_sender_signal_match(
+    conn: &Connection,
+    sender: &str,
+    iface: &str,
+    member: &str,
+) -> zbus::Result<()> {
+    let sender_name = BusName::try_from(sender)?;
+    let iface_name = InterfaceName::try_from(iface)?;
+    let rule = MatchRule::builder()
+        .msg_type(zbus::message::Type::Signal)
+        .sender(sender_name)?
+        .interface(iface_name)?
+        .member(member)?
+        .build();
+    let proxy = zbus::fdo::DBusProxy::new(conn).await?;
+    proxy.add_match_rule(rule).await?;
+    Ok(())
 }
 
 fn maybe_prune_from_signal(store: &Arc<Mutex<Vec<String>>>, msg: &zbus::Message) {
@@ -391,11 +558,63 @@ async fn add_signal_match(conn: &Connection, iface: &str, member: &str) -> zbus:
     Ok(())
 }
 
+fn schedule_delayed_cmd(
+    cmd_tx: &async_channel::Sender<SysCommand>,
+    delay_ms: u64,
+    cmd: SysCommand,
+) {
+    let tx = cmd_tx.clone();
+    let _ = thread::Builder::new()
+        .name("sigv-dbus-reconcile".into())
+        .spawn(move || {
+            thread::sleep(Duration::from_millis(delay_ms));
+            let _ = tx.try_send(cmd);
+        });
+}
+
+async fn find_bluez_adapter_path(bt_bus: &Connection) -> String {
+    if get_prop(
+        bt_bus,
+        "org.bluez",
+        "/org/bluez/hci0",
+        "org.bluez.Adapter1",
+        "Powered",
+    )
+    .await
+    .is_some()
+    {
+        return "/org/bluez/hci0".into();
+    }
+    if let Ok(reply) = bt_bus
+        .call_method(
+            Some("org.bluez"),
+            "/",
+            Some("org.freedesktop.DBus.ObjectManager"),
+            "GetManagedObjects",
+            &(),
+        )
+        .await
+        && let Ok(objects) = reply.body().deserialize::<HashMap<
+            OwnedObjectPath,
+            HashMap<String, HashMap<String, OwnedValue>>,
+        >>()
+    {
+        for (path, ifaces) in objects {
+            if ifaces.contains_key("org.bluez.Adapter1") {
+                return path.as_str().to_string();
+            }
+        }
+    }
+    "/org/bluez/hci0".into()
+}
+
 async fn handle_command(
     routes: &BusRoutes,
     snapshot: &Arc<Mutex<SystemSnapshot>>,
+    cmd_tx: &async_channel::Sender<SysCommand>,
     cmd: SysCommand,
-) -> bool {
+) -> (bool, RefreshMask) {
+    let mut mask = RefreshMask::default();
     match cmd {
         SysCommand::MediaPlayPause | SysCommand::MediaNext | SysCommand::MediaPrevious => {
             let media_bus = routes.session_for(LiveDomain::Media);
@@ -414,7 +633,7 @@ async fn handle_command(
                     SysCommand::MediaPlayPause => "PlayPause",
                     SysCommand::MediaNext => "Next",
                     SysCommand::MediaPrevious => "Previous",
-                    _ => return false,
+                    _ => return (false, mask),
                 };
                 let _ = media_bus
                     .call_method(
@@ -426,6 +645,7 @@ async fn handle_command(
                     )
                     .await;
             }
+            mask.media = true;
         }
         SysCommand::MediaSetPosition { position_us } => {
             let media_bus = routes.session_for(LiveDomain::Media);
@@ -475,6 +695,7 @@ async fn handle_command(
                         .await;
                 }
             }
+            mask.media = true;
         }
         SysCommand::MediaSetShuffle(shuffle) => {
             let media_bus = routes.session_for(LiveDomain::Media);
@@ -498,6 +719,7 @@ async fn handle_command(
                     )
                     .await;
             }
+            mask.media = true;
         }
         SysCommand::MediaSetLoopStatus(loop_status) => {
             let media_bus = routes.session_for(LiveDomain::Media);
@@ -521,15 +743,17 @@ async fn handle_command(
                     )
                     .await;
             }
+            mask.media = true;
         }
         SysCommand::MediaSelectPlayer(bus_name) => {
             if let Ok(mut pref) = routes.preferred_player.lock() {
                 *pref = (!bus_name.is_empty()).then_some(bus_name);
             }
+            mask.media = true;
         }
         SysCommand::SetWifiEnabled(enabled) => {
             let net_bus = routes.hw_for(LiveDomain::Net);
-            let _ = net_bus
+            let res = net_bus
                 .call_method(
                     Some("org.freedesktop.NetworkManager"),
                     "/org/freedesktop/NetworkManager",
@@ -542,22 +766,88 @@ async fn handle_command(
                     ),
                 )
                 .await;
+            if let Err(err) = res {
+                eprintln!("[sigv-sys] SetWifiEnabled({enabled}) D-Bus error: {err}");
+                if routes.policy.is_live(LiveDomain::Net) {
+                    let _ = crate::settings_sys::set_wifi_radio(enabled);
+                }
+            }
+            // Optimistically apply the toggle immediately so the Control Center UI flips
+            // instantaneously (clearing stale SSID on Off) and a second click always reverses
+            // polarity even while kernel rfkill/NetworkManager finishes transitioning.
+            if let Ok(mut guard) = snapshot.lock() {
+                guard.network.wifi_enabled = enabled;
+                if !enabled {
+                    if guard.network.primary_type.contains("ethernet") && guard.network.connected {
+                        guard.network.label = "Wired LAN".into();
+                    } else {
+                        guard.network.connected = false;
+                        guard.network.label = "Off".into();
+                    }
+                } else if guard.network.label == "Off" || guard.network.label == "Disconnected" {
+                    guard.network.label = "Connecting…".into();
+                }
+            }
+            if routes.policy.is_live(LiveDomain::Net) {
+                schedule_delayed_cmd(cmd_tx, 500, SysCommand::RefreshNetwork);
+                if enabled {
+                    schedule_delayed_cmd(cmd_tx, 2500, SysCommand::RefreshNetwork);
+                }
+                return (true, mask);
+            }
+            mask.network = true;
+            return (true, mask);
         }
         SysCommand::SetBluetoothPowered(powered) => {
             let bt_bus = routes.hw_for(LiveDomain::Bt);
-            let _ = bt_bus
+            let adapter_path = find_bluez_adapter_path(bt_bus).await;
+            let res = bt_bus
                 .call_method(
                     Some("org.bluez"),
-                    "/org/bluez/hci0",
+                    adapter_path.as_str(),
                     Some("org.freedesktop.DBus.Properties"),
                     "Set",
                     &("org.bluez.Adapter1", "Powered", Value::from(powered)),
                 )
                 .await;
+            if let Err(err) = res {
+                eprintln!("[sigv-sys] SetBluetoothPowered({powered}) D-Bus error: {err}");
+                if routes.policy.is_live(LiveDomain::Bt) {
+                    let _ = crate::settings_sys::set_bt_powered(powered);
+                }
+            }
+            if let Ok(mut guard) = snapshot.lock() {
+                guard.bluetooth.powered = powered;
+                if !powered {
+                    guard.bluetooth.connected_devices.clear();
+                }
+                guard.bluetooth.alias = if !powered {
+                    "Off".into()
+                } else if guard.bluetooth.connected_devices.len() > 1 {
+                    format!(
+                        "{} +{}",
+                        guard.bluetooth.connected_devices[0],
+                        guard.bluetooth.connected_devices.len() - 1
+                    )
+                } else if let Some(first) = guard.bluetooth.connected_devices.first() {
+                    first.clone()
+                } else {
+                    "Ready".into()
+                };
+            }
+            if routes.policy.is_live(LiveDomain::Bt) {
+                schedule_delayed_cmd(cmd_tx, 600, SysCommand::RefreshBluetooth);
+                if powered {
+                    schedule_delayed_cmd(cmd_tx, 2200, SysCommand::RefreshBluetooth);
+                }
+                return (true, mask);
+            }
+            mask.bluetooth = true;
+            return (true, mask);
         }
         SysCommand::SetBacklightPct(pct) => {
             if !routes.policy.is_live(LiveDomain::Backlight) {
-                return false;
+                return (false, mask);
             }
             let clamped = pct.clamp(5, 100);
             let mut applied = false;
@@ -624,7 +914,7 @@ async fn handle_command(
                 && guard.power_profile != profile
             {
                 guard.power_profile = profile;
-                return true;
+                return (true, mask);
             }
         }
         SysCommand::SystemPower(action) => {
@@ -633,7 +923,7 @@ async fn handle_command(
                 || std::env::var_os("SIGV_ISOLATED").is_some()
             {
                 eprintln!("[sigv-sys] blocked {action:?} in isolated session");
-                return false;
+                return (false, mask);
             }
             let method = match action {
                 SystemPowerAction::Reboot => "Reboot",
@@ -666,6 +956,7 @@ async fn handle_command(
                 false,
             )
             .await;
+            mask.tray = true;
         }
         SysCommand::TraySecondaryActivate {
             service,
@@ -682,6 +973,7 @@ async fn handle_command(
                 true,
             )
             .await;
+            mask.tray = true;
         }
         SysCommand::TrayMenuFetch {
             item_id,
@@ -706,7 +998,7 @@ async fn handle_command(
                     revision: next_rev,
                 });
             }
-            return true;
+            return (true, mask);
         }
         SysCommand::TrayMenuEvent {
             service,
@@ -720,41 +1012,75 @@ async fn handle_command(
                 menu_item_id,
             )
             .await;
+            mask.tray = true;
         }
-        SysCommand::RefreshAll => {}
+        SysCommand::RefreshNetwork => {
+            mask.network = true;
+        }
+        SysCommand::RefreshBluetooth => {
+            mask.bluetooth = true;
+        }
+        SysCommand::RefreshAll => {
+            mask = RefreshMask::ALL;
+        }
     }
-    false
+    (false, mask)
 }
 
-async fn refresh_all(
+async fn refresh_masked(
     routes: &BusRoutes,
     snapshot: &Arc<Mutex<SystemSnapshot>>,
+    mask: RefreshMask,
 ) -> bool {
-    let preferred = routes
-        .preferred_player
-        .lock()
-        .ok()
-        .and_then(|g| g.clone());
-    let prev_media = snapshot.lock().ok().map(|g| g.media.clone());
-    let media = read_mpris(
-        routes.session_for(LiveDomain::Media),
-        preferred.as_deref(),
-        prev_media.as_ref(),
-    )
-    .await;
-    let tray = read_all_sni_items(
-        routes.session_for(LiveDomain::Tray),
-        routes.local_sni_watcher.as_ref(),
-    )
-    .await;
-    let battery = read_upower(routes.hw_for(LiveDomain::Power)).await;
-    let network = read_network_manager(routes.hw_for(LiveDomain::Net)).await;
-    let bluetooth = read_bluez(routes.hw_for(LiveDomain::Bt)).await;
-    let power_profile = read_power_profile(
-        routes.hw_for(LiveDomain::Power),
-        routes.policy.is_live(LiveDomain::Power),
-    )
-    .await;
+    let media = if mask.media {
+        let preferred = routes
+            .preferred_player
+            .lock()
+            .ok()
+            .and_then(|g| g.clone());
+        let prev_media = snapshot.lock().ok().map(|g| g.media.clone());
+        read_mpris(
+            routes.session_for(LiveDomain::Media),
+            preferred.as_deref(),
+            prev_media.as_ref(),
+        )
+        .await
+    } else {
+        None
+    };
+    let tray = if mask.tray {
+        read_all_sni_items(
+            routes.session_for(LiveDomain::Tray),
+            routes.local_sni_watcher.as_ref(),
+        )
+        .await
+    } else {
+        None
+    };
+    let battery = if mask.battery {
+        read_upower(routes.hw_for(LiveDomain::Power)).await
+    } else {
+        None
+    };
+    let network = if mask.network {
+        read_network_manager(routes.hw_for(LiveDomain::Net)).await
+    } else {
+        None
+    };
+    let bluetooth = if mask.bluetooth {
+        read_bluez(routes.hw_for(LiveDomain::Bt)).await
+    } else {
+        None
+    };
+    let power_profile = if mask.power_profile {
+        read_power_profile(
+            routes.hw_for(LiveDomain::Power),
+            routes.policy.is_live(LiveDomain::Power),
+        )
+        .await
+    } else {
+        None
+    };
 
     if let Ok(mut guard) = snapshot.lock() {
         let mut next = guard.clone();
@@ -1049,23 +1375,26 @@ async fn read_network_manager(hw_bus: &Connection) -> Option<NetworkSnapshot> {
     };
 
     let connected = state >= 50;
-    let label = if let Some(id) = primary_id {
+    // Never show a stale Wi-Fi SSID when the wireless radio is disabled.
+    let label = if !wifi_enabled {
+        if primary_type.contains("ethernet") && connected {
+            "Wired LAN".into()
+        } else {
+            "Off".into()
+        }
+    } else if let Some(id) = primary_id {
         id
-    } else if !wifi_enabled && !connected {
-        "Off".into()
     } else if primary_type.contains("ethernet") && connected {
         "Wired LAN".into()
     } else if connected {
         "Connected".into()
-    } else if !wifi_enabled {
-        "Off".into()
     } else {
         "Disconnected".into()
     };
 
     Some(NetworkSnapshot {
         wifi_enabled,
-        connected,
+        connected: connected && (wifi_enabled || primary_type.contains("ethernet")),
         primary_type,
         label,
     })
@@ -1073,15 +1402,16 @@ async fn read_network_manager(hw_bus: &Connection) -> Option<NetworkSnapshot> {
 
 async fn read_bluez(hw_bus: &Connection) -> Option<BluetoothSnapshot> {
     let dest = "org.bluez";
-    let path = "/org/bluez/hci0";
+    let path = find_bluez_adapter_path(hw_bus).await;
     let iface = "org.bluez.Adapter1";
 
-    let powered = get_prop(hw_bus, dest, path, iface, "Powered")
+    let powered = get_prop(hw_bus, dest, &path, iface, "Powered")
         .await
         .and_then(|v| bool::try_from(v).ok())?;
 
-    // Check for any actively connected BlueZ device via ObjectManager before falling back to Ready/Alias.
-    let mut connected_alias: Option<String> = None;
+    // Collect ALL actively connected BlueZ devices deterministically (sorted + deduplicated)
+    // so multi-device setups never flap across randomized HashMap iteration order.
+    let mut connected_devices: Vec<String> = Vec::new();
     if powered
         && let Ok(reply) = hw_bus
             .call_method(
@@ -1109,27 +1439,34 @@ async fn read_bluez(hw_bus: &Connection) -> Option<BluetoothSnapshot> {
                     .and_then(|v| String::try_from(v).ok())
                     .map(|s| s.trim().to_string())
                     .filter(|s| !s.is_empty());
-                if name.is_some() {
-                    connected_alias = name;
-                    break;
+                if let Some(n) = name {
+                    connected_devices.push(n);
                 }
             }
         }
     }
+    connected_devices.sort();
+    connected_devices.dedup();
 
     let alias = if !powered {
         "Off".into()
-    } else if let Some(dev_name) = connected_alias {
-        dev_name
+    } else if connected_devices.len() > 1 {
+        format!("{} +{}", connected_devices[0], connected_devices.len() - 1)
+    } else if let Some(dev_name) = connected_devices.first() {
+        dev_name.clone()
     } else {
-        get_prop(hw_bus, dest, path, iface, "Alias")
+        get_prop(hw_bus, dest, &path, iface, "Alias")
             .await
             .and_then(|v| String::try_from(v).ok())
             .filter(|s| !s.is_empty() && s != "BlueZ")
             .unwrap_or_else(|| "Ready".into())
     };
 
-    Some(BluetoothSnapshot { powered, alias })
+    Some(BluetoothSnapshot {
+        powered,
+        alias,
+        connected_devices: if powered { connected_devices } else { Vec::new() },
+    })
 }
 
 async fn read_power_profile(hw_bus: &Connection, is_live: bool) -> Option<PowerProfile> {
