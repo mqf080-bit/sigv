@@ -136,7 +136,7 @@ def main() -> int:
             "RegisteredStatusNotifierItems",
         )
         assert "clash-verge" in tray, f"expected clash-verge in tray: {tray}"
-        print("[PASS] 1/7 Private D-Bus mock cluster + sigv-dev.py scenario injection")
+        print("[PASS] 1/8 Private D-Bus mock cluster + sigv-dev.py scenario injection")
 
         # 3. Boot sigv-daemon in headless + --mock-niri mode
         daemon_proc = subprocess.Popen(
@@ -284,7 +284,7 @@ def main() -> int:
             assert chroma_json["schema"] == "sigv.chroma-tokens/v1.0"
             assert chroma_json["wcag_contrast"]["text"] >= 12.0
 
-        print("[PASS] 2/7 sigv-daemon headless + sigv CLI IPC + M1/M3/M4 checks")
+        print("[PASS] 2/8 sigv-daemon headless + sigv CLI IPC + M1/M3/M4 checks")
 
         # 4. Verify auto-supervised official helpers (weather_openmeteo.py + agenda_local.py)
         assert wait_for(
@@ -302,7 +302,7 @@ def main() -> int:
             lambda: len(json.loads(agenda_file.read_text(encoding="utf-8"))) == len(initial_events) + 1,
             timeout=4.0,
         ), "agenda-local did not persist add_quick action"
-        print("[PASS] 3/7 Auto-supervised official helpers (weather + agenda) & interactive action")
+        print("[PASS] 3/8 Auto-supervised official helpers (weather + agenda) & interactive action")
 
         # 5. Verify standalone sigv-widget-* runtime + occlusion sleep guard
         lyrics_trace = dev_root / "logs" / "lyrics_widget.trace.jsonl"
@@ -351,7 +351,7 @@ def main() -> int:
             and '"sleeping":true' in trace_path.read_text(encoding="utf-8")
         ), "helper did not observe visibility-sleep event"
         run_cli(sigv_bin, rt_dir, "toggle", "widget:lyrics")
-        print("[PASS] 4/7 Standalone sigv-widget-* surface, actions & occlusion sleep guard")
+        print("[PASS] 4/8 Standalone sigv-widget-* surface, actions & occlusion sleep guard")
 
         # 6. Zero-Idle rest assertion + clean shutdown of main daemon & supervised helpers
         time.sleep(0.25)
@@ -367,7 +367,7 @@ def main() -> int:
         assert helper_proc.wait(timeout=3.0) == 0, "ping-widget did not exit on daemon shutdown"
         assert lyrics_proc.wait(timeout=3.0) == 0, "lyrics-widget did not exit on daemon shutdown"
         assert not cli_sock.exists() and not widgets_sock.exists(), "stale sockets left behind"
-        print("[PASS] 5/7 Zero-Idle assertion (frames=0, wakeups=0) & clean socket teardown")
+        print("[PASS] 5/8 Zero-Idle assertion (frames=0, wakeups=0) & clean socket teardown")
 
         # 7. Verify HelperSupervisor crash exponential backoff & circuit breaker alert
         crash_cfg_dir = dev_root / "crash_cfg"
@@ -419,7 +419,7 @@ occluded_auto_sleep = true
         assert "sigv-notify" in crash_metrics["mapped_surfaces"], crash_metrics
         run_cli(sigv_bin, str(crash_rt_dir), "shutdown")
         assert crash_daemon.wait(timeout=4.0) == 0, "crash test daemon non-zero exit"
-        print("[PASS] 6/7 Supervisor crash exponential backoff & circuit breaker notification")
+        print("[PASS] 6/8 Supervisor crash exponential backoff & circuit breaker notification")
 
         # 7. Granular HardwarePolicy isolation guard (hybrid live=[audio,media] keeps net/bt/power/backlight isolated)
         iso_cfg_dir = dev_root / "iso-config"
@@ -454,7 +454,78 @@ occluded_auto_sleep = true
         assert (
             "mode=hybrid live=[audio,media] isolated=[backlight,tray,net,bt,power]" in iso_stderr
         ), f"unexpected hardware policy log:\n{iso_stderr}"
-        print("[PASS] 7/7 Granular HardwarePolicy isolation guard (hybrid allowlist)")
+        print("[PASS] 7/8 Granular HardwarePolicy isolation guard (hybrid allowlist)")
+
+        # 8. S3: Cloud `.ics` read-only subscription (file://) + `SIGV <-> eww` token bridge export
+        s3_cfg_root = dev_root / "s3-xdg"
+        s3_cfg_dir = s3_cfg_root / "sigv"
+        s3_rt_dir = dev_root / "s3-runtime"
+        s3_cfg_dir.mkdir(parents=True, exist_ok=True)
+        s3_rt_dir.mkdir(parents=True, exist_ok=True)
+        today_ymd = time.strftime("%Y%m%d")
+        ics_sample = dev_root / "s3-feed.ics"
+        ics_sample.write_text(
+            "BEGIN:VCALENDAR\r\n"
+            "VERSION:2.0\r\n"
+            "BEGIN:VEVENT\r\n"
+            "UID:s3-harness-01\r\n"
+            f"DTSTART:{today_ymd}T153000\r\n"
+            "RRULE:FREQ=DAILY;COUNT=2\r\n"
+            "SUMMARY:S3 Cloud ICS Verification\r\n"
+            "END:VEVENT\r\n"
+            "END:VCALENDAR\r\n",
+            encoding="utf-8",
+        )
+        (s3_cfg_dir / "widgets.toml").write_text(
+            f'agenda_ics_urls = ["file://{ics_sample}"]\n'
+            "agenda_ics_refresh_mins = 15\n"
+            "eww_bridge_enabled = true\n",
+            encoding="utf-8",
+        )
+        s3_daemon = subprocess.Popen(
+            [
+                daemon_bin,
+                "--headless",
+                "--mock-niri",
+                "--runtime-dir",
+                str(s3_rt_dir),
+                "--config-dir",
+                str(s3_cfg_dir),
+            ],
+            env={
+                **os.environ,
+                "SIGV_ISOLATED": "1",
+                "XDG_CONFIG_HOME": str(s3_cfg_root),
+            },
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        procs.append(s3_daemon)
+        assert wait_for(lambda: (s3_rt_dir / "cli.sock").exists()), "s3 daemon socket missing"
+
+        # Verify atomic `eww` SCSS token export stays isolated inside sandbox XDG dir & tracks polarity
+        eww_tokens_path = s3_cfg_root / "eww" / "sigv-tokens.scss"
+        assert wait_for(lambda: eww_tokens_path.exists(), timeout=4.0), "sigv-tokens.scss not exported"
+        dark_scss = eww_tokens_path.read_text(encoding="utf-8")
+        assert '$sigv-radius: 0px;' in dark_scss and '$sigv-polarity: "dark";' in dark_scss, dark_scss
+        run_cli(sigv_bin, str(s3_rt_dir), "theme", "polarity", "light")
+        assert wait_for(
+            lambda: '$sigv-polarity: "light";' in eww_tokens_path.read_text(encoding="utf-8"),
+            timeout=3.0,
+        ), "sigv-tokens.scss did not update on polarity switch"
+
+        # Verify `agenda-local` helper parses the configured `.ics` feed and writes `ics_cache.json`
+        ics_cache_file = s3_cfg_dir / "ics_cache.json"
+        assert wait_for(
+            lambda: ics_cache_file.exists()
+            and "S3 Cloud ICS Verification" in ics_cache_file.read_text(encoding="utf-8"),
+            timeout=6.0,
+        ), "agenda-local did not sync configured .ics subscription into ics_cache.json"
+
+        run_cli(sigv_bin, str(s3_rt_dir), "shutdown")
+        assert s3_daemon.wait(timeout=4.0) == 0, "s3 daemon non-zero exit"
+        print("[PASS] 8/8 S3 read-only .ics subscription + SIGV <-> eww token bridge")
         return 0
     finally:
         for p in procs:

@@ -804,17 +804,22 @@ fn resolve_widget_palette(
     let accent_tok = accent_override.map_or(tokens, |a| a.0);
     match config.widgets.style {
         WidgetStyle::Wireframe => {
-            let light_wall = wallpaper_mean_y > 0.30;
-            let (ink, ink_sub, ink_muted, border, hair) = if light_wall {
+            let is_light = config.theme.polarity == Polarity::Light;
+            let (bg, ink, ink_sub, ink_muted, border, hair) = if is_light {
+                // Airy translucent light paper backing matching Wireframe lightness while keeping dark ink readable.
+                let alpha = if wallpaper_mean_y > 0.30 { 0.54 } else { 0.62 };
                 (
-                    Rgba8::rgb(0x12, 0x16, 0x1e),
-                    Rgba8::rgb(0x12, 0x16, 0x1e).with_alpha_f32(0.76),
-                    Rgba8::rgb(0x12, 0x16, 0x1e).with_alpha_f32(0.62),
-                    Rgba8::rgb(14, 18, 26).with_alpha_f32(0.22),
+                    tokens.surface_base.with_alpha_f32(alpha),
+                    tokens.text_primary,
+                    tokens.text_secondary,
+                    tokens.text_muted,
+                    Rgba8::rgb(14, 18, 26).with_alpha_f32(0.24),
                     Rgba8::rgb(14, 18, 26).with_alpha_f32(0.18),
                 )
             } else {
+                let alpha = if wallpaper_mean_y > 0.30 { 0.62 } else { 0.46 };
                 (
+                    Rgba8::rgb(8, 11, 16).with_alpha_f32(alpha),
                     Rgba8::rgb(0xf6, 0xf8, 0xfc),
                     Rgba8::rgb(0xf6, 0xf8, 0xfc).with_alpha_f32(0.78),
                     Rgba8::rgb(0xf6, 0xf8, 0xfc).with_alpha_f32(0.66),
@@ -823,7 +828,7 @@ fn resolve_widget_palette(
                 )
             };
             WidgetPalette {
-                bg: V2Metrics::wireframe_widget_backing(wallpaper_mean_y),
+                bg,
                 border,
                 ink,
                 ink_sub,
@@ -1715,5 +1720,70 @@ mod tests {
         assert!(!eve_day && eve_frac > 0.05 && eve_frac < 0.25);
         let (dawn_day, dawn_frac) = diurnal_phase(5 * 60, 7 * 60 + 12, 17 * 60 + 48);
         assert!(!dawn_day && dawn_frac > 0.75 && dawn_frac < 0.95);
+    }
+
+    #[test]
+    fn wireframe_widgets_follow_light_polarity_even_over_dark_wallpaper() {
+        let mut cfg = SigvConfig::default();
+        cfg.theme.polarity = Polarity::Light;
+        cfg.widgets.style = WidgetStyle::Wireframe;
+        let preset = static_preset(ChromaScheme::Obsidian);
+        let light_tok = preset.for_polarity(ChromaPolarity::Light);
+
+        // Even with a dark wallpaper (`wallpaper_mean_y = 0.12`), Light polarity must stay light.
+        let pal = resolve_widget_palette(&cfg, light_tok, 0.12, None);
+        assert!(pal.bg.r > 200 && pal.bg.g > 200 && pal.bg.b > 200, "bg={:?}", pal.bg);
+        assert!(pal.ink.r < 60 && pal.ink.g < 60 && pal.ink.b < 60, "ink={:?}", pal.ink);
+
+        if let Ok(mut renderer) = sigv_render::snapshot::OffscreenRenderer::new() {
+            let mut host = WidgetHostController::default();
+            host.sync_from_config(&cfg, MotionSpec::default(), Instant::now());
+            let mut sys = SystemSnapshot::default();
+            sys.media.title = "Integration and the fundamental theorem".into();
+            sys.media.artist = "3Blue1Brown".into();
+            sys.media.status = PlaybackStatus::Paused;
+            let telem = TelemetrySnapshot::default();
+            let agenda = vec![AgendaEvent {
+                id: "1".into(),
+                date: "2026-12-07".into(),
+                time: "14:00".into(),
+                title: "Architecture Review".into(),
+                accent: "vivid".into(),
+            }];
+            let ctx = WidgetRenderContext {
+                config: &cfg,
+                tokens: light_tok,
+                album_tokens: light_tok,
+                album_art: None,
+                seek_frac: 0.45,
+                sys: &sys,
+                telemetry: &telem,
+                weather: WeatherData::default(),
+                agenda: &agenda,
+                wallpaper_mean_y: 0.12,
+            };
+            let sheet = row()
+                .w(1040.0)
+                .h(320.0)
+                .p(20.0)
+                .gap(20.0)
+                .children([
+                    host.build_element("clock", &ctx, 326.0, 222.0).unwrap(),
+                    host.build_element("agenda", &ctx, 304.0, 218.0).unwrap(),
+                    host.build_element("media", &ctx, 304.0, 276.0).unwrap(),
+                ]);
+            let out = std::path::PathBuf::from("/tmp/sigv-light-wireframe-widgets.png");
+            renderer
+                .render_element_to_png(
+                    sheet,
+                    1040,
+                    320,
+                    1.25,
+                    Rgba8::rgb(26, 32, 48),
+                    sigv_render::layout::SceneInteraction::default(),
+                    &out,
+                )
+                .expect("render light wireframe widgets png");
+        }
     }
 }

@@ -577,4 +577,77 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn s3_widgets_ics_and_eww_interactions_and_snapshot() {
+        let dir = temp_config_dir("s3-widgets");
+        let now = Instant::now();
+        let mut app = SettingsApp::load(dir.clone(), Some(DomainId::Widgets), None);
+        app.config.widgets.eww_config_dir = Some(dir.join("eww-test"));
+
+        // Add read-only cloud `.ics` feed and change cadence
+        app.ics_url_input = "webcal://calendar.icloud.com/example.ics".into();
+        assert!(app.on_click(WidgetId::Custom("widget:ics:add".into()), now));
+        assert_eq!(app.config.widgets.agenda_ics_urls.len(), 1);
+        assert!(app.on_click(WidgetId::Custom("widget:ics:cadence:15".into()), now));
+        assert_eq!(app.config.widgets.agenda_ics_refresh_mins, 15);
+
+        // Install `eww` starter template cleanly inside isolated temp dir
+        assert!(app.on_click(WidgetId::Custom("widget:eww:install_starter".into()), now));
+        assert!(dir.join("eww-test/eww.yuck").is_file());
+        assert!(dir.join("eww-test/eww.scss").is_file());
+        assert!(
+            app.config
+                .widgets
+                .eww_managed_windows
+                .contains(&"sigv-eww-status".to_string())
+        );
+
+        let reloaded = SigvConfig::load_from_dir(&dir).expect("reload persisted s3 widgets.toml");
+        assert_eq!(
+            reloaded.widgets.agenda_ics_urls,
+            vec!["webcal://calendar.icloud.com/example.ics".to_string()]
+        );
+        assert_eq!(reloaded.widgets.agenda_ics_refresh_mins, 15);
+        assert!(
+            reloaded
+                .widgets
+                .eww_managed_windows
+                .contains(&"sigv-eww-status".to_string())
+        );
+
+        if let Ok(mut renderer) = OffscreenRenderer::new() {
+            let clear_dark = Rgba8::rgb(12, 13, 15);
+            let out_top = PathBuf::from("/tmp/sigv-s3-widgets-top.png");
+            renderer
+                .render_element_to_png(
+                    app.build(1280.0, 800.0, 1.25, now),
+                    1280,
+                    800,
+                    1.25,
+                    clear_dark,
+                    SceneInteraction::default(),
+                    &out_top,
+                )
+                .expect("render s3 widgets top png");
+            assert!(out_top.exists());
+
+            app.canvas_scroll = 360.0;
+            let out_bot = PathBuf::from("/tmp/sigv-s3-widgets-bottom.png");
+            renderer
+                .render_element_to_png(
+                    app.build(1280.0, 800.0, 1.25, now),
+                    1280,
+                    800,
+                    1.25,
+                    clear_dark,
+                    SceneInteraction::default(),
+                    &out_bot,
+                )
+                .expect("render s3 widgets bottom png");
+            assert!(out_bot.exists());
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

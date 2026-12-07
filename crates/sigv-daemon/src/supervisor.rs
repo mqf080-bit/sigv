@@ -146,6 +146,7 @@ impl HelperSupervisor {
             let weather_city = cfg.weather_city.clone();
             let weather_lat = cfg.weather_lat;
             let weather_lon = cfg.weather_lon;
+            let agenda_ics_urls = cfg.agenda_ics_urls.join("\n");
 
             if let Ok(handle) = thread::Builder::new()
                 .name(format!("sigv-sup-{}", spec.id))
@@ -163,6 +164,7 @@ impl HelperSupervisor {
                             .env("SIGV_WEATHER_CITY", &weather_city)
                             .env("SIGV_WEATHER_LAT", format!("{weather_lat:.4}"))
                             .env("SIGV_WEATHER_LON", format!("{weather_lon:.4}"))
+                            .env("SIGV_AGENDA_ICS_URLS", &agenda_ics_urls)
                             .stdin(Stdio::null())
                             .stdout(Stdio::null())
                             .stderr(Stdio::inherit());

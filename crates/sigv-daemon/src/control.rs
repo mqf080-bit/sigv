@@ -602,6 +602,10 @@ impl ControlController {
         let pprof = sys.power_profile;
         let perf_active = pprof != PowerProfile::Balanced;
 
+        let tile_gap = 6.0_f32;
+        let grid_inner_w = (logical_w - 44.0).max(160.0);
+        let unit_w = (grid_inner_w - 3.0 * tile_gap) / 4.0;
+
         let build_tile = |spec: TileSpec, row_h: f32| -> Element {
             let (id, icon_k, svg, title, sub, short_lbl, on, alert) = match spec.kind {
                 TileKind::Wifi => (
@@ -753,10 +757,10 @@ impl ControlController {
                     row().w(5.0).h(5.0)
                 };
 
+                let w_2x1 = unit_w * 2.0 + tile_gap;
                 col()
-                    .grow(2.0)
-                    .basis(0.0)
-                    .min_w(0.0)
+                    .w(w_2x1)
+                    .shrink(0.0)
                     .h(row_h)
                     .p(12.0)
                     .justify_between()
@@ -798,11 +802,10 @@ impl ControlController {
                         ]),
                     ])
             } else {
-                // 1x1 Toggle Tile (stretches vertically if paired on the same row as a 2x1 Hero)
+                // 1x1 Toggle Tile (strictly 1 column wide; stretches vertically only if paired on a 2x1 row)
                 col()
-                    .grow(1.0)
-                    .basis(0.0)
-                    .min_w(0.0)
+                    .w(unit_w)
+                    .shrink(0.0)
                     .h(row_h)
                     .p(8.0)
                     .align_center()

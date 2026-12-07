@@ -264,6 +264,10 @@ fn default_true() -> bool {
     true
 }
 
+fn default_ics_refresh_mins() -> u32 {
+    30
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct StandaloneWidgetConfig {
@@ -323,6 +327,24 @@ pub struct WidgetsConfig {
     pub weather_city: String,
     pub weather_lat: f64,
     pub weather_lon: f64,
+    /// Optional read-only cloud `.ics` subscription URLs (`https://`, `webcal://`, or `file://`).
+    #[serde(default)]
+    pub agenda_ics_urls: Vec<String>,
+    /// Minimum refresh cadence (minutes) for cloud `.ics` feeds when Inbox/Dashboard opens.
+    #[serde(default = "default_ics_refresh_mins")]
+    pub agenda_ics_refresh_mins: u32,
+    /// Automatically export OKLCH palette tokens to `$XDG_CONFIG_HOME/eww/sigv-tokens.scss`.
+    #[serde(default = "default_true")]
+    pub eww_bridge_enabled: bool,
+    /// Optional custom `eww` config directory (defaults to `$XDG_CONFIG_HOME/eww` / `~/.config/eww`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eww_config_dir: Option<PathBuf>,
+    /// Optional list of `eww` window names synced with SIGV occlusion / Dashboard / Lock state.
+    #[serde(default)]
+    pub eww_managed_windows: Vec<String>,
+    /// Propagate occlusion auto-sleep, Dashboard, and Lock state variables to `eww`.
+    #[serde(default = "default_true")]
+    pub eww_sync_occlusion: bool,
     pub panel_slots: Vec<String>,
     pub standalone: Vec<StandaloneWidgetConfig>,
 }
@@ -342,6 +364,12 @@ impl Default for WidgetsConfig {
             weather_city: "Local".into(),
             weather_lat: 52.52,
             weather_lon: 13.405,
+            agenda_ics_urls: Vec::new(),
+            agenda_ics_refresh_mins: default_ics_refresh_mins(),
+            eww_bridge_enabled: true,
+            eww_config_dir: None,
+            eww_managed_windows: Vec::new(),
+            eww_sync_occlusion: true,
             panel_slots: vec!["inbox.weather".into(), "inbox.agenda".into()],
             standalone: Vec::new(),
         }

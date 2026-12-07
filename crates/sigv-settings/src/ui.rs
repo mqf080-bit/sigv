@@ -889,7 +889,7 @@ fn build_surfaces_domain(app: &SettingsApp, v2: &V2Tokens) -> Element {
 }
 
 fn build_widgets_domain(app: &SettingsApp, v2: &V2Tokens) -> Element {
-    col().full_w().children([
+    let native_sec = col().full_w().children([
         section_kicker("01", "CORNER-STAGGERED DESKTOP WIDGETS", Some("WIDGETS.TOML"), v2),
         hairline_row(
             "Surface Treatment",
@@ -933,7 +933,270 @@ fn build_widgets_domain(app: &SettingsApp, v2: &V2Tokens) -> Element {
             switch_0px(app.config.widgets.builtin_media, cid("widget:media"), v2),
             v2,
         ),
-    ])
+    ]);
+
+    // Section 02: Read-Only Cloud Calendar (.ics)
+    let cadence = app.config.widgets.agenda_ics_refresh_mins;
+    let ics_display = if app.ics_url_input.is_empty() {
+        if app.ics_input_focused {
+            "Type or Ctrl+V https:// / webcal:// .ics URL...".to_string()
+        } else {
+            "Click to add iCloud / Google / Nextcloud .ics URL...".to_string()
+        }
+    } else {
+        truncate_chars(&app.ics_url_input, 54)
+    };
+    let ics_input_row = row()
+        .full_w()
+        .py(10.0)
+        .gap(8.0)
+        .align_center()
+        .border_bottom(1.0, v2.hair_soft)
+        .children([
+            row()
+                .grow(1.0)
+                .h(30.0)
+                .px(10.0)
+                .align_center()
+                .bg(v2.surface_base_solid)
+                .border_all(
+                    1.0,
+                    if app.ics_input_focused {
+                        v2.sig_vivid
+                    } else {
+                        v2.border_hairline
+                    },
+                )
+                .id(cid("widget:ics:focus"))
+                .clip()
+                .child(text(
+                    ics_display,
+                    FontRole::Mono,
+                    10.0,
+                    if app.ics_url_input.is_empty() {
+                        v2.text_muted
+                    } else {
+                        v2.text_primary
+                    },
+                )),
+            row()
+                .h(30.0)
+                .px(9.0)
+                .align_center()
+                .bg(v2.surface_base_solid)
+                .hover_bg(v2.elev_sub)
+                .border_all(1.0, v2.border_hairline)
+                .shrink(0.0)
+                .id(cid("widget:ics:paste"))
+                .child(text("PASTE", FontRole::Mono, 9.5, v2.text_secondary).shrink(0.0)),
+            row()
+                .h(30.0)
+                .px(10.0)
+                .align_center()
+                .bg(v2.tint)
+                .hover_bg(v2.sig_vivid)
+                .border_all(1.0, v2.v_48)
+                .shrink(0.0)
+                .id(cid("widget:ics:add"))
+                .child(text("ADD FEED", FontRole::Mono, 9.5, v2.sig_vivid).shrink(0.0)),
+            row()
+                .h(30.0)
+                .px(9.0)
+                .align_center()
+                .bg(v2.surface_base_solid)
+                .hover_bg(v2.elev_sub)
+                .border_all(1.0, v2.border_hairline)
+                .shrink(0.0)
+                .id(cid("widget:ics:sync"))
+                .child(text("SYNC", FontRole::Mono, 9.5, v2.text_secondary).shrink(0.0)),
+        ]);
+
+    let mut ics_sec = col().full_w().children([
+        section_kicker("02", "READ-ONLY CLOUD CALENDAR (.ICS)", Some("ZERO-IDLE CACHE"), v2),
+        ics_input_row,
+        hairline_row(
+            "Refresh Cadence (On Wake Only)",
+            Some("Fetches conditional ETag updates only when Inbox or Dashboard opens."),
+            app.is_key_modified("widgets.toml", "agenda_ics_refresh_mins"),
+            seg_rail(
+                &[
+                    ("15m", cadence == 15, cid("widget:ics:cadence:15")),
+                    ("30m", cadence == 30, cid("widget:ics:cadence:30")),
+                    ("60m", cadence == 60, cid("widget:ics:cadence:60")),
+                ],
+                v2,
+            ),
+            v2,
+        ),
+    ]);
+    if app.config.widgets.agenda_ics_urls.is_empty() {
+        ics_sec = ics_sec.child(
+            row()
+                .full_w()
+                .py(10.0)
+                .border_bottom(1.0, v2.hair_soft)
+                .child(text(
+                    "No cloud .ics subscriptions configured. Agenda uses local agenda.json only.",
+                    FontRole::Mono,
+                    10.0,
+                    v2.text_muted,
+                )),
+        );
+    } else {
+        for (idx, url) in app.config.widgets.agenda_ics_urls.iter().enumerate() {
+            ics_sec = ics_sec.child(
+                row()
+                    .full_w()
+                    .h(42.0)
+                    .align_center()
+                    .gap(10.0)
+                    .border_bottom(1.0, v2.hair_soft)
+                    .children([
+                        square(4.0, v2.sig_secondary),
+                        row().grow(1.0).clip().child(text(
+                            truncate_chars(url, 64),
+                            FontRole::Mono,
+                            10.0,
+                            v2.text_primary,
+                        )),
+                        row()
+                            .h(24.0)
+                            .px(8.0)
+                            .align_center()
+                            .bg(v2.surface_base_solid)
+                            .hover_bg(v2.elev_sub)
+                            .border_all(1.0, v2.border_hairline)
+                            .shrink(0.0)
+                            .id(cid(format!("widget:ics:remove:{idx}")))
+                            .child(text("REMOVE ×", FontRole::Mono, 9.0, v2.sig_vivid).shrink(0.0)),
+                    ]),
+            );
+        }
+    }
+
+    // Section 03: Hybrid SIGV <-> eww Widget Bridge
+    let eww_dir_str = app.resolved_eww_dir().join("sigv-tokens.scss").display().to_string();
+    let eww_badge = if app.eww_installed {
+        "EWW INSTALLED"
+    } else {
+        "EWW NOT IN PATH"
+    };
+    let eww_win_display = if app.eww_win_input.is_empty() {
+        "Add eww window name (e.g. sigv-eww-status)...".to_string()
+    } else {
+        app.eww_win_input.clone()
+    };
+    let mut managed_chips = row().align_center().gap(6.0);
+    if app.config.widgets.eww_managed_windows.is_empty() {
+        managed_chips = managed_chips.child(text(
+            "NONE",
+            FontRole::Mono,
+            9.5,
+            v2.text_muted,
+        ));
+    } else {
+        for win in app.config.widgets.eww_managed_windows.iter().take(4) {
+            managed_chips = managed_chips.child(
+                row()
+                    .h(24.0)
+                    .px(7.0)
+                    .align_center()
+                    .gap(5.0)
+                    .bg(v2.surface_base_solid)
+                    .border_all(1.0, v2.border_hairline)
+                    .hover_bg(v2.elev_sub)
+                    .id(cid(format!("widget:eww:win:remove:{win}")))
+                    .children([
+                        text(win.clone(), FontRole::Mono, 9.5, v2.text_primary),
+                        text("×", FontRole::Mono, 10.0, v2.sig_vivid),
+                    ]),
+            );
+        }
+    }
+
+    let eww_sec = col().full_w().children([
+        section_kicker("03", "HYBRID EWW WIDGET BRIDGE (OPTION A)", Some(eww_badge), v2),
+        hairline_row(
+            "Export OKLCH Tokens (sigv-tokens.scss)",
+            Some(&format!("Auto-synced atomically to {}", truncate_chars(&eww_dir_str, 58))),
+            app.is_key_modified("widgets.toml", "eww_bridge_enabled"),
+            switch_0px(app.config.widgets.eww_bridge_enabled, cid("widget:eww:bridge"), v2),
+            v2,
+        ),
+        hairline_row(
+            "Sync Occlusion, Dashboard & Lock State",
+            Some("Pushes sigv_occluded / sigv_polarity variables and auto-hides managed eww windows."),
+            app.is_key_modified("widgets.toml", "eww_sync_occlusion"),
+            switch_0px(app.config.widgets.eww_sync_occlusion, cid("widget:eww:occlusion"), v2),
+            v2,
+        ),
+        hairline_row(
+            "Managed eww Windows",
+            Some("Windows automatically hidden while Dashboard or Lock Screen is active."),
+            app.is_key_modified("widgets.toml", "eww_managed_windows"),
+            managed_chips,
+            v2,
+        ),
+        row()
+            .full_w()
+            .py(10.0)
+            .gap(8.0)
+            .align_center()
+            .border_bottom(1.0, v2.hair_soft)
+            .children([
+                row()
+                    .grow(1.0)
+                    .h(30.0)
+                    .px(10.0)
+                    .align_center()
+                    .bg(v2.surface_base_solid)
+                    .border_all(
+                        1.0,
+                        if app.eww_win_focused {
+                            v2.sig_vivid
+                        } else {
+                            v2.border_hairline
+                        },
+                    )
+                    .id(cid("widget:eww:win:focus"))
+                    .clip()
+                    .child(text(
+                        eww_win_display,
+                        FontRole::Mono,
+                        10.0,
+                        if app.eww_win_input.is_empty() {
+                            v2.text_muted
+                        } else {
+                            v2.text_primary
+                        },
+                    )),
+                row()
+                    .h(30.0)
+                    .px(10.0)
+                    .align_center()
+                    .bg(v2.surface_base_solid)
+                    .hover_bg(v2.elev_sub)
+                    .border_all(1.0, v2.border_hairline)
+                    .shrink(0.0)
+                    .id(cid("widget:eww:win:add"))
+                    .child(text("ADD WINDOW", FontRole::Mono, 9.5, v2.text_secondary).shrink(0.0)),
+                row()
+                    .h(30.0)
+                    .px(10.0)
+                    .align_center()
+                    .bg(v2.tint)
+                    .hover_bg(v2.sig_vivid)
+                    .border_all(1.0, v2.v_48)
+                    .shrink(0.0)
+                    .id(cid("widget:eww:install_starter"))
+                    .child(text("INSTALL STARTER", FontRole::Mono, 9.5, v2.sig_vivid).shrink(0.0)),
+            ]),
+    ]);
+
+    col()
+        .full_w()
+        .gap(20.0)
+        .children([native_sec, ics_sec, eww_sec])
 }
 
 fn build_motion_domain(app: &SettingsApp, v2: &V2Tokens, now: Instant) -> Element {
@@ -1237,20 +1500,67 @@ fn build_displays_domain(app: &SettingsApp, v2: &V2Tokens) -> Element {
         ));
     }
 
-    rows.push(hairline_row(
-        "Fractional Scale Factor",
-        Some("Applies live via `niri msg output <name> scale` with pixel-snapped hairlines."),
-        false,
+    let scale_controls = col().align_end().gap(6.0).children([
         seg_rail(
             &[
-                ("1.0x", (sel_scale - 1.0).abs() < 0.04, cid("disp:scale:1.0")),
-                ("1.2x", (sel_scale - 1.2).abs() < 0.04, cid("disp:scale:1.2")),
-                ("1.25x", (sel_scale - 1.25).abs() < 0.04, cid("disp:scale:1.25")),
-                ("1.5x", (sel_scale - 1.5).abs() < 0.04, cid("disp:scale:1.5")),
-                ("2.0x", (sel_scale - 2.0).abs() < 0.04, cid("disp:scale:2.0")),
+                ("1.0x", (sel_scale - 1.0).abs() < 0.02, cid("disp:scale:1.0")),
+                ("1.1x", (sel_scale - 1.1).abs() < 0.02, cid("disp:scale:1.1")),
+                ("1.15x", (sel_scale - 1.15).abs() < 0.02, cid("disp:scale:1.15")),
+                ("1.2x", (sel_scale - 1.2).abs() < 0.02, cid("disp:scale:1.2")),
+                ("1.25x", (sel_scale - 1.25).abs() < 0.02, cid("disp:scale:1.25")),
             ],
             v2,
         ),
+        row().align_center().gap(8.0).children([
+            seg_rail(
+                &[
+                    ("1.33x", (sel_scale - 1.33).abs() < 0.02, cid("disp:scale:1.33")),
+                    ("1.5x", (sel_scale - 1.5).abs() < 0.02, cid("disp:scale:1.5")),
+                    ("1.6x", (sel_scale - 1.6).abs() < 0.02, cid("disp:scale:1.6")),
+                    ("1.75x", (sel_scale - 1.75).abs() < 0.02, cid("disp:scale:1.75")),
+                    ("2.0x", (sel_scale - 2.0).abs() < 0.02, cid("disp:scale:2.0")),
+                ],
+                v2,
+            ),
+            row()
+                .align_center()
+                .bg(v2.surface_base_solid)
+                .border_all(1.0, v2.border_hairline)
+                .shrink(0.0)
+                .children([
+                    row()
+                        .h(26.0)
+                        .px(8.0)
+                        .align_center()
+                        .hover_bg(v2.elev_sub)
+                        .border_right(1.0, v2.hair_soft)
+                        .id(cid("disp:scale_step:-0.05"))
+                        .child(text("−", FontRole::Mono, 11.0, v2.text_primary).shrink(0.0)),
+                    row()
+                        .h(26.0)
+                        .px(8.0)
+                        .align_center()
+                        .child(
+                            text(format!("{sel_scale:.2}x"), FontRole::Mono, 10.0, v2.sig_vivid)
+                                .shrink(0.0),
+                        ),
+                    row()
+                        .h(26.0)
+                        .px(8.0)
+                        .align_center()
+                        .hover_bg(v2.elev_sub)
+                        .border_left(1.0, v2.hair_soft)
+                        .id(cid("disp:scale_step:0.05"))
+                        .child(text("+", FontRole::Mono, 11.0, v2.text_primary).shrink(0.0)),
+                ]),
+        ]),
+    ]);
+
+    rows.push(hairline_row(
+        "Fractional Scale Factor",
+        Some("Live Niri scale presets + ±0.05x fine step (0.75x–3.00x)."),
+        false,
+        scale_controls,
         v2,
     ));
 
@@ -3240,4 +3550,14 @@ fn bezier_curve_canvas_interactive(
     .w(size_px)
     .h(size_px)
     .shrink(0.0)
+}
+
+fn truncate_chars(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        s.to_string()
+    } else {
+        let mut out: String = s.chars().take(max.saturating_sub(1)).collect();
+        out.push('…');
+        out
+    }
 }

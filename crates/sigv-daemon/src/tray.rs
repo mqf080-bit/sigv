@@ -230,7 +230,12 @@ fn fnv1a64(bytes: &[u8]) -> u64 {
     hash
 }
 
-fn tray_sync_fingerprint(items: &[TrayItem], target_px: u32) -> u64 {
+fn tray_sync_fingerprint(
+    items: &[TrayItem],
+    target_px: u32,
+    dark_surface: bool,
+    ink_color: Rgba8,
+) -> u64 {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     let mut mix = |bytes: &[u8]| {
         for &b in bytes {
@@ -241,6 +246,7 @@ fn tray_sync_fingerprint(items: &[TrayItem], target_px: u32) -> u64 {
         hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
     };
     mix(&target_px.to_le_bytes());
+    mix(&[u8::from(dark_surface), ink_color.r, ink_color.g, ink_color.b]);
     for item in items {
         mix(item.id.as_bytes());
         mix(item.label.as_bytes());
@@ -260,11 +266,108 @@ fn tray_sync_fingerprint(items: &[TrayItem], target_px: u32) -> u64 {
     hash
 }
 
+/// Adapt monochrome/symbolic tray icons so light glyphs never disappear on Light surfaces
+/// and dark glyphs never disappear on Dark surfaces, while leaving full-color icons untouched.
+pub(crate) fn adapt_monochrome_tray_icon(
+    rgba: &Arc<Vec<u8>>,
+    dark_surface: bool,
+    ink: Rgba8,
+) -> (bool, Arc<Vec<u8>>) {
+    let mut weight_sum = 0.0_f64;
+    let mut chroma_sum = 0.0_f64;
+    let mut luma_sum = 0.0_f64;
+    let mut visible_px = 0_u32;
+    let mut chromatic_px = 0_u32;
+
+    for &[r, g, b, a] in rgba.as_chunks::<4>().0 {
+        if a < 24 {
+            continue;
+        }
+        visible_px += 1;
+        let max_c = r.max(g).max(b);
+        let min_c = r.min(g).min(b);
+        let chroma = f64::from(max_c - min_c);
+        if chroma > 36.0 {
+            chromatic_px += 1;
+        }
+        let af = f64::from(a) / 255.0;
+        let luma = (0.2126 * f64::from(r) + 0.7152 * f64::from(g) + 0.0722 * f64::from(b)) / 255.0;
+        weight_sum += af;
+        chroma_sum += chroma * af;
+        luma_sum += luma * af;
+    }
+
+    if visible_px == 0 || weight_sum <= 0.01 {
+        return (false, Arc::clone(rgba));
+    }
+
+    let mean_chroma = chroma_sum / weight_sum;
+    let chromatic_ratio = f64::from(chromatic_px) / f64::from(visible_px);
+    if mean_chroma > 22.0 || chromatic_ratio >= 0.05 {
+        return (false, Arc::clone(rgba));
+    }
+
+    let mean_luma = luma_sum / weight_sum;
+    let needs_recolor = if dark_surface {
+        mean_luma <= 0.42
+    } else {
+        mean_luma >= 0.58
+    };
+    if !needs_recolor {
+        return (false, Arc::clone(rgba));
+    }
+
+    let mut out = Vec::with_capacity(rgba.len());
+    for &[r, g, b, a] in rgba.as_chunks::<4>().0 {
+        if a == 0 {
+            out.extend_from_slice(&[0, 0, 0, 0]);
+            continue;
+        }
+        let luma = (0.2126 * f32::from(r) + 0.7152 * f32::from(g) + 0.0722 * f32::from(b)) / 255.0;
+        let shade = if dark_surface {
+            (1.0 - luma * 0.45).clamp(0.55, 1.0)
+        } else {
+            (0.55 + luma * 0.45).clamp(0.55, 1.0)
+        };
+        let out_a = ((f32::from(a) * shade).round() as u32).min(255) as u8;
+        out.extend_from_slice(&[ink.r, ink.g, ink.b, out_a]);
+    }
+    (true, Arc::new(out))
+}
+
+fn store_adapted_tray_icon(
+    map: &mut TrayIconMap,
+    item_id: &str,
+    base_key: String,
+    dims: (u32, u32),
+    rgba: Arc<Vec<u8>>,
+    dark_surface: bool,
+    ink_color: Rgba8,
+) {
+    let (adapted, final_rgba) = adapt_monochrome_tray_icon(&rgba, dark_surface, ink_color);
+    let final_key = if adapted {
+        format!(
+            "{base_key}:ink:{:02x}{:02x}{:02x}",
+            ink_color.r, ink_color.g, ink_color.b
+        )
+    } else {
+        base_key
+    };
+    map.insert(item_id.to_string(), (final_key, dims.0, dims.1, final_rgba));
+}
+
 impl TrayController {
-    /// Lazily resolve freedesktop theme icons and SNI `IconPixmap` buffers for all active tray items.
-    pub fn sync_icons(&mut self, items: &[TrayItem], scale: f32) {
+    /// Lazily resolve freedesktop theme icons and SNI `IconPixmap` buffers for all active tray
+    /// items, adapting monochrome icons to preserve contrast on both Dark and Light surfaces.
+    pub fn sync_icons(
+        &mut self,
+        items: &[TrayItem],
+        scale: f32,
+        dark_surface: bool,
+        ink_color: Rgba8,
+    ) {
         let target_px = (18.0 * scale.clamp(1.0, 2.0)).round() as u32;
-        let fp = tray_sync_fingerprint(items, target_px);
+        let fp = tray_sync_fingerprint(items, target_px, dark_surface, ink_color);
         if fp == self.last_sync_fingerprint {
             return;
         }
@@ -280,20 +383,41 @@ impl TrayController {
                     target_px,
                 )
             {
-                self.resolved_icons
-                    .insert(item.id.clone(), (r.key, r.size, r.size, r.rgba));
+                store_adapted_tray_icon(
+                    &mut self.resolved_icons,
+                    &item.id,
+                    r.key,
+                    (r.size, r.size),
+                    r.rgba,
+                    dark_surface,
+                    ink_color,
+                );
                 continue;
             }
             if let Some((w, h, rgba)) = &item.icon_rgba {
                 let hash = fnv1a64(rgba);
                 let key = format!("sni-pix:{}:{w}x{h}:{hash:016x}", item.id);
-                self.resolved_icons
-                    .insert(item.id.clone(), (key, *w, *h, Arc::clone(rgba)));
+                store_adapted_tray_icon(
+                    &mut self.resolved_icons,
+                    &item.id,
+                    key,
+                    (*w, *h),
+                    Arc::clone(rgba),
+                    dark_surface,
+                    ink_color,
+                );
                 continue;
             }
             if let Some(r) = self.icon_cache.resolve(&item.label, target_px) {
-                self.resolved_icons
-                    .insert(item.id.clone(), (r.key, r.size, r.size, r.rgba));
+                store_adapted_tray_icon(
+                    &mut self.resolved_icons,
+                    &item.id,
+                    r.key,
+                    (r.size, r.size),
+                    r.rgba,
+                    dark_surface,
+                    ink_color,
+                );
             }
         }
     }
@@ -986,9 +1110,18 @@ pub fn render_tray_icon(
             .shrink(0.0);
     }
     if let Some((w, h, rgba)) = &item.icon_rgba {
+        let dark_surface = fallback_col.r > 128;
+        let (adapted, final_rgba) = adapt_monochrome_tray_icon(rgba, dark_surface, fallback_col);
         let hash = fnv1a64(rgba);
-        let key = format!("sni-pix:{}:{w}x{h}:{hash:016x}", item.id);
-        return rgba_image(key, *w, *h, Arc::clone(rgba))
+        let key = if adapted {
+            format!(
+                "sni-pix:{}:{w}x{h}:{hash:016x}:ink:{:02x}{:02x}{:02x}",
+                item.id, fallback_col.r, fallback_col.g, fallback_col.b
+            )
+        } else {
+            format!("sni-pix:{}:{w}x{h}:{hash:016x}", item.id)
+        };
+        return rgba_image(key, *w, *h, final_rgba)
             .w(size_px)
             .h(size_px)
             .shrink(0.0);
@@ -1088,7 +1221,7 @@ mod tests {
         let items = vec![item.clone()];
         let motion = MotionSpec::default();
         let now = Instant::now();
-        tray.sync_icons(&items, 1.25);
+        tray.sync_icons(&items, 1.25, true, Rgba8::rgb(246, 248, 252));
         tray.open_context_menu(&item, motion, now);
         assert!(tray.sync_menu(Some(&TrayMenuSnapshot {
             item_id: item.id.clone(),
@@ -1212,6 +1345,97 @@ mod tests {
                     &out,
                 )
                 .expect("render dbusmenu png");
+        }
+    }
+
+    #[test]
+    fn monochrome_tray_icons_adapt_to_light_and_dark_surfaces_while_colorful_icons_stay_intact() {
+        let dark_ink = Rgba8::rgb(0x12, 0x16, 0x1e);
+        let light_ink = Rgba8::rgb(0xf6, 0xf8, 0xfc);
+
+        // 1) Pure white monochrome glyph on Light surface -> recolored to dark ink.
+        let white_mono = Arc::new([255_u8, 255, 255, 255].repeat(16));
+        let (adapted_l, out_l) = adapt_monochrome_tray_icon(&white_mono, false, dark_ink);
+        assert!(adapted_l);
+        assert_eq!(&out_l[0..4], &[0x12, 0x16, 0x1e, 255]);
+        // Same white monochrome glyph on Dark surface -> untouched.
+        let (adapted_d, _) = adapt_monochrome_tray_icon(&white_mono, true, light_ink);
+        assert!(!adapted_d);
+
+        // 2) Pure black monochrome glyph on Dark surface -> recolored to light ink.
+        let black_mono = Arc::new([18_u8, 20, 24, 255].repeat(16));
+        let (adapted_bd, out_bd) = adapt_monochrome_tray_icon(&black_mono, true, light_ink);
+        assert!(adapted_bd);
+        assert_eq!(&out_bd[0..3], &[0xf6, 0xf8, 0xfc]);
+
+        // 3) Colorful icon (e.g. mascot with red & yellow pixels) -> NEVER recolored.
+        let mut colorful = Vec::with_capacity(16 * 4);
+        for i in 0..16 {
+            if i % 3 == 0 {
+                colorful.extend_from_slice(&[235, 42, 38, 255]);
+            } else if i % 3 == 1 {
+                colorful.extend_from_slice(&[245, 200, 30, 255]);
+            } else {
+                colorful.extend_from_slice(&[20, 20, 22, 255]);
+            }
+        }
+        let colorful_arc = Arc::new(colorful);
+        let (adapted_col, out_col) = adapt_monochrome_tray_icon(&colorful_arc, false, dark_ink);
+        assert!(!adapted_col);
+        assert_eq!(out_col.as_slice(), colorful_arc.as_slice());
+
+        // 4) Render Light-mode tray strip PNG with colorful + white-monochrome icons for visual check.
+        let items = vec![
+            TrayItem {
+                id: "colorful-app".into(),
+                app_key: "mascot".into(),
+                service: ":1.1".into(),
+                object_path: "/StatusNotifierItem".into(),
+                label: "Mascot".into(),
+                icon_name: None,
+                icon_theme_path: None,
+                icon_rgba: Some((4, 4, colorful_arc)),
+                menu_path: None,
+                active: true,
+            },
+            TrayItem {
+                id: "mono-bt".into(),
+                app_key: "bluetooth".into(),
+                service: ":1.2".into(),
+                object_path: "/StatusNotifierItem".into(),
+                label: "Bluetooth".into(),
+                icon_name: None,
+                icon_theme_path: None,
+                icon_rgba: Some((4, 4, white_mono)),
+                menu_path: None,
+                active: true,
+            },
+        ];
+        let mut cfg = SigvConfig::default();
+        cfg.theme.polarity = sigv_config::Polarity::Light;
+        cfg.theme.material = Material::Matte;
+        let light_tok = sigv_chroma::static_preset(sigv_chroma::ChromaScheme::Obsidian)
+            .for_polarity(sigv_chroma::ChromaPolarity::Light)
+            .clone();
+        let mut tray = TrayController::default();
+        tray.sync_icons(&items, 1.25, false, light_tok.text_primary);
+        assert!(tray.icon_map().get("mono-bt").unwrap().0.contains(":ink:"));
+        assert!(!tray.icon_map().get("colorful-app").unwrap().0.contains(":ink:"));
+        tray.open(MotionSpec::default(), Instant::now());
+        let el = tray.build_element(&cfg, &light_tok, &items, 200.0, 56.0);
+        if let Ok(mut renderer) = sigv_render::snapshot::OffscreenRenderer::new() {
+            let out = std::path::PathBuf::from("/tmp/sigv-light-tray-icons.png");
+            renderer
+                .render_element_to_png(
+                    el,
+                    200,
+                    56,
+                    1.25,
+                    Rgba8::rgb(225, 230, 238),
+                    sigv_render::layout::SceneInteraction::default(),
+                    &out,
+                )
+                .expect("render light tray icons png");
         }
     }
 }

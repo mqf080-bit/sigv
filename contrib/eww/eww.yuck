@@ -1,0 +1,55 @@
+;; SIGV <-> eww Hybrid Starter Widget (0px Architectural Swiss Card)
+;;
+;; Quick start:
+;;   1. Copy `eww.yuck` and `eww.scss` into `~/.config/eww/` (or click
+;;      "INSTALL STARTER" in `sigv-settings -> Widgets`).
+;;   2. `sigv-daemon` automatically writes `~/.config/eww/sigv-tokens.scss`
+;;      whenever your wallpaper, polarity, or OKLCH scheme changes.
+;;   3. Launch: `eww daemon && eww open sigv-eww-status`
+;;   4. Optional: add `sigv-eww-status` under `eww_managed_windows` in
+;;      `~/.config/sigv/widgets.toml` (or in `sigv-settings -> Widgets`) so
+;;      SIGV automatically syncs occlusion dimming, Dashboard, and Lock state.
+
+;; Live variables updated by `sigv-daemon` via `eww update` (Zero-Idle push)
+(defvar sigv_polarity "dark")
+(defvar sigv_material "blur")
+(defvar sigv_occluded false)
+(defvar sigv_dashboard false)
+(defvar sigv_locked false)
+
+(defpoll sigv_host :interval "60s" "hostname")
+(defpoll sigv_uptime :interval "60s"
+  "awk '{m=int($1/60); h=int(m/60); printf \"%dH %02dM\", h, m%60}' /proc/uptime")
+(defpoll sigv_kernel :interval "3600s" "uname -r | cut -d- -f1")
+
+(defwidget sigv_status_card []
+  (box :class {sigv_occluded ? "sigv-card sigv-occluded" : "sigv-card"}
+       :orientation "v"
+       :space-evenly false
+       :spacing 8
+    (box :class "sigv-header" :orientation "h" :space-evenly false
+      (box :class "sigv-dot")
+      (label :class "sigv-kicker" :text "SIGV // EWW BRIDGE" :halign "start" :hexpand true)
+      (label :class "sigv-tag" :text {sigv_polarity == "light" ? "LIGHT" : "DARK"} :halign "end"))
+    (box :class "sigv-divider")
+    (box :class "sigv-row" :orientation "h" :space-evenly false
+      (label :class "sigv-label" :text "HOST" :halign "start" :hexpand true)
+      (label :class "sigv-value" :text sigv_host :halign "end"))
+    (box :class "sigv-row" :orientation "h" :space-evenly false
+      (label :class "sigv-label" :text "UPTIME" :halign "start" :hexpand true)
+      (label :class "sigv-value sigv-accent" :text sigv_uptime :halign "end"))
+    (box :class "sigv-row" :orientation "h" :space-evenly false
+      (label :class "sigv-label" :text "KERNEL" :halign "start" :hexpand true)
+      (label :class "sigv-value" :text sigv_kernel :halign "end"))))
+
+(defwindow sigv-eww-status
+  :monitor 0
+  :geometry (geometry :x "20px"
+                      :y "56px"
+                      :width "260px"
+                      :height "118px"
+                      :anchor "bottom left")
+  :stacking "bg"
+  :exclusive false
+  :focusable false
+  (sigv_status_card))

@@ -12,12 +12,14 @@ mod art;
 mod bar;
 mod control;
 mod dashboard;
+mod eww_bridge;
 mod inbox;
 mod launcher;
 mod lock;
 mod media;
 mod notify;
 mod osd;
+mod spectrum;
 mod supervisor;
 mod tray;
 mod widgets;
@@ -70,6 +72,7 @@ use sigv_sys::notifications::{
 use crate::bar::W4MotionState;
 use crate::control::ControlController;
 use crate::dashboard::{DashboardContext, DashboardController};
+use crate::eww_bridge::EwwBridge;
 use crate::inbox::InboxController;
 use crate::launcher::{
     LauncherAction, LauncherController, copy_to_wayland_clipboard, spawn_detached_exec,
@@ -153,6 +156,7 @@ struct DaemonState {
     bar_scale: f32,
     inbox: InboxController,
     widgets: WidgetHostController,
+    eww_bridge: EwwBridge,
     supervisor: Option<HelperSupervisor>,
     last_inbox_visible: bool,
     last_ws_occluded: Option<bool>,
@@ -636,6 +640,14 @@ impl DaemonState {
         if ws_changed {
             self.last_ws_occluded = Some(occluded_by_desktop);
         }
+        self.eww_bridge.sync_occlusion(
+            &self.config,
+            &self.config_dir,
+            &self.tokens,
+            occluded_by_desktop,
+            self.dashboard.is_open_or_entering(),
+            self.lock.is_active(),
+        );
         let widget_updates = self.widgets.sync_occlusion(occluded_by_desktop);
         for (hid, visible, occluded) in widget_updates {
             let _ = self.send_helper_message(
@@ -760,9 +772,31 @@ impl DaemonState {
         count
     }
 
+    fn sync_eww_theme(&mut self) {
+        let occluded =
+            self.focused_workspace_has_windows() || self.dashboard.is_open_or_entering();
+        self.eww_bridge.sync_theme(
+            &self.config,
+            &self.config_dir,
+            &self.tokens,
+            occluded,
+            self.dashboard.is_open_or_entering(),
+            self.lock.is_active(),
+        );
+    }
+
     fn sync_theme_and_wallpaper(&mut self) {
         self.tokens = resolve_tokens_cached(&self.config, self.cached_extraction.as_ref());
         self.theme_epoch = self.theme_epoch.wrapping_add(1);
+        let sys_for_tray = self.sys_bus.snapshot();
+        let dark_surface = self.config.theme.polarity == Polarity::Dark;
+        self.tray.sync_icons(
+            &sys_for_tray.tray_items,
+            self.bar_scale,
+            dark_surface,
+            self.tokens.text_primary,
+        );
+        self.sync_eww_theme();
 
         let Some(wall_path) = self.config.theme.wallpaper.clone() else {
             self.ready_wallpaper = None;
@@ -1151,6 +1185,7 @@ fn spawn_wallpaper_worker(
                         guard.tokens =
                             resolve_tokens_cached(&guard.config, guard.cached_extraction.as_ref());
                         guard.theme_epoch = guard.theme_epoch.wrapping_add(1);
+                        guard.sync_eww_theme();
                     }
                     if let Some(rw) = ready_wall {
                         guard.ready_wallpaper = Some(rw);
@@ -1232,7 +1267,9 @@ impl ShellApp for DaemonShellApp {
             if matches!(surface, SurfaceId::Bar | SurfaceId::Tray) {
                 guard.bar_scale = scale;
                 let sys = guard.sys_bus.snapshot();
-                guard.tray.sync_icons(&sys.tray_items, scale);
+                let dark_surface = guard.config.theme.polarity == Polarity::Dark;
+                let ink = guard.tokens.text_primary;
+                guard.tray.sync_icons(&sys.tray_items, scale, dark_surface, ink);
             }
             if matches!(surface, SurfaceId::Bar | SurfaceId::Launcher) {
                 let comp = guard.compositor.snapshot();
@@ -1297,8 +1334,18 @@ impl ShellApp for DaemonShellApp {
             now,
         );
         guard.media.sync_album_art(&sys.media);
+        let want_live_fft = guard.config.controls.fft_enabled
+            && sys.media.status == PlaybackStatus::Playing
+            && (guard.media.is_mapped() || guard.dashboard.is_mapped())
+            && sigv_sys::isolation::HardwarePolicy::from_env()
+                .is_live(sigv_sys::isolation::LiveDomain::Audio);
+        guard.media.sync_live_spectrum(want_live_fft);
         let bar_scale = guard.bar_scale;
-        guard.tray.sync_icons(&sys.tray_items, bar_scale);
+        let dark_surface = guard.config.theme.polarity == Polarity::Dark;
+        let ink = guard.tokens.text_primary;
+        guard
+            .tray
+            .sync_icons(&sys.tray_items, bar_scale, dark_surface, ink);
 
         let mut changed = false;
         changed |= guard.w4_motion.tick(motion, now);
@@ -3103,6 +3150,7 @@ fn main() {
         bar_scale: 1.0,
         inbox: InboxController::default(),
         widgets: WidgetHostController::default(),
+        eww_bridge: EwwBridge::default(),
         supervisor: None,
         last_inbox_visible: false,
         last_ws_occluded: None,
@@ -3167,6 +3215,10 @@ fn main() {
                                 if guard.config == new_cfg {
                                     continue;
                                 }
+                                let ics_changed = guard.config.widgets.agenda_ics_urls
+                                    != new_cfg.widgets.agenda_ics_urls
+                                    || guard.config.widgets.agenda_ics_refresh_mins
+                                        != new_cfg.widgets.agenda_ics_refresh_mins;
                                 guard.config = new_cfg;
                                 let comp = guard.compositor.snapshot();
                                 let pins = guard.config.controls.launcher_pinned_apps.clone();
@@ -3176,7 +3228,26 @@ fn main() {
                                 guard.widgets.sync_from_config(&cfg_clone, motion, Instant::now());
                                 guard.sync_mapped_flags();
                                 guard.sync_theme_and_wallpaper();
+                                guard.sync_helper_visibility();
                                 guard.sync_power_inhibitors();
+                                if ics_changed {
+                                    let agenda_helpers: Vec<String> = guard
+                                        .helpers
+                                        .iter()
+                                        .filter(|(_, h)| h.slot == "inbox.agenda")
+                                        .map(|(id, _)| id.clone())
+                                        .collect();
+                                    for hid in agenda_helpers {
+                                        let _ = guard.send_helper_message(
+                                            &hid,
+                                            &DaemonToHelper::Action {
+                                                id: hid.clone(),
+                                                action: "refresh".into(),
+                                                arg: String::new(),
+                                            },
+                                        );
+                                    }
+                                }
                                 apply_external_wallpaper_if_needed(&guard.config);
                                 guard.notify_ui(WakeSignal::Redraw);
                                 eprintln!("[sigv-daemon] hot-reloaded config ({changed:?})");
@@ -3208,7 +3279,11 @@ fn main() {
         guard.control.sample_telemetry_now(now);
         let init_sys = guard.sys_bus.snapshot();
         let init_scale = guard.bar_scale;
-        guard.tray.sync_icons(&init_sys.tray_items, init_scale);
+        let init_dark = guard.config.theme.polarity == Polarity::Dark;
+        let init_ink = guard.tokens.text_primary;
+        guard
+            .tray
+            .sync_icons(&init_sys.tray_items, init_scale, init_dark, init_ink);
         guard.widgets.sync_from_config(&cfg_clone, motion, now);
         guard.sync_mapped_flags();
         guard.sync_helper_visibility();
@@ -3390,7 +3465,7 @@ mod v2_phase1_snapshots {
         let settled = now + Duration::from_millis(300);
 
         let mut bar_tray = TrayController::default();
-        bar_tray.sync_icons(&sys_play.tray_items, 1.5);
+        bar_tray.sync_icons(&sys_play.tray_items, 1.5, true, Rgba8::rgb(246, 248, 252));
 
         // 1. Floating Bar Showcase (Form A Rail, Form B Tri-Island Pure, Form B Bridge, Form B Idle)
         for (pol, cpol, bg, out_name) in [
@@ -3488,7 +3563,7 @@ mod v2_phase1_snapshots {
         osd.tick(motion, settled);
 
         let mut tray = TrayController::default();
-        tray.sync_icons(&sys_play.tray_items, 1.5);
+        tray.sync_icons(&sys_play.tray_items, 1.5, true, Rgba8::rgb(246, 248, 252));
         tray.open(motion, now);
         tray.tick(motion, settled);
 
@@ -4010,7 +4085,7 @@ mod v2_phase2_snapshots {
         osd.tick(motion, settled);
 
         let mut tray = TrayController::default();
-        tray.sync_icons(&sys.tray_items, 1.25);
+        tray.sync_icons(&sys.tray_items, 1.25, true, Rgba8::rgb(246, 248, 252));
         tray.open(motion, now);
         tray.tick(motion, settled);
 
@@ -4165,7 +4240,7 @@ mod v2_phase2_snapshots {
             cfg_b_br.bar.tri_bridge = true;
             let mut mapped_ctrl = BTreeSet::new();
             mapped_ctrl.insert("sigv-control".to_string());
-            tray.sync_icons(&sys.tray_items, scale);
+            tray.sync_icons(&sys.tray_items, scale, true, Rgba8::rgb(246, 248, 252));
             let bars_sheet = col()
                 .w(bar_w + 32.0)
                 .h(190.0)

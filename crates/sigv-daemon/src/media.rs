@@ -29,6 +29,8 @@ use sigv_render::wayland::{
 use sigv_render::{LogicalRect, PhysicalRect, SurfaceId, snap_hairline_px};
 use sigv_sys::{LoopStatus, MediaSnapshot, PlaybackStatus};
 
+use crate::spectrum::LiveSpectrumCapture;
+
 const MEDIA_W: u32 = 388;
 const COVER_DIM: u32 = MEDIA_W;
 const MEDIA_H: u32 = COVER_DIM + 258;
@@ -87,6 +89,7 @@ pub struct MediaController {
     epoch: Instant,
     cached_cover: Option<CachedCover>,
     last_art_key: (Option<String>, Option<String>),
+    spectrum: LiveSpectrumCapture,
     peaks: [f32; FFT_BANDS],
     last_fft_tick: Instant,
     local_seek_override: Option<f32>,
@@ -106,6 +109,7 @@ impl Default for MediaController {
             epoch: now,
             cached_cover: None,
             last_art_key: (None, None),
+            spectrum: LiveSpectrumCapture::default(),
             peaks: [0.0; FFT_BANDS],
             last_fft_tick: now,
             local_seek_override: None,
@@ -226,6 +230,27 @@ impl MediaController {
         })
     }
 
+    /// Enable or stop real-time PipeWire monitor FFT capture (Zero-Idle when false).
+    pub fn sync_live_spectrum(&mut self, active: bool) {
+        self.spectrum.set_active(active);
+    }
+
+    fn current_fft_bands(&self, media: &MediaSnapshot, now: Instant) -> [f32; FFT_BANDS] {
+        if media.status != PlaybackStatus::Playing {
+            return [0.0; FFT_BANDS];
+        }
+        if self.spectrum.is_active() {
+            return self.spectrum.live_bands().unwrap_or([0.0; FFT_BANDS]);
+        }
+        // Offline / isolated mock fallback when host PipeWire audio domain is blocked.
+        let t = now.saturating_duration_since(self.epoch).as_secs_f32();
+        let mut levels = [0.0_f32; FFT_BANDS];
+        for (i, lvl) in levels.iter_mut().enumerate() {
+            *lvl = sample_band_level(i, t);
+        }
+        levels
+    }
+
     /// Advance shared 32-band gravity peaks while an external FFT host (e.g. `sigv-dashboard`) is playing.
     pub fn advance_shared_fft(&mut self, media: &MediaSnapshot, now: Instant) {
         if media.status == PlaybackStatus::Playing {
@@ -233,9 +258,9 @@ impl MediaController {
                 .saturating_duration_since(self.last_fft_tick)
                 .as_secs_f32()
                 .min(0.1);
-            let t = now.saturating_duration_since(self.epoch).as_secs_f32();
+            let levels = self.current_fft_bands(media, now);
             for (i, peak) in self.peaks.iter_mut().enumerate() {
-                let lvl = sample_band_level(i, t);
+                let lvl = levels[i];
                 if lvl >= *peak {
                     *peak = lvl;
                 } else {
@@ -253,11 +278,7 @@ impl MediaController {
         if media.status != PlaybackStatus::Playing {
             return ([0.0; 32], [0.0; 32]);
         }
-        let t = now.saturating_duration_since(self.epoch).as_secs_f32();
-        let mut levels = [0.0_f32; 32];
-        for (i, lvl) in levels.iter_mut().enumerate() {
-            *lvl = sample_band_level(i, t);
-        }
+        let levels = self.current_fft_bands(media, now);
         let mut peaks = self.peaks;
         for i in 0..32 {
             peaks[i] = peaks[i].max(levels[i]);
@@ -391,9 +412,9 @@ impl MediaController {
                         .saturating_duration_since(self.last_fft_tick)
                         .as_secs_f32()
                         .min(0.1);
-                    let t = now.saturating_duration_since(self.epoch).as_secs_f32();
+                    let levels = self.current_fft_bands(media, now);
                     for (i, peak) in self.peaks.iter_mut().enumerate() {
-                        let lvl = sample_band_level(i, t);
+                        let lvl = levels[i];
                         if lvl >= *peak {
                             *peak = lvl;
                         } else {
@@ -674,9 +695,12 @@ impl MediaController {
             ]);
 
         // 3. Layer 1: Edge-Snapped 100%-Width 32-Band FFT Visualizer + Gravity Peak Caps
-        let playing = media.status == PlaybackStatus::Playing;
-        let t_now = now.saturating_duration_since(self.epoch).as_secs_f32();
-        let peaks = self.peaks;
+        let playing = media.status == PlaybackStatus::Playing && config.controls.fft_enabled;
+        let (levels, peaks) = if playing {
+            self.fft_levels_and_peaks(media, now)
+        } else {
+            ([0.0; FFT_BANDS], [0.0; FFT_BANDS])
+        };
         let bar_fill = tokens.sig_vivid.with_alpha_f32(if dark { 0.34 } else { 0.28 });
         let cap_col = if playing {
             tokens.sig_vivid
@@ -698,7 +722,7 @@ impl MediaController {
                     };
                     let bw = (x1 - x0).max(1);
                     if playing {
-                        let lvl = sample_band_level(i, t_now);
+                        let lvl = levels[i];
                         let bh = ((phys.h as f32) * lvl).round() as i32;
                         if bh > 0 {
                             cmds.push(PaintCmd::SolidQuad {

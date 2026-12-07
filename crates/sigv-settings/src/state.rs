@@ -306,6 +306,13 @@ pub struct SettingsApp {
     default_apps_loaded: bool,
     pub expanded_app_slot: Option<usize>,
 
+    // S3: Read-only cloud `.ics` feeds & Hybrid `eww` bridge inputs
+    pub ics_url_input: String,
+    pub ics_input_focused: bool,
+    pub eww_win_input: String,
+    pub eww_win_focused: bool,
+    pub eww_installed: bool,
+
     // Interactive Motion Cubic-Bezier editor state (S2 Part 2)
     pub motion_edit_exit: bool,
     pub active_bezier_handle: u8,
@@ -386,6 +393,11 @@ impl SettingsApp {
             default_apps: DefaultAppsState::default(),
             default_apps_loaded: false,
             expanded_app_slot: None,
+            ics_url_input: String::new(),
+            ics_input_focused: false,
+            eww_win_input: String::new(),
+            eww_win_focused: false,
+            eww_installed: binary_in_path("eww"),
             motion_edit_exit: false,
             active_bezier_handle: 1,
             motion_preview_started: None,
@@ -780,6 +792,34 @@ impl SettingsApp {
 
     /// Estimated vertical height of the active domain's scrollable canvas (for smooth scroll
     /// clamping and accurate architectural scrollbar thumb sizing).
+    /// Resolve the active `eww` config directory while strictly respecting `SIGV_ISOLATED=1`.
+    pub fn resolved_eww_dir(&self) -> PathBuf {
+        if let Some(custom) = &self.config.widgets.eww_config_dir {
+            return custom.clone();
+        }
+        if std::env::var_os("SIGV_ISOLATED").is_some() {
+            return self
+                .config_dir
+                .parent()
+                .unwrap_or(&self.config_dir)
+                .join("eww");
+        }
+        if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME")
+            && !xdg.trim().is_empty()
+        {
+            return PathBuf::from(xdg).join("eww");
+        }
+        if let Ok(home) = std::env::var("HOME")
+            && !home.trim().is_empty()
+        {
+            return PathBuf::from(home).join(".config/eww");
+        }
+        self.config_dir
+            .parent()
+            .unwrap_or(&self.config_dir)
+            .join("eww")
+    }
+
     pub fn estimated_content_height(&self) -> f32 {
         match self.domain {
             DomainId::Appearance => {
@@ -787,7 +827,10 @@ impl SettingsApp {
                 rows * 96.0 + 540.0
             }
             DomainId::Surfaces => 1100.0,
-            DomainId::Widgets => 440.0,
+            DomainId::Widgets => {
+                let ics_h = (self.config.widgets.agenda_ics_urls.len() as f32) * 44.0;
+                920.0 + ics_h
+            }
             DomainId::Motion => 640.0,
             DomainId::Displays => {
                 let modes_extra = self
@@ -795,7 +838,7 @@ impl SettingsApp {
                     .get(self.selected_display)
                     .map_or(0.0, |d| if d.available_modes.len() > 1 { 64.0 } else { 0.0 });
                 let pos_extra = if self.displays.len() > 1 { 64.0 } else { 0.0 };
-                640.0 + modes_extra + pos_extra
+                700.0 + modes_extra + pos_extra
             }
             DomainId::Network => {
                 let pass_h = if self.wifi_pass_ssid.is_some() { 112.0 } else { 0.0 };
@@ -964,6 +1007,8 @@ impl SettingsApp {
                 self.search_focused = false;
                 self.wifi_pass_ssid = None;
                 self.wifi_pass_input.clear();
+                self.ics_input_focused = false;
+                self.eww_win_focused = false;
                 self.ensure_domain_hydrated(dom);
                 self.maybe_auto_scan_domain(dom);
                 return true;
@@ -1194,6 +1239,145 @@ impl SettingsApp {
             self.persist_and_refresh("Toggled Pixel-Aperture Album widget");
             return true;
         }
+        if action == "widget:ics:focus" {
+            self.search_focused = false;
+            self.eww_win_focused = false;
+            self.ics_input_focused = true;
+            return true;
+        }
+        if action == "widget:ics:paste" {
+            self.search_focused = false;
+            self.eww_win_focused = false;
+            self.ics_input_focused = true;
+            if let Some(pasted) = read_wayland_clipboard() {
+                self.ics_url_input = pasted.trim().chars().take(240).collect();
+                self.status_banner = Some("Pasted .ics subscription URL from clipboard".into());
+                self.status_tag = "CALENDAR";
+            } else {
+                self.status_banner = Some("Clipboard empty or wl-paste unavailable".into());
+                self.status_tag = "CALENDAR";
+            }
+            return true;
+        }
+        if action == "widget:ics:add" {
+            let trimmed = self.ics_url_input.trim().to_string();
+            let low = trimmed.to_ascii_lowercase();
+            if !(low.starts_with("https://")
+                || low.starts_with("http://")
+                || low.starts_with("webcal://")
+                || low.starts_with("webcals://")
+                || low.starts_with("file://"))
+            {
+                self.status_banner =
+                    Some("Enter a valid https://, webcal://, or file:// .ics URL".into());
+                self.status_tag = "INVALID URL";
+                return true;
+            }
+            if !self
+                .config
+                .widgets
+                .agenda_ics_urls
+                .iter()
+                .any(|u| u == &trimmed)
+            {
+                self.config.widgets.agenda_ics_urls.push(trimmed);
+            }
+            self.ics_url_input.clear();
+            self.ics_input_focused = false;
+            self.persist_and_refresh("Added read-only cloud .ics calendar feed");
+            return true;
+        }
+        if let Some(idx_s) = action.strip_prefix("widget:ics:remove:")
+            && let Ok(idx) = idx_s.parse::<usize>()
+            && idx < self.config.widgets.agenda_ics_urls.len()
+        {
+            self.config.widgets.agenda_ics_urls.remove(idx);
+            self.persist_and_refresh("Removed .ics calendar subscription");
+            return true;
+        }
+        if let Some(mins_s) = action.strip_prefix("widget:ics:cadence:")
+            && let Ok(mins) = mins_s.parse::<u32>()
+        {
+            self.config.widgets.agenda_ics_refresh_mins = mins.clamp(5, 1440);
+            self.persist_and_refresh(format!("Cloud .ics refresh cadence set to {mins}m"));
+            return true;
+        }
+        if action == "widget:ics:sync" {
+            trigger_agenda_helper_refresh();
+            self.status_banner = Some("Triggered read-only cloud .ics agenda refresh".into());
+            self.status_tag = "SYNCING";
+            return true;
+        }
+        if action == "widget:eww:bridge" {
+            self.config.widgets.eww_bridge_enabled = !self.config.widgets.eww_bridge_enabled;
+            self.persist_and_refresh("Toggled SIGV <-> eww token bridge");
+            return true;
+        }
+        if action == "widget:eww:occlusion" {
+            self.config.widgets.eww_sync_occlusion = !self.config.widgets.eww_sync_occlusion;
+            self.persist_and_refresh("Toggled eww occlusion & lock state sync");
+            return true;
+        }
+        if action == "widget:eww:win:focus" {
+            self.search_focused = false;
+            self.ics_input_focused = false;
+            self.eww_win_focused = true;
+            return true;
+        }
+        if action == "widget:eww:win:add" {
+            let trimmed = self.eww_win_input.trim().to_string();
+            if trimmed.is_empty() {
+                self.status_banner = Some("Enter an eww window name (e.g. sigv-eww-status)".into());
+                self.status_tag = "EWW BRIDGE";
+                return true;
+            }
+            if !self
+                .config
+                .widgets
+                .eww_managed_windows
+                .iter()
+                .any(|w| w == &trimmed)
+            {
+                self.config.widgets.eww_managed_windows.push(trimmed.clone());
+            }
+            self.eww_win_input.clear();
+            self.eww_win_focused = false;
+            self.persist_and_refresh(format!("Added managed eww window '{trimmed}'"));
+            return true;
+        }
+        if let Some(name) = action.strip_prefix("widget:eww:win:remove:") {
+            self.config
+                .widgets
+                .eww_managed_windows
+                .retain(|w| w != name);
+            self.persist_and_refresh(format!("Removed managed eww window '{name}'"));
+            return true;
+        }
+        if action == "widget:eww:install_starter" {
+            let target_dir = self.resolved_eww_dir();
+            match install_eww_starter_template(&target_dir) {
+                Ok(msg) => {
+                    if !self
+                        .config
+                        .widgets
+                        .eww_managed_windows
+                        .iter()
+                        .any(|w| w == "sigv-eww-status")
+                    {
+                        self.config
+                            .widgets
+                            .eww_managed_windows
+                            .push("sigv-eww-status".into());
+                    }
+                    self.persist_and_refresh(msg);
+                }
+                Err(err) => {
+                    self.status_banner = Some(format!("Starter install failed: {err}"));
+                    self.status_tag = "ERROR";
+                }
+            }
+            return true;
+        }
 
         // Motion actions
         if let Some(preset) = action.strip_prefix("motion:preset:") {
@@ -1262,12 +1446,27 @@ impl SettingsApp {
             && let Ok(sc) = sc_s.parse::<f32>()
             && let Some(d) = self.displays.get_mut(self.selected_display)
         {
-            d.scale = sc;
+            let clamped = ((sc.clamp(0.75, 3.0) * 100.0).round()) / 100.0;
+            d.scale = clamped;
             let name = d.name.clone();
             let _ = Command::new("niri")
-                .args(["msg", "output", &name, "scale", &format!("{sc}")])
+                .args(["msg", "output", &name, "scale", &format!("{clamped}")])
                 .spawn();
-            self.status_banner = Some(format!("Requested Niri output {name} scale {sc}x"));
+            self.status_banner = Some(format!("Requested Niri output {name} scale {clamped:.2}x"));
+            self.status_tag = "NIRI IPC";
+            return true;
+        }
+        if let Some(step_s) = action.strip_prefix("disp:scale_step:")
+            && let Ok(delta) = step_s.parse::<f32>()
+            && let Some(d) = self.displays.get_mut(self.selected_display)
+        {
+            let next = (((d.scale + delta).clamp(0.75, 3.0) * 20.0).round()) / 20.0;
+            d.scale = next;
+            let name = d.name.clone();
+            let _ = Command::new("niri")
+                .args(["msg", "output", &name, "scale", &format!("{next:.2}")])
+                .spawn();
+            self.status_banner = Some(format!("Requested Niri output {name} scale {next:.2}x"));
             self.status_tag = "NIRI IPC";
             return true;
         }
@@ -2504,6 +2703,11 @@ impl XdgWindowApp for SettingsApp {
                 self.wifi_pass_input.clear();
                 return true;
             }
+            if self.ics_input_focused || self.eww_win_focused {
+                self.ics_input_focused = false;
+                self.eww_win_focused = false;
+                return true;
+            }
             if self.search_focused || !self.search_query.is_empty() {
                 self.search_query.clear();
                 self.search_focused = false;
@@ -2532,6 +2736,60 @@ impl XdgWindowApp for SettingsApp {
                         let clean: String = txt.chars().filter(|c| !c.is_control()).collect();
                         if !clean.is_empty() && self.wifi_pass_input.chars().count() < 64 {
                             self.wifi_pass_input.push_str(&clean);
+                            return true;
+                        }
+                    }
+                }
+            }
+            return false;
+        }
+        if self.ics_input_focused {
+            if event.ctrl && matches!(event.keysym, Keysym::v | Keysym::V) {
+                return self.handle_custom_action("widget:ics:paste", now);
+            }
+            match event.keysym {
+                Keysym::BackSpace => {
+                    self.ics_url_input.pop();
+                    return true;
+                }
+                Keysym::Return | Keysym::KP_Enter => {
+                    return self.handle_custom_action("widget:ics:add", now);
+                }
+                _ => {
+                    if !event.ctrl
+                        && !event.alt
+                        && let Some(txt) = event.utf8.as_deref()
+                    {
+                        let clean: String = txt.chars().filter(|c| !c.is_control()).collect();
+                        if !clean.is_empty() && self.ics_url_input.chars().count() < 240 {
+                            self.ics_url_input.push_str(&clean);
+                            return true;
+                        }
+                    }
+                }
+            }
+            return false;
+        }
+        if self.eww_win_focused {
+            match event.keysym {
+                Keysym::BackSpace => {
+                    self.eww_win_input.pop();
+                    return true;
+                }
+                Keysym::Return | Keysym::KP_Enter => {
+                    return self.handle_custom_action("widget:eww:win:add", now);
+                }
+                _ => {
+                    if !event.ctrl
+                        && !event.alt
+                        && let Some(txt) = event.utf8.as_deref()
+                    {
+                        let clean: String = txt
+                            .chars()
+                            .filter(|c| !c.is_control() && !c.is_whitespace())
+                            .collect();
+                        if !clean.is_empty() && self.eww_win_input.chars().count() < 48 {
+                            self.eww_win_input.push_str(&clean);
                             return true;
                         }
                     }
@@ -2946,5 +3204,70 @@ fn inspect_local_niri_kdl() -> niri_kdl::NiriKdlHealth {
         has_blur_effect: true,
         has_prefer_no_csd: true,
         output_names: vec!["eDP-1".into(), "DP-1".into()],
+    }
+}
+
+fn binary_in_path(name: &str) -> bool {
+    let Some(paths) = std::env::var_os("PATH") else {
+        return false;
+    };
+    std::env::split_paths(&paths).any(|dir| dir.join(name).is_file())
+}
+
+fn read_wayland_clipboard() -> Option<String> {
+    let out = Command::new("wl-paste")
+        .arg("-n")
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    (!text.is_empty()).then_some(text)
+}
+
+fn trigger_agenda_helper_refresh() {
+    let sigv_bin = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|d| d.join("sigv")))
+        .filter(|p| p.is_file())
+        .unwrap_or_else(|| PathBuf::from("sigv"));
+    let _ = Command::new(sigv_bin)
+        .args(["helper", "action", "agenda-local", "refresh"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
+}
+
+const EWW_STARTER_YUCK: &str = include_str!("../../../contrib/eww/eww.yuck");
+const EWW_STARTER_SCSS: &str = include_str!("../../../contrib/eww/eww.scss");
+
+fn install_eww_starter_template(target_dir: &Path) -> std::io::Result<String> {
+    std::fs::create_dir_all(target_dir)?;
+    let yuck_path = target_dir.join("eww.yuck");
+    let scss_path = target_dir.join("eww.scss");
+    let mut installed = Vec::new();
+    if !yuck_path.exists() {
+        std::fs::write(&yuck_path, EWW_STARTER_YUCK)?;
+        installed.push("eww.yuck");
+    }
+    if !scss_path.exists() {
+        std::fs::write(&scss_path, EWW_STARTER_SCSS)?;
+        installed.push("eww.scss");
+    }
+    if installed.is_empty() {
+        Ok(format!(
+            "Existing eww config preserved in {}",
+            target_dir.display()
+        ))
+    } else {
+        Ok(format!(
+            "Installed {} into {}",
+            installed.join(" & "),
+            target_dir.display()
+        ))
     }
 }
