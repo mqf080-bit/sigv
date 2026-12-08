@@ -148,6 +148,7 @@ struct LauncherPin {
     name: String,
     ws_tag: Option<String>,
     action: LauncherAction,
+    jump_action: Option<LauncherAction>,
 }
 
 #[derive(Debug, Clone)]
@@ -668,7 +669,7 @@ impl LauncherController {
                             .workspace_idx
                             .map(|idx| format!("WS {idx:02} · RUNNING"))
                             .or_else(|| Some("RUNNING".into()));
-                        let spawn_fallback = matched.map(|a| a.exec.clone());
+                        let (action, jump_action) = window_launch_actions(matched, w.id);
                         let pin_id = window_pin_id(matched, &w.app_id);
                         out.push(LauncherEntry {
                             badge: app_monogram(&app_label),
@@ -684,8 +685,8 @@ impl LauncherController {
                             subtitle: sub,
                             ws_tag,
                             keycap: None,
-                            action: LauncherAction::FocusWindow(w.id),
-                            ctrl_action: spawn_fallback.map(LauncherAction::SpawnDesktop),
+                            action,
+                            ctrl_action: jump_action,
                         });
                     }
 
@@ -711,7 +712,7 @@ impl LauncherController {
                             .workspace_idx
                             .map(|idx| format!("WS {idx:02} · RUNNING"))
                             .or_else(|| Some("RUNNING".into()));
-                        let spawn_fallback = matched.map(|a| a.exec.clone());
+                        let (action, jump_action) = window_launch_actions(matched, w.id);
                         let pin_id = window_pin_id(matched, &w.app_id);
                         out.push(LauncherEntry {
                             badge: app_monogram(&app_label),
@@ -731,8 +732,8 @@ impl LauncherController {
                             },
                             ws_tag,
                             keycap: None,
-                            action: LauncherAction::FocusWindow(w.id),
-                            ctrl_action: spawn_fallback.map(LauncherAction::SpawnDesktop),
+                            action,
+                            ctrl_action: jump_action,
                         });
                     }
                 }
@@ -891,6 +892,26 @@ impl LauncherController {
         }
     }
 
+    /// Secondary pin action: jump to the already-running window instead of launching a new one.
+    pub fn activate_pin_jump(
+        &mut self,
+        idx: usize,
+        motion: MotionSpec,
+        now: Instant,
+    ) -> LauncherAction {
+        if self.pin_edit_mode {
+            return LauncherAction::None;
+        }
+        let Some(pin) = self.cached_pins.get(idx) else {
+            return LauncherAction::None;
+        };
+        let Some(action @ LauncherAction::FocusWindow(_)) = pin.jump_action.clone() else {
+            return LauncherAction::None;
+        };
+        self.close(motion, now);
+        action
+    }
+
     pub fn activate_calc_copy(&mut self) -> LauncherAction {
         let expr = self.effective_query();
         let eval_src = if expr.is_empty() { CALC_DEMO_EXPR } else { expr };
@@ -926,6 +947,23 @@ impl LauncherController {
         } else {
             LauncherAction::None
         }
+    }
+
+    /// Secondary entry action: jump to the already-running window instead of launching a new one.
+    pub fn activate_entry_jump(
+        &mut self,
+        idx: usize,
+        motion: MotionSpec,
+        now: Instant,
+    ) -> LauncherAction {
+        let Some(entry) = self.cached_entries.get(idx) else {
+            return LauncherAction::None;
+        };
+        let Some(action @ LauncherAction::FocusWindow(_)) = entry.ctrl_action.clone() else {
+            return LauncherAction::None;
+        };
+        self.close(motion, now);
+        action
     }
 
     /// Handle keyboard events when `sigv-launcher` has exclusive Wayland focus.
@@ -1472,7 +1510,7 @@ impl LauncherController {
         };
 
         let footer_hint = if active_mode == LauncherMode::Apps {
-            "↑↓ SELECT · ↵ OPEN · ALT+P PIN · TAB MODE · ESC"
+            "↑↓ SELECT · ↵ OPEN · CTRL+↵ JUMP · ALT+P PIN · TAB MODE · ESC"
         } else {
             "↑↓ SELECT · ↵ OPEN · CTRL+↵ COLUMN · TAB MODE · ESC"
         };
@@ -1841,6 +1879,25 @@ impl LauncherController {
                                 .child(text("×", FontRole::Mono, 10.5, v2.sig_vivid).shrink(0.0)),
                         );
                         ctrls
+                    } else if pin.jump_action.is_some() {
+                        let mut jump = row().align_center().gap(4.0).shrink(0.0);
+                        if is_first {
+                            jump = jump.child(square(4.0, v2.sig_vivid));
+                        }
+                        jump.child(
+                            row()
+                                .px(5.0)
+                                .py(2.0)
+                                .bg(v2.zone_deep)
+                                .hover_bg(v2.tint)
+                                .border_all(1.0, v2.v_48)
+                                .id(WidgetId::LauncherPinJump(idx))
+                                .shrink(0.0)
+                                .child(
+                                    text("JUMP", FontRole::Mono, 8.5, v2.sig_vivid)
+                                        .shrink(0.0),
+                                ),
+                        )
                     } else if is_first {
                         row().align_center().child(square(4.0, v2.sig_vivid))
                     } else if let Some(ws) = &pin.ws_tag {
@@ -2130,6 +2187,19 @@ impl LauncherController {
                     );
                 }
             }
+            if matches!(&item.ctrl_action, Some(LauncherAction::FocusWindow(_))) {
+                right_badges = right_badges.child(
+                    row()
+                        .px(6.0)
+                        .py(2.0)
+                        .bg(v2.zone_deep)
+                        .hover_bg(v2.tint)
+                        .border_all(1.0, v2.v_48)
+                        .shrink(0.0)
+                        .id(WidgetId::LauncherItemJump(abs_idx))
+                        .child(text("JUMP", FontRole::Mono, 9.0, v2.sig_vivid).shrink(0.0)),
+                );
+            }
             if let Some(ws) = &item.ws_tag {
                 right_badges = right_badges.child(
                     row()
@@ -2152,10 +2222,10 @@ impl LauncherController {
                 );
             }
             if is_sel {
-                let action_cap = if item.ws_tag.is_some() {
-                    "↵ Focus"
-                } else {
+                let action_cap = if matches!(&item.action, LauncherAction::SpawnDesktop(_)) {
                     "↵ Open"
+                } else {
+                    "↵ Focus"
                 };
                 right_badges = right_badges.child(
                     row()
@@ -2241,6 +2311,25 @@ fn truncate_chars(s: &str, max: usize) -> String {
         let mut out: String = s.chars().take(max.saturating_sub(1)).collect();
         out.push('…');
         out
+    }
+}
+
+/// Default launcher activation for a running window.
+///
+/// Clicking/Enter on a running app must launch a new instance, not steal focus from the
+/// existing window. The focus/jump action stays available as the secondary action (the
+/// row's `JUMP` chip or `Ctrl+Enter`). A window with no matching `.desktop` entry cannot
+/// be re-launched, so it falls back to focusing itself.
+fn window_launch_actions(
+    matched: Option<&DesktopApp>,
+    window_id: u64,
+) -> (LauncherAction, Option<LauncherAction>) {
+    match matched {
+        Some(app) => (
+            LauncherAction::SpawnDesktop(app.exec.clone()),
+            Some(LauncherAction::FocusWindow(window_id)),
+        ),
+        None => (LauncherAction::FocusWindow(window_id), None),
     }
 }
 
@@ -2545,9 +2634,8 @@ fn resolve_single_pin(
             icon: None,
             name: SIGV_SETTINGS_NAME.into(),
             ws_tag: running.and_then(|w| w.workspace_idx.map(|i| format!("WS {i:02}"))),
-            action: running
-                .map(|w| LauncherAction::FocusWindow(w.id))
-                .unwrap_or_else(|| LauncherAction::SpawnDesktop("sigv-settings".into())),
+            action: LauncherAction::SpawnDesktop("sigv-settings".into()),
+            jump_action: running.map(|w| LauncherAction::FocusWindow(w.id)),
         });
     }
 
@@ -2594,9 +2682,8 @@ fn resolve_single_pin(
             icon,
             name: app.name.clone(),
             ws_tag: running.and_then(|w| w.workspace_idx.map(|i| format!("WS {i:02}"))),
-            action: running
-                .map(|w| LauncherAction::FocusWindow(w.id))
-                .unwrap_or_else(|| LauncherAction::SpawnDesktop(app.exec.clone())),
+            action: LauncherAction::SpawnDesktop(app.exec.clone()),
+            jump_action: running.map(|w| LauncherAction::FocusWindow(w.id)),
         });
     }
 
@@ -2614,9 +2701,8 @@ fn resolve_single_pin(
         icon,
         name: label,
         ws_tag: running.and_then(|w| w.workspace_idx.map(|i| format!("WS {i:02}"))),
-        action: running
-            .map(|w| LauncherAction::FocusWindow(w.id))
-            .unwrap_or_else(|| LauncherAction::SpawnDesktop(id.to_string())),
+        action: LauncherAction::SpawnDesktop(id.to_string()),
+        jump_action: running.map(|w| LauncherAction::FocusWindow(w.id)),
     })
 }
 
@@ -2669,13 +2755,15 @@ fn build_pinned_launch(
                 .map(|a| a.desktop_id.clone())
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| needle.into());
+            let (action, jump_action) = window_launch_actions(matched, win.id);
             pins.push(LauncherPin {
                 pin_id,
                 glyph: glyph.into(),
                 icon,
                 name: short_name.into(),
                 ws_tag: win.workspace_idx.map(|i| format!("WS {i:02}")),
-                action: LauncherAction::FocusWindow(win.id),
+                action,
+                jump_action,
             });
             continue;
         }
@@ -2697,6 +2785,7 @@ fn build_pinned_launch(
                 name: short_name.into(),
                 ws_tag: None,
                 action: LauncherAction::SpawnDesktop(app.exec.clone()),
+                jump_action: None,
             });
         }
     }
@@ -2720,6 +2809,7 @@ fn build_pinned_launch(
                 name: name.into(),
                 ws_tag: None,
                 action: LauncherAction::SpawnDesktop(cmd.into()),
+                jump_action: None,
             });
         }
     }
@@ -2732,6 +2822,7 @@ fn build_pinned_launch(
         name: SIGV_SETTINGS_NAME.into(),
         ws_tag: None,
         action: LauncherAction::SpawnDesktop("sigv-settings".into()),
+        jump_action: None,
     });
     pins
 }
@@ -3359,5 +3450,73 @@ mod tests {
         let after_mpv = lc.toggle_pin_for_entry(mpv_idx, &comp).expect("pinned mpv");
         assert_eq!(after_mpv.len(), 4);
         assert!(after_mpv.contains(&"mpv".to_string()));
+    }
+
+    #[test]
+    fn running_apps_open_new_window_and_keep_jump_as_secondary_action() {
+        let comp = MockCompositorBackend::default().snapshot();
+        let motion = MotionSpec::default();
+        let now = Instant::now();
+        let mut lc = LauncherController {
+            apps_loaded: true,
+            refresh_apps_on_open: false,
+            apps: vec![DesktopApp {
+                desktop_id: "zed".into(),
+                name: "Zed".into(),
+                zh_name: None,
+                comment: "Code Editor".into(),
+                exec: "zed --new-window".into(),
+                icon: None,
+                wm_class: Some("zed".into()),
+                keywords: String::new(),
+            }],
+            ..Default::default()
+        };
+        lc.sync_configured_pins(Some(vec!["zed".into()]), &comp);
+        lc.refresh_entries(&comp);
+
+        let idx = lc
+            .cached_entries
+            .iter()
+            .position(|e| e.title.eq_ignore_ascii_case("Zed"))
+            .expect("running Zed entry");
+
+        // Enter/click launches a new instance instead of focusing the existing window.
+        assert!(matches!(
+            &lc.cached_entries[idx].action,
+            LauncherAction::SpawnDesktop(exec) if exec == "zed --new-window"
+        ));
+        // Ctrl+Enter and the JUMP chip keep the focus action available.
+        assert!(matches!(
+            lc.cached_entries[idx].ctrl_action,
+            Some(LauncherAction::FocusWindow(101))
+        ));
+        assert!(matches!(
+            lc.activate_index(idx, false, motion, now),
+            LauncherAction::SpawnDesktop(exec) if exec == "zed --new-window"
+        ));
+        assert!(matches!(
+            lc.activate_entry_jump(idx, motion, now),
+            LauncherAction::FocusWindow(101)
+        ));
+
+        // Pinned running apps follow the same default/JUMP split.
+        let pin = lc.cached_pins.first().expect("Zed pin");
+        assert!(matches!(
+            &pin.action,
+            LauncherAction::SpawnDesktop(exec) if exec == "zed --new-window"
+        ));
+        assert!(matches!(
+            pin.jump_action,
+            Some(LauncherAction::FocusWindow(101))
+        ));
+        assert!(matches!(
+            lc.activate_pin(0, motion, now),
+            LauncherAction::SpawnDesktop(exec) if exec == "zed --new-window"
+        ));
+        assert!(matches!(
+            lc.activate_pin_jump(0, motion, now),
+            LauncherAction::FocusWindow(101)
+        ));
     }
 }

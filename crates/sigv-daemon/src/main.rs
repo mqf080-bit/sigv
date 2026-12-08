@@ -2126,6 +2126,12 @@ impl ShellApp for DaemonShellApp {
                     guard.sync_mapped_flags();
                     true
                 }
+                WidgetId::LauncherPinJump(idx) => {
+                    let action = guard.launcher.activate_pin_jump(idx, motion, now);
+                    guard.execute_launcher_action(action);
+                    guard.sync_mapped_flags();
+                    true
+                }
                 WidgetId::LauncherPinEditToggle => guard.launcher.toggle_pin_edit_mode(),
                 WidgetId::LauncherUnpin(idx) => {
                     let comp = guard.compositor.snapshot();
@@ -2155,6 +2161,12 @@ impl ShellApp for DaemonShellApp {
                 }
                 WidgetId::LauncherItem(idx) => {
                     let action = guard.launcher.activate_index(idx, false, motion, now);
+                    guard.execute_launcher_action(action);
+                    guard.sync_mapped_flags();
+                    true
+                }
+                WidgetId::LauncherItemJump(idx) => {
+                    let action = guard.launcher.activate_entry_jump(idx, motion, now);
                     guard.execute_launcher_action(action);
                     guard.sync_mapped_flags();
                     true
