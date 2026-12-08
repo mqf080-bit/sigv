@@ -1,7 +1,7 @@
 //! Skinned Wayland desktop utility wrappers (`sigv tool ...`):
 //! - `clipboard`: `cliphist` + `wofi` skinned with SIGV's live 0px OKLCH `sigv-style.css`
-//! - `emoji`: searchable Unicode emoji & architectural symbol picker via `wofi` + `wl-copy`
-//! - `color`: `hyprpicker` eyedropper + `sigv-chroma` OKLCH readout toast
+//! - `emoji`: `rofimoji` full Unicode picker when installed (wofi selector), else built-in catalog
+//! - `color`: native `niri msg pick-color` eyedropper (falls back to `hyprpicker`) + OKLCH toast
 //! - `screenshot`: `grim` + `slurp` (colored with live SIGV accent) + optional `swappy` editor
 //! - `rebuild-dolphin-cache`: refreshes KDE Service Cache (`XDG_MENU_PREFIX=plasma- kbuildsycoca6`)
 
@@ -22,9 +22,9 @@ use crate::send_request;
 pub enum ToolAction {
     /// Open clipboard history picker (`cliphist` + 0px SIGV-skinned `wofi`).
     Clipboard,
-    /// Open Unicode emoji & technical symbol picker (0px SIGV-skinned `wofi` + `wl-copy`).
+    /// Open a Unicode/emoji picker (`rofimoji` when installed, else built-in catalog) via `wofi`.
     Emoji,
-    /// Pick a screen color (`hyprpicker`), copy HEX, and display HEX + OKLCH notification.
+    /// Pick a screen color (native `niri msg pick-color`, else `hyprpicker`) and copy its HEX.
     Color,
     /// Capture a screenshot (`region` | `screen` | `edit`) using `grim` + `slurp` (+ `swappy`).
     Screenshot {
@@ -62,6 +62,10 @@ fn load_palette_env() -> HashMap<String, String> {
         }
     }
     map
+}
+
+pub(crate) fn notify_error(cli_sock: &Path, message: &str) {
+    push_toast(cli_sock, "SIGV Tool Error", message, "normal");
 }
 
 fn push_toast(cli_sock: &Path, title: &str, body: &str, urgency: &str) {
@@ -216,7 +220,13 @@ fn run_clipboard(palette: &HashMap<String, String>, cli_sock: &Path) -> Result<S
     if !decoded.status.success() {
         return Err("cliphist decode returned error".into());
     }
-    let mut wl = Command::new("wl-copy")
+    // cliphist stores raw bytes; images must be restored with an explicit image MIME,
+    // otherwise wl-copy advertises them as text and paste targets receive garbage.
+    let mut wl_cmd = Command::new("wl-copy");
+    if let Some(mime) = sniff_image_mime(&decoded.stdout) {
+        wl_cmd.args(["--type", mime]);
+    }
+    let mut wl = wl_cmd
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -235,7 +245,16 @@ fn run_clipboard(palette: &HashMap<String, String>, cli_sock: &Path) -> Result<S
 }
 
 fn run_emoji(palette: &HashMap<String, String>, cli_sock: &Path) -> Result<String, String> {
-    let Some(selected) = run_wofi_dmenu("Emoji & Symbols", SYMBOL_CATALOG, palette)? else {
+    // `rofimoji` ships the full Unicode emoji database with keyword search and frecency.
+    // Prefer it when installed; the built-in catalog stays as a zero-dependency fallback.
+    if binary_exists("rofimoji") {
+        return run_rofimoji(palette, cli_sock);
+    }
+    // Prefer the distro's full emoji table (fcitx5 ships ~2000 named entries),
+    // then append SIGV's architectural symbol set.
+    let mut catalog = load_system_emoji_catalog().unwrap_or_default();
+    catalog.push_str(SYMBOL_CATALOG);
+    let Some(selected) = run_wofi_dmenu("Emoji & Symbols", &catalog, palette)? else {
         return Ok("cancelled".into());
     };
     let glyph = extract_catalog_glyph(&selected);
@@ -243,31 +262,136 @@ fn run_emoji(palette: &HashMap<String, String>, cli_sock: &Path) -> Result<Strin
         return Ok("cancelled".into());
     }
     copy_text_wayland(glyph)?;
-    push_toast(cli_sock, "Symbol Copied", &format!("{glyph}  {selected}"), "low");
+    let label = selected.strip_prefix(glyph).unwrap_or("").trim();
+    push_toast(
+        cli_sock,
+        "Symbol Copied",
+        if label.is_empty() { glyph } else { label },
+        "low",
+    );
     Ok(format!("copied {glyph}"))
+}
+
+/// Load the distro's fcitx5 UTF-8 Emoji Annotation Catalog (`:short_name: 😀`),
+/// whose ~2k named entries are much richer than the bundled fallback list.
+fn load_system_emoji_catalog() -> Option<String> {
+    const PATHS: [&str; 2] = [
+        "/usr/share/fcitx5/data/quickphrase.d/emoji-eac.mb",
+        "/usr/share/fcitx5/quickphrase.d/emoji-eac.mb",
+    ];
+    for path in PATHS {
+        if let Ok(raw) = fs::read_to_string(path) {
+            let catalog = parse_emoji_catalog(&raw);
+            if !catalog.is_empty() {
+                return Some(catalog);
+            }
+        }
+    }
+    None
+}
+
+/// Parse `:short_name: 😀` lines into searchable `😀  short name` wofi rows.
+fn parse_emoji_catalog(raw: &str) -> String {
+    let mut out = String::new();
+    for line in raw.lines() {
+        let Some(rest) = line.trim().strip_prefix(':') else {
+            continue;
+        };
+        let Some((name, glyph)) = rest.split_once(':') else {
+            continue;
+        };
+        let glyph = glyph.trim();
+        let name = name.trim();
+        if glyph.is_empty() || name.is_empty() {
+            continue;
+        }
+        out.push_str(glyph);
+        out.push_str("  ");
+        out.push_str(&name.replace('_', " "));
+        out.push('\n');
+    }
+    out
 }
 
 pub(crate) fn extract_catalog_glyph(line: &str) -> &str {
     line.split_whitespace().next().unwrap_or("")
 }
 
-fn run_color_picker(cli_sock: &Path) -> Result<String, String> {
-    if !binary_exists("hyprpicker") {
-        let msg = "hyprpicker not installed — install with `sudo pacman -S hyprpicker`";
-        push_toast(cli_sock, "Color Picker Unavailable", msg, "normal");
-        return Err(msg.into());
+fn run_rofimoji(palette: &HashMap<String, String>, cli_sock: &Path) -> Result<String, String> {
+    let mut cmd = Command::new("rofimoji");
+    cmd.args([
+        "--selector",
+        "wofi",
+        "--action",
+        "print",
+        "--prompt",
+        "Emoji & Symbols",
+    ]);
+    if let Some(style) = palette
+        .get("SIGV_WOFI_STYLE")
+        .filter(|p| Path::new(p).is_file())
+    {
+        let mut selector_args = format!("--style {style}");
+        if let Some(conf) = palette
+            .get("SIGV_WOFI_CONFIG")
+            .filter(|p| Path::new(p).is_file())
+        {
+            selector_args.push_str(&format!(" --conf {conf}"));
+        }
+        cmd.arg(format!("--selector-args={selector_args}"));
     }
-    let out = Command::new("hyprpicker")
-        .args(["-a", "-f", "hex"])
+    let out = cmd
         .output()
-        .map_err(|e| format!("hyprpicker failed: {e}"))?;
+        .map_err(|e| format!("rofimoji failed: {e}"))?;
     if !out.status.success() {
         return Ok("cancelled".into());
     }
-    let hex = String::from_utf8_lossy(&out.stdout).trim().to_uppercase();
-    if hex.is_empty() {
+    let chosen = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if chosen.is_empty() {
         return Ok("cancelled".into());
     }
+    copy_text_wayland(&chosen)?;
+    push_toast(cli_sock, "Symbol Copied", &chosen, "low");
+    Ok(format!("copied {chosen}"))
+}
+
+enum NiriPick {
+    Color(String),
+    Cancelled,
+    Unavailable,
+}
+
+fn run_color_picker(cli_sock: &Path) -> Result<String, String> {
+    // Keybind launches have no terminal; tell the user the compositor is waiting for a click.
+    push_toast(
+        cli_sock,
+        "Color Picker",
+        "Click a pixel to sample it (Esc to cancel).",
+        "low",
+    );
+    let hex = match try_niri_pick_color() {
+        NiriPick::Color(hex) => hex,
+        NiriPick::Cancelled => return Ok("cancelled".into()),
+        NiriPick::Unavailable => {
+            if !binary_exists("hyprpicker") {
+                let msg = "no color picker available — run under Niri or install hyprpicker";
+                push_toast(cli_sock, "Color Picker Unavailable", msg, "normal");
+                return Err(msg.into());
+            }
+            let out = Command::new("hyprpicker")
+                .args(["-a", "-f", "hex"])
+                .output()
+                .map_err(|e| format!("hyprpicker failed: {e}"))?;
+            if !out.status.success() {
+                return Ok("cancelled".into());
+            }
+            let hex = String::from_utf8_lossy(&out.stdout).trim().to_uppercase();
+            if hex.is_empty() {
+                return Ok("cancelled".into());
+            }
+            hex
+        }
+    };
     let _ = copy_text_wayland(&hex);
     let body = if let Some(rgba) = Rgba8::from_hex(&hex) {
         let oklch = rgba_to_oklch(rgba);
@@ -280,6 +404,39 @@ fn run_color_picker(cli_sock: &Path) -> Result<String, String> {
     };
     push_toast(cli_sock, "Color Picked", &body, "low");
     Ok(hex)
+}
+
+/// Prefer Niri's compositor-native picker: it needs no `wlr-screencopy` shim and works in
+/// nested sessions. Returns `Unavailable` when not running under Niri so hyprpicker can try.
+fn try_niri_pick_color() -> NiriPick {
+    if !binary_exists("niri") {
+        return NiriPick::Unavailable;
+    }
+    let Ok(out) = Command::new("niri").args(["msg", "pick-color"]).output() else {
+        return NiriPick::Unavailable;
+    };
+    if !out.status.success() {
+        return NiriPick::Unavailable;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    if let Some(hex) = extract_hex_color(&text) {
+        return NiriPick::Color(hex);
+    }
+    if text.contains("No color was picked") {
+        NiriPick::Cancelled
+    } else {
+        NiriPick::Unavailable
+    }
+}
+
+fn extract_hex_color(text: &str) -> Option<String> {
+    text.match_indices('#').find_map(|(idx, _)| {
+        let digits: String = text[idx + 1..]
+            .chars()
+            .take_while(char::is_ascii_hexdigit)
+            .collect();
+        (digits.len() >= 6).then(|| format!("#{}", digits[..6].to_ascii_uppercase()))
+    })
 }
 
 fn run_screenshot(
@@ -394,6 +551,22 @@ fn run_rebuild_dolphin_cache(cli_sock: &Path) -> Result<String, String> {
         Ok("rebuilt KDE service cache".into())
     } else {
         Err("kbuildsycoca6 exited with non-zero status".into())
+    }
+}
+
+/// Detect common image payloads returned by `cliphist decode` so restored entries keep
+/// their clipboard MIME type instead of being advertised as text.
+fn sniff_image_mime(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some("image/png")
+    } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        Some("image/jpeg")
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        Some("image/gif")
+    } else if bytes.len() >= 12 && bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WEBP" {
+        Some("image/webp")
+    } else {
+        None
     }
 }
 
@@ -515,6 +688,31 @@ const SYMBOL_CATALOG: &str = "\
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_fcitx_emoji_catalog() {
+        let raw = ":grinning: 😀\n:red_heart: ❤️\nnot-an-emoji\n";
+        let parsed = parse_emoji_catalog(raw);
+        assert!(parsed.contains("😀  grinning"));
+        assert!(parsed.contains("❤️  red heart"));
+        assert!(!parsed.contains("not-an-emoji"));
+    }
+
+    #[test]
+    fn extracts_hex_from_niri_pick_color_output() {
+        let sample = "Picked color: rgb(255, 0, 128)\nHex: #ff0080\n";
+        assert_eq!(extract_hex_color(sample).as_deref(), Some("#FF0080"));
+        assert_eq!(extract_hex_color("No color was picked."), None);
+    }
+
+    #[test]
+    fn sniffs_image_mime_for_clipboard_restore() {
+        assert_eq!(sniff_image_mime(b"\x89PNG\r\n\x1a\nrest"), Some("image/png"));
+        assert_eq!(sniff_image_mime(&[0xFF, 0xD8, 0xFF, 0xE0]), Some("image/jpeg"));
+        assert_eq!(sniff_image_mime(b"GIF89a..."), Some("image/gif"));
+        assert_eq!(sniff_image_mime(b"RIFF1234WEBPdata"), Some("image/webp"));
+        assert_eq!(sniff_image_mime(b"plain clipboard text"), None);
+    }
 
     #[test]
     fn extracts_leading_symbol_glyph_from_catalog_lines() {

@@ -65,6 +65,14 @@ binds {
     Mod+N     { spawn-sh "${SIGV_BIN:-sigv} toggle inbox"; }
     Mod+M     { spawn-sh "${SIGV_BIN:-sigv} toggle media"; }
 
+    // SIGV-skinned desktop utilities (same binds as contrib/niri/sigv-session.kdl)
+    Mod+V        { spawn-sh "${SIGV_BIN:-sigv} tool clipboard"; }
+    Mod+Period   { spawn-sh "${SIGV_BIN:-sigv} tool emoji"; }
+    Mod+Shift+C  { spawn-sh "${SIGV_BIN:-sigv} tool color"; }
+    Mod+S        { spawn-sh "${SIGV_BIN:-sigv} tool screenshot region"; }
+    Mod+Shift+S  { spawn-sh "${SIGV_BIN:-sigv} tool screenshot screen"; }
+    Mod+Ctrl+S   { spawn-sh "${SIGV_BIN:-sigv} tool screenshot edit"; }
+
     Mod+Q repeat=false { close-window; }
     Mod+O repeat=false { toggle-overview; }
 

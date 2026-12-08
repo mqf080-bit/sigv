@@ -351,6 +351,8 @@ fn main() {
                     return;
                 }
                 Err(err) => {
+                    // Keybind-launched tools have no visible terminal; surface failures as a toast.
+                    tools::notify_error(&sock, &err);
                     eprintln!("error: {err}");
                     std::process::exit(1);
                 }

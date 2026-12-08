@@ -36,6 +36,7 @@ echo "[sigv-nested] NIRI_SOCKET=${NIRI_SOCKET:-<unset>}"
 echo "[sigv-nested] env captured -> $ENV_FILE (symlink /tmp/sigv-dev-latest/env.sh)"
 
 MOCK_PID=""
+CLIP_PIDS=()
 if [[ "${SIGV_WITH_MOCK_BUS:-1}" == "1" && -x "${SIGV_REPO_ROOT}/dev/mock-bus/.venv/bin/python" ]]; then
     "${SIGV_REPO_ROOT}/dev/mock-bus/.venv/bin/python" "${SIGV_REPO_ROOT}/dev/mock-bus/mock_bus.py" \
         >"$SIGV_DEV_ROOT/logs/mock-bus.log" 2>&1 &
@@ -50,6 +51,18 @@ DAEMON_PID=$!
 echo "$DAEMON_PID" > "$SIGV_DEV_ROOT/daemon.pid"
 echo "[sigv-nested] sigv-daemon started (pid=$DAEMON_PID); hot-reload via ./dev/reload-daemon.sh"
 
+# Cliphist watchers feed SIGV's skinned clipboard history picker (`sigv tool clipboard`).
+# Optional: keep the nested session bootable when cliphist/wl-paste are not installed.
+if command -v cliphist >/dev/null 2>&1 && command -v wl-paste >/dev/null 2>&1; then
+    wl-paste --type text --watch cliphist store >"$SIGV_DEV_ROOT/logs/cliphist.log" 2>&1 &
+    CLIP_PIDS+=("$!")
+    wl-paste --type image --watch cliphist store >>"$SIGV_DEV_ROOT/logs/cliphist.log" 2>&1 &
+    CLIP_PIDS+=("$!")
+    echo "[sigv-nested] cliphist watchers started (pids ${CLIP_PIDS[*]})"
+else
+    echo "[sigv-nested] cliphist missing: clipboard history disabled (install: sudo pacman -S cliphist)"
+fi
+
 cleanup() {
     if [[ -f "$SIGV_DEV_ROOT/daemon.pid" ]]; then
         kill "$(cat "$SIGV_DEV_ROOT/daemon.pid")" 2>/dev/null || true
@@ -57,6 +70,9 @@ cleanup() {
     if [[ -n "$MOCK_PID" ]]; then
         kill "$MOCK_PID" 2>/dev/null || true
     fi
+    for pid in "${CLIP_PIDS[@]:-}"; do
+        kill "$pid" 2>/dev/null || true
+    done
 }
 trap cleanup EXIT INT TERM
 

@@ -31,7 +31,7 @@ binds {
     Mod+V { spawn "sigv" "tool" "clipboard"; }
     Mod+Period { spawn "sigv" "tool" "emoji"; }
     Mod+Shift+C { spawn "sigv" "tool" "color"; }
-    Print { spawn "sigv" "tool" "screenshot" "region"; }
-    Shift+Print { spawn "sigv" "tool" "screenshot" "edit"; }
-    Mod+Print { spawn "sigv" "tool" "screenshot" "screen"; }
+    Mod+S { spawn "sigv" "tool" "screenshot" "region"; }
+    Mod+Shift+S { spawn "sigv" "tool" "screenshot" "screen"; }
+    Mod+Ctrl+S { spawn "sigv" "tool" "screenshot" "edit"; }
 }
