@@ -63,7 +63,7 @@ binds {
     Mod+T { spawn-sh "command -v kitty >/dev/null && exec kitty || command -v alacritty >/dev/null && exec alacritty || exec foot"; }
 
     // SIGV Shell hotkeys (uses ~/.local/bin/sigv installed by dev/vm-run-sigv.sh)
-    Mod+E       { spawn-sh "$HOME/.local/bin/sigv toggle launcher"; }
+    Mod+E       { spawn "dolphin"; }
     Mod+V       { spawn-sh "$HOME/.local/bin/sigv tool clipboard"; }
     Mod+Period  { spawn-sh "$HOME/.local/bin/sigv tool emoji"; }
     Mod+I       { spawn-sh "$HOME/.local/bin/sigv-settings"; }

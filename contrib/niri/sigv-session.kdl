@@ -15,6 +15,11 @@ environment {
 // Existing windows need a restart; new windows pick this up immediately.
 prefer-no-csd
 
+// Do not show Niri's "Important Hotkeys" overlay when the session starts.
+hotkey-overlay {
+    skip-at-startup
+}
+
 // SIGV layer-shell surfaces request ext-background-effect blur.
 layer-rule {
     match namespace="^sigv-"
@@ -52,7 +57,7 @@ spawn-at-startup "sh" "-c" "XDG_MENU_PREFIX=plasma- kbuildsycoca6 >/dev/null 2>&
 
 binds {
     // Core SIGV surfaces
-    Mod+E { spawn-sh "$HOME/.local/bin/sigv toggle launcher"; }
+    Mod+E { spawn "dolphin"; }
     Mod+Space { spawn-sh "$HOME/.local/bin/sigv toggle launcher"; }
     Mod+A { spawn-sh "$HOME/.local/bin/sigv toggle dashboard"; }
     Mod+N { spawn-sh "$HOME/.local/bin/sigv toggle inbox"; }

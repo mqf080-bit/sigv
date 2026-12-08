@@ -571,8 +571,8 @@ Super-only mapping is now:
 
 | Key | Action |
 |---|---|
-| `Super+E` | SIGV Launcher |
-| `Super+Space` | SIGV Launcher (alias) |
+| `Super+E` | Dolphin file manager |
+| `Super+Space` | SIGV Launcher |
 | `Super+V` | SIGV clipboard history |
 | `Super+Alt+V` | Niri toggle-window-floating (moved off `Super+V`) |
 | `Super+.` | SIGV emoji selector |
@@ -634,11 +634,13 @@ Repo (uncommitted):
 - `crates/sigv-sys/src/lib.rs`
   - `SystemPowerAction::Logout`
 - `crates/sigv-sys/src/bus.rs`
-  - logind `TerminateSession` with `XDG_SESSION_ID`
+  - logind `TerminateSession` kept only as a non-Niri fallback; do not use it with SDDM
 - `crates/sigv-daemon/src/control.rs`
   - logout header button and `CONFIRM LOG OUT?`
 - `crates/sigv-daemon/src/main.rs`
   - `ControlPower(3)` arms logout confirmation
+  - confirmed logout sends Niri `Quit` (`skip_confirmation: true`) so `sddm-helper`
+    exits cleanly and SDDM restarts the greeter
 
 Backups:
 
@@ -719,7 +721,8 @@ Backups:
 
 For an existing stock Niri config, merge only SIGV-owned keys and avoid duplicates:
 
-- replace stock `Mod+D` fuzzel with the SIGV launcher on `Mod+E` (or `Mod+Space`);
+- bind `Mod+E` to Dolphin and put the SIGV launcher on `Mod+Space` instead of stock
+  `Mod+D` fuzzel;
 - replace `Mod+C` center-column with Control;
 - replace `Mod+I` focus-workspace-up with Settings;
 - replace `Mod+Shift+L` focus-monitor-right with Lock;
@@ -790,7 +793,7 @@ Tests run for the logout change:
 
 ```text
 cargo test -p sigv-sys --lib        -> 16 passed
-cargo test -p sigv-daemon           -> 50 passed
+cargo test -p sigv-daemon           -> 52 passed
 cargo clippy -p sigv-sys -p sigv-daemon --all-targets -> clean
 ```
 
@@ -828,6 +831,12 @@ cargo clippy -p sigv-sys -p sigv-daemon --all-targets -> clean
     (for example 1921x1080), and a full-slice `copy_from_slice` panics. Copy only
     `bytes.len()` and leave the alignment padding zeroed. `sigv-render` now does this and
     has a regression test for the 8_298_720 / 8_298_752 case.
+12. **Do not log out of Niri with `loginctl terminate-session`.** It kills the whole
+    `session-N.scope`, including `sddm-helper`. SDDM reports
+    `Auth::ERROR_INTERNAL "Process crashed"` and does not restart the greeter, leaving a
+    blank VT. SIGV logout now sends Niri's `Quit` action
+    (`{"Quit":{"skip_confirmation":true}}`), so `niri-session` and `sddm-helper` exit
+    successfully and SDDM restarts the greeter normally.
 
 ---
 

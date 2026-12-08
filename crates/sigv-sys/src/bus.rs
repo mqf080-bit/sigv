@@ -932,6 +932,9 @@ async fn handle_command(
                 eprintln!("[sigv-sys] blocked {action:?} in isolated session");
                 return (false, mask);
             }
+            // Logout is normally intercepted by sigv-daemon and routed to the compositor's
+            // Quit action. Keep TerminateSession only as a non-Niri fallback: with SDDM it
+            // kills sddm-helper and SDDM leaves the greeter down.
             let method = match action {
                 SystemPowerAction::Reboot => "Reboot",
                 SystemPowerAction::PowerOff => "PowerOff",

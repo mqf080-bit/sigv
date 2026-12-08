@@ -1286,6 +1286,29 @@ fn spawn_wallpaper_worker(
     tx
 }
 
+/// Clean session exit for SDDM: ask Niri to quit instead of terminating the logind session.
+///
+/// `loginctl terminate-session` kills the whole session scope, including `sddm-helper`.
+/// SDDM then reports `Auth::ERROR_INTERNAL "Process crashed"` and does not restart the
+/// greeter, leaving a black/blank VT. Quitting Niri lets `niri-session` and `sddm-helper`
+/// exit successfully, so SDDM performs its normal display restart and shows the greeter.
+fn compositor_quit_action() -> serde_json::Value {
+    serde_json::json!({ "Quit": { "skip_confirmation": true } })
+}
+
+#[cfg(test)]
+mod session_action_tests {
+    use super::*;
+
+    #[test]
+    fn logout_quits_niri_without_confirmation() {
+        assert_eq!(
+            compositor_quit_action(),
+            serde_json::json!({ "Quit": { "skip_confirmation": true } })
+        );
+    }
+}
+
 struct DaemonShellApp {
     state: Arc<Mutex<DaemonState>>,
     widget_telemetry_dirty: bool,
@@ -1854,7 +1877,12 @@ impl ShellApp for DaemonShellApp {
                 }
                 WidgetId::Custom(ref name) if name == "ctrl:power-confirm" => {
                     if let Some(action) = guard.control.confirm_power() {
-                        guard.sys_bus.send(SysCommand::SystemPower(action));
+                        if action == SystemPowerAction::Logout {
+                            // Never use logind TerminateSession here; see compositor_quit_action().
+                            let _ = guard.compositor.send_raw_action(&compositor_quit_action());
+                        } else {
+                            guard.sys_bus.send(SysCommand::SystemPower(action));
+                        }
                         guard.control.close(motion, now);
                         guard.sync_mapped_flags();
                         true
