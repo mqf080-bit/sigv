@@ -251,6 +251,12 @@ const ICON_POWER_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox
   <path d="M4.5 4.5 A5 5 0 1 0 11.5 4.5"/>
 </svg>"##;
 
+const ICON_LOGOUT_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="#ffffff" stroke-width="1.5" stroke-linecap="square" stroke-linejoin="miter">
+  <path d="M6 3 H3 V13 H6"/>
+  <path d="M9 5 L12 8 L9 11"/>
+  <line x1="5.5" y1="8" x2="12" y2="8"/>
+</svg>"##;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PanelPhase {
     Closed,
@@ -573,7 +579,7 @@ impl ControlController {
             Rgba8::rgba(12, 16, 24, 13)
         };
 
-        // 1. Header ("Control" + optional battery pill + lock / reload / power actions)
+        // 1. Header ("Control" + optional battery pill + lock / reload / logout / power actions)
         let mut header_right = row().align_center().gap(8.0);
         if sys.battery.present {
             let bat_pct = sys.battery.percentage.round().clamp(0.0, 100.0) as u32;
@@ -607,6 +613,14 @@ impl ControlController {
                 .hover_bg(elev_sub)
                 .id(WidgetId::ControlPower(1))
                 .child(svg_icon("ctrl-reload", ICON_RELOAD_SVG, 13.5, tokens.text_muted)),
+            row()
+                .w(28.0)
+                .h(28.0)
+                .align_center()
+                .justify_center()
+                .hover_bg(elev_sub)
+                .id(WidgetId::ControlPower(3))
+                .child(svg_icon("ctrl-logout", ICON_LOGOUT_SVG, 13.5, tokens.text_muted)),
             row()
                 .w(28.0)
                 .h(28.0)
@@ -1018,6 +1032,7 @@ impl ControlController {
             let prompt = match action {
                 SystemPowerAction::Reboot => "CONFIRM REBOOT?",
                 SystemPowerAction::PowerOff => "CONFIRM POWER OFF?",
+                SystemPowerAction::Logout => "CONFIRM LOG OUT?",
             };
             let confirm_bar = row()
                 .full_w()

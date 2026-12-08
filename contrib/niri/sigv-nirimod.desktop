@@ -1,0 +1,14 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=NiriMod (SIGV)
+GenericName=Advanced Niri Settings
+Comment=Edit user Niri KDL; SIGV's generated focus-ring and border colours stay read-only
+Exec=sigv-nirimod
+TryExec=nirimod
+Icon=nirimod
+Terminal=false
+Categories=Utility;Settings;DesktopSettings;
+Keywords=compositor;windowmanager;wayland;niri;settings;config;
+StartupNotify=true
+StartupWMClass=nirimod

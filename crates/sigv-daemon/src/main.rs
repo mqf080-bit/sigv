@@ -47,7 +47,7 @@ use sigv_chroma::{
 };
 use sigv_config::{
     BarEdge, BarForm, ConfigWatcher, Material, Polarity, SigvConfig, WallpaperBackend, WidgetStyle,
-    config_dir, runtime_dir,
+    config_dir, niri_kdl, runtime_dir,
 };
 use sigv_ipc::{
     CLI_SOCKET_NAME, CliRequest, CliResponse, CompositorBackend, DaemonMetrics, DaemonToHelper,
@@ -58,7 +58,8 @@ use sigv_render::SurfaceId;
 use sigv_render::layout::{Element, WidgetId};
 use sigv_render::text_input::PendingImeUpdate;
 use sigv_render::wallpaper::{
-    decode_wallpaper_image, rasterize_dynamic_image_rgba8, rasterize_dynamic_image_xrgb8888,
+    decode_wallpaper_image, rasterize_dynamic_image_blurred_xrgb8888,
+    rasterize_dynamic_image_rgba8, rasterize_dynamic_image_xrgb8888,
 };
 use sigv_render::wayland::{
     BarGeometry, OverlaySpec, ReadyWallpaper, RenderTelemetry, ShellApp, ShellInteraction,
@@ -128,6 +129,8 @@ struct WallpaperJob {
     path: PathBuf,
     tuning: ChromaTuning,
     raster_size: Option<(u32, u32)>,
+    /// `Some(sigma)` when the built-in blurred backdrop copy should be rasterized too.
+    backdrop_sigma: Option<f32>,
 }
 
 struct DaemonState {
@@ -138,6 +141,7 @@ struct DaemonState {
     tokens: PolarityTokens,
     theme_epoch: u64,
     ready_wallpaper: Option<ReadyWallpaper>,
+    backdrop_rule_ok: bool,
     lock_wallpaper_rgba: Option<(String, u32, u32, Arc<Vec<u8>>)>,
     wallpaper_viewport_phys: Option<(u32, u32)>,
     wallpaper_gen: Arc<AtomicU64>,
@@ -807,6 +811,11 @@ impl DaemonState {
     }
 
     fn sync_theme_and_wallpaper(&mut self) {
+        let backdrop_rule_ok = niri_backdrop_rule_present();
+        if self.backdrop_rule_ok != backdrop_rule_ok {
+            self.backdrop_rule_ok = backdrop_rule_ok;
+            self.notify_ui(WakeSignal::Redraw);
+        }
         self.tokens = resolve_tokens_cached(&self.config, self.cached_extraction.as_ref());
         self.theme_epoch = self.theme_epoch.wrapping_add(1);
         let sys_for_tray = self.sys_bus.snapshot();
@@ -831,17 +840,25 @@ impl DaemonState {
             .as_ref()
             .is_none_or(|(p, t, _)| *p != wall_path || *t != tuning);
 
-        let want_raster = if !self.headless
-            && self.config.theme.wallpaper_backend == WallpaperBackend::Builtin
-        {
+        let builtin = !self.headless
+            && self.config.theme.wallpaper_backend == WallpaperBackend::Builtin;
+        let want_raster = if builtin {
             self.wallpaper_viewport_phys
+        } else {
+            None
+        };
+        let backdrop_sigma = if builtin && self.config.theme.backdrop_blur {
+            Some(self.config.theme.backdrop_blur_sigma.clamp(2.0, 64.0))
         } else {
             None
         };
 
         let need_raster = match want_raster {
             Some((rw, rh)) => self.ready_wallpaper.as_ref().is_none_or(|r| {
-                r.path != wall_path || r.phys_w != rw || r.phys_h != rh
+                r.path != wall_path
+                    || r.phys_w != rw
+                    || r.phys_h != rh
+                    || r.blur_sigma != backdrop_sigma
             }),
             None => false,
         };
@@ -857,6 +874,7 @@ impl DaemonState {
                 path: wall_path,
                 tuning,
                 raster_size: want_raster,
+                backdrop_sigma,
             });
         }
     }
@@ -1141,6 +1159,26 @@ impl DaemonState {
     }
 }
 
+/// Read the live Niri config and confirm the `sigv-backdrop` layer rule is present.
+/// Without it, a second background surface would cover the sharp wallpaper, so the
+/// daemon refuses to create the backdrop surface in that case.
+fn niri_backdrop_rule_present() -> bool {
+    let path = std::env::var_os("NIRI_CONFIG")
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("XDG_CONFIG_HOME")
+                .map(PathBuf::from)
+                .map(|p| p.join("niri/config.kdl"))
+        })
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .map(PathBuf::from)
+                .map(|p| p.join(".config/niri/config.kdl"))
+        });
+    path.and_then(|p| fs::read_to_string(p).ok())
+        .is_some_and(|src| niri_kdl::has_sigv_backdrop_rule(&src))
+}
+
 fn spawn_wallpaper_worker(
     state: Arc<Mutex<DaemonState>>,
     gen_counter: Arc<AtomicU64>,
@@ -1168,13 +1206,29 @@ fn spawn_wallpaper_worker(
                 let extraction = extract_from_dynamic_image(&img, job.tuning).ok();
                 let ready_wall = job.raster_size.and_then(|(w, h)| {
                     rasterize_dynamic_image_xrgb8888(&img, w, h)
-                        .map(|bytes| ReadyWallpaper {
-                            path: job.path.clone(),
-                            phys_w: w,
-                            phys_h: h,
-                            xrgb8888: Arc::new(bytes),
-                        })
                         .ok()
+                        .map(|bytes| {
+                            let blurred = job.backdrop_sigma.and_then(|sigma| {
+                                rasterize_dynamic_image_blurred_xrgb8888(&img, w, h, sigma)
+                                    .map_err(|err| {
+                                        eprintln!("[sigv-backdrop] {err}");
+                                    })
+                                    .ok()
+                                    .map(Arc::new)
+                            });
+                            ReadyWallpaper {
+                                path: job.path.clone(),
+                                phys_w: w,
+                                phys_h: h,
+                                xrgb8888: Arc::new(bytes),
+                                blurred_xrgb8888: blurred,
+                                blur_sigma: if job.backdrop_sigma.is_some() {
+                                    job.backdrop_sigma
+                                } else {
+                                    None
+                                },
+                            }
+                        })
                 });
                 let lock_wall_rgba = {
                     let (lw, lh) = job.raster_size.unwrap_or((1920, 1080));
@@ -1261,6 +1315,18 @@ impl ShellApp for DaemonShellApp {
     fn builtin_wallpaper_path(&self) -> Option<PathBuf> {
         let guard = self.state.lock().expect("state lock");
         if guard.config.theme.wallpaper_backend == WallpaperBackend::Builtin {
+            guard.config.theme.wallpaper.clone()
+        } else {
+            None
+        }
+    }
+
+    fn builtin_backdrop_path(&self) -> Option<PathBuf> {
+        let guard = self.state.lock().expect("state lock");
+        if guard.config.theme.wallpaper_backend == WallpaperBackend::Builtin
+            && guard.config.theme.backdrop_blur
+            && guard.backdrop_rule_ok
+        {
             guard.config.theme.wallpaper.clone()
         } else {
             None
@@ -1899,6 +1965,10 @@ impl ShellApp for DaemonShellApp {
                     }
                     2 => {
                         guard.control.arm_power(SystemPowerAction::PowerOff, now);
+                        true
+                    }
+                    3 => {
+                        guard.control.arm_power(SystemPowerAction::Logout, now);
                         true
                     }
                     _ => false,
@@ -3193,6 +3263,7 @@ fn main() {
         tokens: initial_tokens,
         theme_epoch: 1,
         ready_wallpaper: None,
+        backdrop_rule_ok: false,
         lock_wallpaper_rgba: None,
         wallpaper_viewport_phys: None,
         wallpaper_gen: Arc::clone(&wallpaper_gen),

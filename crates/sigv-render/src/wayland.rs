@@ -83,6 +83,10 @@ pub struct ReadyWallpaper {
     pub phys_w: u32,
     pub phys_h: u32,
     pub xrgb8888: Arc<Vec<u8>>,
+    /// Optional soft copy for Niri's overview backdrop.
+    pub blurred_xrgb8888: Option<Arc<Vec<u8>>>,
+    /// Blur strength used for `blurred_xrgb8888`, so sigma changes invalidate the surface.
+    pub blur_sigma: Option<f32>,
 }
 
 /// Shared atomic counters exposing honest GPU submission & wakeup counts to `sigv metrics`.
@@ -362,6 +366,12 @@ pub trait ShellApp {
     fn bar_is_animating(&self) -> bool;
     /// Return `Some(path)` when SIGV should manage a built-in `Layer::Background` surface.
     fn builtin_wallpaper_path(&self) -> Option<PathBuf>;
+    /// Return `Some(path)` when SIGV should manage the blurred `sigv-backdrop` background
+    /// surface. This only takes effect when the Niri config places that namespace in the
+    /// overview backdrop; otherwise it is left unmapped.
+    fn builtin_backdrop_path(&self) -> Option<PathBuf> {
+        None
+    }
     fn on_wallpaper_viewport_size(&mut self, phys_w: u32, phys_h: u32);
     /// Notify application of the active output's logical viewport dimensions `(w, h)`.
     fn on_output_logical_size(&mut self, _logical_w: u32, _logical_h: u32) {}
@@ -465,6 +475,7 @@ pub enum WaylandError {
 enum ScaleTarget {
     Bar,
     Wallpaper,
+    Backdrop,
     Overlay(SurfaceId),
     Lock(u32),
 }
@@ -482,6 +493,7 @@ struct WallpaperSurface {
     rendered_path: Option<PathBuf>,
     rendered_phys: (u32, u32),
     rendered_logical: (u32, u32),
+    rendered_sigma: Option<f32>,
 }
 
 impl Drop for WallpaperSurface {
@@ -489,6 +501,133 @@ impl Drop for WallpaperSurface {
         if let Some(vp) = self.viewport.take() {
             vp.destroy();
         }
+    }
+}
+
+impl WallpaperSurface {
+    /// Commit the sharp or blurred wallpaper copy for this surface.
+    ///
+    /// Returns `Some((phys_w, phys_h))` when the app should (re)rasterize for the current
+    /// viewport (missing/stale bytes); returns `None` when the surface is up to date.
+    fn commit(
+        &mut self,
+        ready: Option<ReadyWallpaper>,
+        blurred: bool,
+        shm: &Shm,
+        conn: &Connection,
+    ) -> Option<(u32, u32)> {
+        if !self.configured || self.logical_w == 0 || self.logical_h == 0 {
+            return None;
+        }
+
+        let phys_w = ((self.logical_w as f32) * self.scale).round().max(1.0) as u32;
+        let phys_h = ((self.logical_h as f32) * self.scale).round().max(1.0) as u32;
+        let cur_logical = (self.logical_w, self.logical_h);
+
+        let dims_match = ready
+            .as_ref()
+            .is_some_and(|r| r.phys_w == phys_w && r.phys_h == phys_h);
+        let bytes = ready.as_ref().and_then(|r| {
+            if blurred {
+                r.blurred_xrgb8888.clone()
+            } else {
+                Some(r.xrgb8888.clone())
+            }
+        });
+        let sigma = if blurred {
+            ready.as_ref().and_then(|r| r.blur_sigma)
+        } else {
+            None
+        };
+
+        if !dims_match {
+            self.adjust_viewport(cur_logical, conn);
+            return Some((phys_w, phys_h));
+        }
+
+        let ready = ready?;
+        let Some(bytes) = bytes else {
+            self.adjust_viewport(cur_logical, conn);
+            return None;
+        };
+
+        if self.rendered_path.as_ref() == Some(&ready.path)
+            && self.rendered_phys == (ready.phys_w, ready.phys_h)
+            && self.rendered_sigma == sigma
+        {
+            if self.rendered_logical != cur_logical {
+                self.adjust_viewport(cur_logical, conn);
+                self.rendered_logical = cur_logical;
+            }
+            return None;
+        }
+
+        let stride = (ready.phys_w * 4) as i32;
+        let byte_len = bytes.len();
+        let mut pool = match SlotPool::new(byte_len, shm) {
+            Ok(p) => p,
+            Err(err) => {
+                eprintln!("[sigv-render] wallpaper shm pool error: {err}");
+                return None;
+            }
+        };
+        let Ok((buffer, canvas)) = pool.create_buffer(
+            ready.phys_w as i32,
+            ready.phys_h as i32,
+            stride,
+            wl_shm::Format::Xrgb8888,
+        ) else {
+            return None;
+        };
+        canvas.copy_from_slice(&bytes);
+
+        if let Some(vp) = &self.viewport {
+            vp.set_destination(self.logical_w as i32, self.logical_h as i32);
+        } else {
+            self.layer
+                .wl_surface()
+                .set_buffer_scale(self.scale.round().max(1.0) as i32);
+        }
+
+        let _ = buffer.attach_to(self.layer.wl_surface());
+        self.layer
+            .wl_surface()
+            .damage_buffer(0, 0, ready.phys_w as i32, ready.phys_h as i32);
+        self.layer.commit();
+
+        self.pool = Some(pool);
+        self.rendered_path = Some(ready.path.clone());
+        self.rendered_phys = (ready.phys_w, ready.phys_h);
+        self.rendered_logical = cur_logical;
+        self.rendered_sigma = sigma;
+        let _ = conn.flush();
+        None
+    }
+
+    /// Keep an already-committed buffer glitch-free during a fractional-scale transition.
+    fn adjust_viewport(&mut self, cur_logical: (u32, u32), conn: &Connection) {
+        if self.rendered_phys.0 == 0
+            || self.rendered_phys.1 == 0
+            || self.rendered_logical == cur_logical
+        {
+            return;
+        }
+        if let Some(vp) = &self.viewport {
+            vp.set_destination(self.logical_w as i32, self.logical_h as i32);
+        } else {
+            self.layer
+                .wl_surface()
+                .set_buffer_scale(self.scale.round().max(1.0) as i32);
+        }
+        self.layer.wl_surface().damage_buffer(
+            0,
+            0,
+            self.rendered_phys.0 as i32,
+            self.rendered_phys.1 as i32,
+        );
+        self.layer.commit();
+        self.rendered_logical = cur_logical;
+        let _ = conn.flush();
     }
 }
 
@@ -538,6 +677,8 @@ struct HostState {
     bar_layer: LayerSurface,
     wallpaper_surface: Option<WallpaperSurface>,
     desired_wallpaper: Option<PathBuf>,
+    backdrop_surface: Option<WallpaperSurface>,
+    desired_backdrop: Option<PathBuf>,
     text_engine: TextAndAtlasEngine,
 
     // Wayland extensions
@@ -622,6 +763,7 @@ impl Drop for HostState {
         self.overlays.clear();
         self.bar_gpu_surface.take();
         self.wallpaper_surface.take();
+        self.backdrop_surface.take();
         if let Some(ti) = self.text_input.take() {
             ti.destroy();
         }
@@ -1360,6 +1502,7 @@ impl HostState {
                 rendered_path: None,
                 rendered_phys: (0, 0),
                 rendered_logical: (0, 0),
+                rendered_sigma: None,
             });
             let _ = self.conn.flush();
         } else {
@@ -1368,116 +1511,80 @@ impl HostState {
     }
 
     fn commit_ready_wallpaper_if_needed(&mut self) {
-        let Some(ws) = &mut self.wallpaper_surface else {
-            return;
-        };
-        if !ws.configured || ws.logical_w == 0 || ws.logical_h == 0 {
-            return;
-        }
-
-        let phys_w = ((ws.logical_w as f32) * ws.scale).round().max(1.0) as u32;
-        let phys_h = ((ws.logical_h as f32) * ws.scale).round().max(1.0) as u32;
-        let cur_logical = (ws.logical_w, ws.logical_h);
-
         let ready = self.app.ready_wallpaper();
-        let needs_decode = ready
-            .as_ref()
-            .is_none_or(|r| r.phys_w != phys_w || r.phys_h != phys_h);
-        if needs_decode {
-            self.app.on_wallpaper_viewport_size(phys_w, phys_h);
-            // If we already have a committed buffer from the previous scale (e.g. during live
-            // `niri msg output scale` transition), immediately update `wp_viewport.set_destination`
-            // so the wallpaper never clips or drifts while any async resize completes.
-            if ws.rendered_phys.0 > 0 && ws.rendered_phys.1 > 0 && ws.rendered_logical != cur_logical
-            {
-                if let Some(vp) = &ws.viewport {
-                    vp.set_destination(ws.logical_w as i32, ws.logical_h as i32);
-                } else {
-                    ws.layer
-                        .wl_surface()
-                        .set_buffer_scale(ws.scale.round().max(1.0) as i32);
-                }
-                ws.layer.wl_surface().damage_buffer(
-                    0,
-                    0,
-                    ws.rendered_phys.0 as i32,
-                    ws.rendered_phys.1 as i32,
-                );
-                ws.layer.commit();
-                ws.rendered_logical = cur_logical;
-                let _ = self.conn.flush();
-            }
-            return;
-        }
-        let Some(ready) = ready else {
-            return;
-        };
-
-        if ws.rendered_path.as_ref() == Some(&ready.path)
-            && ws.rendered_phys == (ready.phys_w, ready.phys_h)
+        if let Some((w, h)) =
+            self.wallpaper_surface
+                .as_mut()
+                .and_then(|ws| ws.commit(ready, false, &self.shm, &self.conn))
         {
-            if ws.rendered_logical == cur_logical {
-                return;
-            }
-            // Same physical resolution (e.g. 1920x1080 @ 1.0x -> 1536x864 @ 1.25x): keep the
-            // existing wl_shm buffer zero-copy and commit the updated logical viewport destination!
-            if let Some(vp) = &ws.viewport {
-                vp.set_destination(ws.logical_w as i32, ws.logical_h as i32);
-            } else {
-                ws.layer
-                    .wl_surface()
-                    .set_buffer_scale(ws.scale.round().max(1.0) as i32);
-            }
-            ws.layer.wl_surface().damage_buffer(
-                0,
-                0,
-                ready.phys_w as i32,
-                ready.phys_h as i32,
-            );
-            ws.layer.commit();
-            ws.rendered_logical = cur_logical;
+            self.app.on_wallpaper_viewport_size(w, h);
+        }
+    }
+
+    fn sync_backdrop_surface(&mut self, qh: &QueueHandle<Self>) {
+        let desired = self.app.builtin_backdrop_path();
+        if desired != self.desired_backdrop {
+            self.desired_backdrop = desired.clone();
+        }
+
+        let Some(_path) = desired else {
+            self.backdrop_surface.take();
             let _ = self.conn.flush();
             return;
-        }
-
-        let stride = (ready.phys_w * 4) as i32;
-        let byte_len = ready.xrgb8888.len();
-        let mut pool = match SlotPool::new(byte_len, &self.shm) {
-            Ok(p) => p,
-            Err(err) => {
-                eprintln!("[sigv-render] wallpaper shm pool error: {err}");
-                return;
-            }
         };
-        let Ok((buffer, canvas)) = pool.create_buffer(
-            ready.phys_w as i32,
-            ready.phys_h as i32,
-            stride,
-            wl_shm::Format::Xrgb8888,
-        ) else {
-            return;
-        };
-        canvas.copy_from_slice(&ready.xrgb8888);
 
-        if let Some(vp) = &ws.viewport {
-            vp.set_destination(ws.logical_w as i32, ws.logical_h as i32);
+        if self.backdrop_surface.is_none() {
+            let wl_surf = self.compositor_state.create_surface(qh);
+            let viewport = self
+                .viewporter
+                .as_ref()
+                .map(|vp| vp.get_viewport(&wl_surf, qh, ()));
+            let frac_scale = self
+                .frac_scale_manager
+                .as_ref()
+                .map(|mgr| mgr.get_fractional_scale(&wl_surf, qh, ScaleTarget::Backdrop));
+            let layer = self.layer_shell.create_layer_surface(
+                qh,
+                wl_surf,
+                Layer::Background,
+                Some("sigv-backdrop"),
+                None,
+            );
+            layer.set_anchor(Anchor::TOP | Anchor::BOTTOM | Anchor::LEFT | Anchor::RIGHT);
+            layer.set_size(0, 0);
+            layer.set_exclusive_zone(-1);
+            layer.set_keyboard_interactivity(KeyboardInteractivity::None);
+            layer.commit();
+
+            self.backdrop_surface = Some(WallpaperSurface {
+                layer,
+                viewport,
+                _frac_scale: frac_scale,
+                pool: None,
+                logical_w: 0,
+                logical_h: 0,
+                scale: self.scale,
+                configured: false,
+                rendered_path: None,
+                rendered_phys: (0, 0),
+                rendered_logical: (0, 0),
+                rendered_sigma: None,
+            });
+            let _ = self.conn.flush();
         } else {
-            ws.layer
-                .wl_surface()
-                .set_buffer_scale(ws.scale.round().max(1.0) as i32);
+            self.commit_ready_backdrop_if_needed();
         }
+    }
 
-        let _ = buffer.attach_to(ws.layer.wl_surface());
-        ws.layer
-            .wl_surface()
-            .damage_buffer(0, 0, ready.phys_w as i32, ready.phys_h as i32);
-        ws.layer.commit();
-
-        ws.pool = Some(pool);
-        ws.rendered_path = Some(ready.path.clone());
-        ws.rendered_phys = (ready.phys_w, ready.phys_h);
-        ws.rendered_logical = cur_logical;
-        let _ = self.conn.flush();
+    fn commit_ready_backdrop_if_needed(&mut self) {
+        let ready = self.app.ready_wallpaper();
+        if let Some((w, h)) =
+            self.backdrop_surface
+                .as_mut()
+                .and_then(|ws| ws.commit(ready, true, &self.shm, &self.conn))
+        {
+            self.app.on_wallpaper_viewport_size(w, h);
+        }
     }
 
     fn sync_all_surfaces(&mut self, qh: &QueueHandle<Self>, now: Instant) {
@@ -1491,6 +1598,7 @@ impl HostState {
             return;
         }
         self.sync_wallpaper_surface(qh);
+        self.sync_backdrop_surface(qh);
 
         let desired_bar = self.app.bar_geometry();
         if desired_bar != self.bar_geom {
@@ -2167,6 +2275,8 @@ pub fn run_wayland_shell<A: ShellApp + 'static>(
         bar_layer,
         wallpaper_surface: None,
         desired_wallpaper: None,
+        backdrop_surface: None,
+        desired_backdrop: None,
         active_lock: None,
         overlays: BTreeMap::new(),
         text_engine: TextAndAtlasEngine::new(),
@@ -2311,6 +2421,15 @@ impl CompositorHandler for HostState {
             let phys_h = ((ws.logical_h as f32) * ws.scale).round().max(1.0) as u32;
             self.app.on_wallpaper_viewport_size(phys_w, phys_h);
             self.commit_ready_wallpaper_if_needed();
+        } else if let Some(ws) = &mut self.backdrop_surface
+            && surface.id() == ws.layer.wl_surface().id()
+            && ws._frac_scale.is_none()
+        {
+            ws.scale = factor;
+            let phys_w = ((ws.logical_w as f32) * ws.scale).round().max(1.0) as u32;
+            let phys_h = ((ws.logical_h as f32) * ws.scale).round().max(1.0) as u32;
+            self.app.on_wallpaper_viewport_size(phys_w, phys_h);
+            self.commit_ready_backdrop_if_needed();
         } else if let Some(lock) = &mut self.active_lock
             && let Some(entry) = lock
                 .surfaces
@@ -2529,6 +2648,10 @@ impl LayerShellHandler for HostState {
             && wl_id == ws.layer.wl_surface().id()
         {
             self.wallpaper_surface.take();
+        } else if let Some(ws) = &self.backdrop_surface
+            && wl_id == ws.layer.wl_surface().id()
+        {
+            self.backdrop_surface.take();
         } else if let Some(sid) = self.surface_id_for_wl(layer.wl_surface()) {
             self.overlays.remove(&sid);
         }
@@ -2573,6 +2696,18 @@ impl LayerShellHandler for HostState {
             let phys_h = ((ws.logical_h as f32) * ws.scale).round().max(1.0) as u32;
             self.app.on_wallpaper_viewport_size(phys_w, phys_h);
             self.commit_ready_wallpaper_if_needed();
+        } else if let Some(ws) = &mut self.backdrop_surface
+            && wl_id == ws.layer.wl_surface().id()
+            && configure.new_size.0 > 0
+            && configure.new_size.1 > 0
+        {
+            ws.logical_w = configure.new_size.0;
+            ws.logical_h = configure.new_size.1;
+            ws.configured = true;
+            let phys_w = ((ws.logical_w as f32) * ws.scale).round().max(1.0) as u32;
+            let phys_h = ((ws.logical_h as f32) * ws.scale).round().max(1.0) as u32;
+            self.app.on_wallpaper_viewport_size(phys_w, phys_h);
+            self.commit_ready_backdrop_if_needed();
         } else if let Some(sid) = self.surface_id_for_wl(layer.wl_surface())
             && let Some(ov) = self.overlays.get_mut(&sid)
         {
@@ -3283,6 +3418,17 @@ impl Dispatch<WpFractionalScaleV1, ScaleTarget> for HostState {
                         let phys_h = ((ws.logical_h as f32) * ws.scale).round().max(1.0) as u32;
                         state.app.on_wallpaper_viewport_size(phys_w, phys_h);
                         state.commit_ready_wallpaper_if_needed();
+                    }
+                }
+                ScaleTarget::Backdrop => {
+                    if let Some(ws) = &mut state.backdrop_surface
+                        && (new_scale - ws.scale).abs() > 0.001
+                    {
+                        ws.scale = new_scale;
+                        let phys_w = ((ws.logical_w as f32) * ws.scale).round().max(1.0) as u32;
+                        let phys_h = ((ws.logical_h as f32) * ws.scale).round().max(1.0) as u32;
+                        state.app.on_wallpaper_viewport_size(phys_w, phys_h);
+                        state.commit_ready_backdrop_if_needed();
                     }
                 }
                 ScaleTarget::Overlay(sid) => {

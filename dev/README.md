@@ -48,13 +48,55 @@ niri-session
 /mnt/sigv/dev/vm-run-sigv.sh
 ```
 
-### 4. Hot-reload `sigv-daemon` (~1s, without closing nested Niri)
+### 4. Release bundle for real Niri testing
+
+```bash
+# Build release binaries, stage bin/helpers/contrib/docs, tar.gz + sha256
+./dev/release.sh
+
+# Output:
+# target/release-bundle/sigv-<version>-<arch>/
+# target/release-bundle/sigv-<version>-<arch>.tar.gz
+# target/release-bundle/sha256sums.txt
+
+# Install the bundle to ~/.local (or any prefix)
+target/release-bundle/sigv-<version>-<arch>/install.sh --prefix=~/.local
+```
+
+### 5. Refresh the running shell inside real Niri
+
+```bash
+# From a terminal inside the real Niri session:
+./dev/refresh-shell.sh --build --install
+
+# Already built + installed:
+./dev/refresh-shell.sh
+
+# Systemd user unit instead of a Niri-spawned daemon:
+./dev/refresh-shell.sh --service=sigv-daemon.service
+```
+
+`refresh-shell.sh` refuses `SIGV_ISOLATED=1`; use `./dev/reload-daemon.sh` for the nested sandbox.
+It installs helpers to `$XDG_DATA_HOME/sigv/helpers` (or `~/.local/share/sigv/helpers`) so the
+daemon can find them after packaging.
+
+### 6. Bluetooth keyboard rescue (SIGV-independent)
+
+`contrib/niri/sigv-bt-keyboard` connects already-paired/trusted keyboards and mice at Niri
+startup, before/without `sigv-daemon`. It is installed by the release bundle and
+`refresh-shell.sh --install`, and the default session KDL starts it. Test read-only:
+
+```bash
+./contrib/niri/sigv-bt-keyboard --dry-run
+```
+
+### 7. Hot-reload `sigv-daemon` (~1s, without closing nested Niri)
 From another host terminal while nested Niri is open:
 ```bash
 ./dev/reload-daemon.sh
 ```
 
-### 4. Inject mock D-Bus scenarios into the active nested Niri sandbox
+### 8. Inject mock D-Bus scenarios into the active nested Niri sandbox
 ```bash
 source /tmp/sigv-dev-latest/env.sh
 ./dev/mock-bus/.venv/bin/python ./dev/sigv-dev.py emit battery 8

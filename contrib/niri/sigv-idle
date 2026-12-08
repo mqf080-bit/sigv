@@ -1,0 +1,68 @@
+#!/usr/bin/env bash
+# SIGV idle policy for Niri 26.04.
+#
+# Niri exposes ext-idle-notify-v1; swayidle consumes it. This helper keeps the
+# policy in one place and reads ~/.config/sigv/power.toml:
+#   idle_dim_secs  -> dim backlight (brightnessctl --save/--restore)
+#   idle_lock_secs -> sigv lock
+#   lock_on_sleep  -> sigv lock before sleep
+#   inhibit_idle_lock -> skip dim/lock while "Keep Awake" is active
+#
+# It is intentionally a separate process: SIGV's control center still owns the
+# Keep Awake tile, and swayidle owns the compositor idle notification.
+set -euo pipefail
+
+CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/sigv"
+CONFIG="${SIGV_IDLE_CONFIG:-$CONFIG_DIR/power.toml}"
+SIGV="${SIGV_BIN:-$HOME/.local/bin/sigv}"
+BRIGHTNESS="${BRIGHTNESSCTL_BIN:-brightnessctl}"
+
+read_secs() {
+    local key="$1"
+    awk -F= -v k="$key" '
+        $1 ~ "^[[:space:]]*" k "[[:space:]]*$" {
+            gsub(/[^0-9]/, "", $2)
+            if ($2 != "") print $2 + 0
+            exit
+        }
+    ' "$CONFIG" 2>/dev/null
+}
+
+read_true() {
+    local key="$1"
+    grep -Eq "^[[:space:]]*${key}[[:space:]]*=[[:space:]]*true([[:space:]]|$)" "$CONFIG" 2>/dev/null
+}
+
+command -v swayidle >/dev/null 2>&1 || {
+    echo "sigv-idle: swayidle is not installed" >&2
+    exit 1
+}
+
+DIM="${SIGV_IDLE_DIM_SECS:-$(read_secs idle_dim_secs)}"
+LOCK="${SIGV_IDLE_LOCK_SECS:-$(read_secs idle_lock_secs)}"
+DIM="${DIM:-0}"
+LOCK="${LOCK:-0}"
+
+if [ "$LOCK" -le 0 ]; then
+    exit 0
+fi
+
+INHIBIT_RE='^[[:space:]]*inhibit_idle_lock[[:space:]]*=[[:space:]]*true([[:space:]]|$)'
+DIM_CMD="if ! grep -Eq '$INHIBIT_RE' '$CONFIG'; then '$BRIGHTNESS' --save --class=backlight set 15% >/dev/null 2>&1; fi"
+RESTORE_CMD="'$BRIGHTNESS' --restore --class=backlight >/dev/null 2>&1"
+LOCK_CMD="${SIGV_IDLE_LOCK_CMD:-if ! grep -Eq '$INHIBIT_RE' '$CONFIG'; then '$SIGV' lock; fi}"
+
+args=(-w)
+
+if [ "$DIM" -gt 0 ]; then
+    args+=(timeout "$DIM" "$DIM_CMD")
+    args+=(resume "$RESTORE_CMD")
+fi
+
+args+=(timeout "$LOCK" "$LOCK_CMD")
+
+if read_true lock_on_sleep; then
+    args+=(before-sleep "$SIGV lock")
+fi
+
+exec swayidle "${args[@]}"

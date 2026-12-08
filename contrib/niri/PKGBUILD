@@ -1,0 +1,25 @@
+# Maintainer: SIGV
+# Optional Arch package asset for the SIGV-owned NiriMod launcher.
+#
+# It does not vendor or rebuild NiriMod: install the upstream `nirimod` package
+# (AUR: nirimod-git) first. This package adds the staging wrapper that keeps
+# ~/.config/niri/sigv-theme.kdl out of NiriMod's write path.
+pkgname=sigv-nirimod
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="SIGV launcher for NiriMod that keeps the generated niri theme read-only"
+arch=('any')
+url="https://github.com/srinivasr/nirimod"
+license=('MIT')
+depends=('bash' 'nirimod')
+optdepends=('sigv: re-assert the SIGV theme include and reload niri after NiriMod exits')
+source=('sigv-nirimod'
+        'sigv-nirimod.desktop')
+sha256sums=('9981b1e13469957340b17a4ac029d55de975c8a74be19181f322f005fbb80b1c'
+            '3afcd98fd28bc71edf0724f4e4bac342d6d079e38b862d97881314d8d08b930d')
+
+package() {
+    install -Dm755 "$srcdir/sigv-nirimod" "$pkgdir/usr/bin/sigv-nirimod"
+    install -Dm644 "$srcdir/sigv-nirimod.desktop" \
+        "$pkgdir/usr/share/applications/io.github.nirimod.SIGV.desktop"
+}

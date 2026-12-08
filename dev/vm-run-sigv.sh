@@ -54,6 +54,8 @@ mkdir -p "$HOME/.local/bin" "$HOME/.config/sigv" "$HOME/.config/niri" "$HOME/Pic
 ln -sfn "$BIN_DIR/sigv-daemon" "$HOME/.local/bin/sigv-daemon"
 ln -sfn "$BIN_DIR/sigv" "$HOME/.local/bin/sigv"
 ln -sfn "$BIN_DIR/sigv-settings" "$HOME/.local/bin/sigv-settings"
+ln -sfn "$REPO_ROOT/contrib/niri/sigv-bt-keyboard" "$HOME/.local/bin/sigv-bt-keyboard"
+ln -sfn "$REPO_ROOT/contrib/niri/sigv-idle" "$HOME/.local/bin/sigv-idle"
 echo "[sigv-vm] linked binaries from $BIN_DIR -> ~/.local/bin/"
 
 # Seed initial TOML config on first run (never overwrite user edits afterwards)

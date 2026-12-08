@@ -114,6 +114,14 @@ pub struct ThemeConfig {
     /// Additional wallpaper library folders scanned by `sigv-settings` (defaults to `~/Pictures/Wallpapers`).
     #[serde(default)]
     pub wallpaper_dirs: Vec<PathBuf>,
+    /// Emit a blurred copy of the built-in wallpaper on `sigv-backdrop`. Requires the
+    /// `place-within-backdrop` layer rule in the Niri config; the daemon verifies that
+    /// rule before mapping the extra background surface.
+    #[serde(default = "default_true")]
+    pub backdrop_blur: bool,
+    /// Gaussian blur strength used for the backdrop copy (clamped at use time).
+    #[serde(default = "default_backdrop_blur_sigma")]
+    pub backdrop_blur_sigma: f32,
     /// Light-mode mineral film grain intensity (`0.000` Eco, `0.032` Standard, `0.060` Heavy).
     pub grain_opacity: f32,
     /// Locked 6-preset monumental display clock font ID (`"01"`..`"06"`, default `"01"`).
@@ -136,6 +144,8 @@ impl Default for ThemeConfig {
             wallpaper_backend: WallpaperBackend::Builtin,
             wallpaper: None,
             wallpaper_dirs: Vec::new(),
+            backdrop_blur: true,
+            backdrop_blur_sigma: default_backdrop_blur_sigma(),
             grain_opacity: 0.032,
             display_font: "01".into(),
         }
@@ -277,6 +287,10 @@ fn default_widget_height() -> u32 {
 
 fn default_true() -> bool {
     true
+}
+
+fn default_backdrop_blur_sigma() -> f32 {
+    18.0
 }
 
 fn default_ics_refresh_mins() -> u32 {
@@ -765,6 +779,49 @@ pub mod niri_kdl {
         )
     }
 
+    /// Whether the Niri config places a `sigv-backdrop` background surface into the
+    /// overview backdrop. Scoped to a single top-level `layer-rule` block so an unrelated
+    /// `place-within-backdrop` cannot accidentally enable the SIGV surface.
+    pub fn has_sigv_backdrop_rule(src: &str) -> bool {
+        let mut depth = 0i32;
+        let mut in_rule = false;
+        let mut has_namespace = false;
+        let mut has_place = false;
+
+        for line in src.lines() {
+            let raw = line.split("//").next().unwrap_or("");
+            let code = code_without_strings(raw);
+            let trimmed = code.trim_start();
+            if depth == 0
+                && trimmed.starts_with("layer-rule")
+                && trimmed["layer-rule".len()..].trim_start().starts_with('{')
+            {
+                in_rule = true;
+                has_namespace = false;
+                has_place = false;
+            }
+            if in_rule {
+                if raw.contains("namespace=\"^sigv-backdrop$\"")
+                    || raw.contains("namespace=\"sigv-backdrop\"")
+                {
+                    has_namespace = true;
+                }
+                if raw.contains("place-within-backdrop true") {
+                    has_place = true;
+                }
+            }
+            depth += code.matches('{').count() as i32 - code.matches('}').count() as i32;
+            if in_rule && depth <= 0 {
+                if has_namespace && has_place {
+                    return true;
+                }
+                in_rule = false;
+                depth = 0;
+            }
+        }
+        false
+    }
+
     /// Generate a Niri `output` KDL block matching a display configuration.
     pub fn format_output_block(
         name: &str,
@@ -1136,6 +1193,8 @@ mod tests {
         assert_eq!(cfg.theme.material, Material::Blur);
         assert!(cfg.theme.outline_1px);
         assert!((cfg.theme.grain_opacity - 0.032).abs() < 1e-6);
+        assert!(cfg.theme.backdrop_blur);
+        assert!((cfg.theme.backdrop_blur_sigma - 18.0).abs() < 1e-6);
         assert_eq!(cfg.theme.display_font, "01");
         assert_eq!(cfg.bar.edge, BarEdge::Bottom);
         assert_eq!(cfg.bar.form, BarForm::Rail);
@@ -1208,6 +1267,41 @@ mod tests {
     }
 
     #[test]
+    fn backdrop_rule_requires_namespace_and_place_in_same_block() {
+        use niri_kdl::has_sigv_backdrop_rule;
+
+        let good = r#"layer-rule {
+    match namespace="^sigv-"
+    background-effect {
+        blur true
+    }
+}
+layer-rule {
+    match namespace="^sigv-backdrop$"
+    place-within-backdrop true
+}
+"#;
+        assert!(has_sigv_backdrop_rule(good));
+
+        let separate = r#"layer-rule {
+    match namespace="^sigv-backdrop$"
+}
+layer-rule {
+    match namespace="^wallpaper$"
+    place-within-backdrop true
+}
+"#;
+        assert!(!has_sigv_backdrop_rule(separate));
+
+        let commented = r#"// layer-rule {
+//     match namespace="^sigv-backdrop$"
+//     place-within-backdrop true
+// }
+"#;
+        assert!(!has_sigv_backdrop_rule(commented));
+    }
+
+    #[test]
     fn theme_include_moves_after_last_top_level_layout() {
         use niri_kdl::{ThemeIncludeState, ensure_theme_include, theme_include_state};
 
@@ -1266,6 +1360,38 @@ include optional=true "sigv-theme.kdl"
         assert!(changed);
         assert_eq!(fixed.matches("sigv-theme.kdl").count(), 1);
         assert_eq!(theme_include_state(&fixed), ThemeIncludeState::Ok);
+    }
+
+    #[test]
+    fn theme_include_accepts_nirimod_normalized_output() {
+        use niri_kdl::{ThemeIncludeState, ensure_theme_include, theme_include_state};
+
+        // NiriMod writes the optional flag after the path and rewrites raw strings /
+        // empty blocks. The include scanner must still recognize that as ordered and
+        // must not churn the file on a no-op `sigv doctor --fix`.
+        let src = r#"layout {
+    gaps 12
+    window-rule {
+        match app-id=r"^foo$"
+        default-column-width {
+        }
+    }
+}
+include "sigv-theme.kdl" optional=true
+"#;
+        assert_eq!(theme_include_state(src), ThemeIncludeState::Ok);
+        assert_eq!(ensure_theme_include(src), (src.to_string(), false));
+
+        let before = r#"include "sigv-theme.kdl" optional=true
+layout {
+    gaps 12
+}
+"#;
+        assert_eq!(theme_include_state(before), ThemeIncludeState::BeforeLayout);
+        let (fixed, changed) = ensure_theme_include(before);
+        assert!(changed);
+        assert_eq!(theme_include_state(&fixed), ThemeIncludeState::Ok);
+        assert!(fixed.find("gaps 12").unwrap() < fixed.find("sigv-theme.kdl").unwrap());
     }
 
     #[test]

@@ -39,6 +39,13 @@ if [[ -z "$SIGV_BIN" && -x "$REPO_ROOT/target/release/sigv" ]]; then
 fi
 
 mkdir -p "$NIRI_DIR" "$SIGV_DIR"
+BIN_DIR="${XDG_BIN_HOME:-$HOME/.local/bin}"
+if [[ "$DRY_RUN" == "0" ]]; then
+    install -d "$BIN_DIR"
+    install -m755 "$REPO_ROOT/contrib/niri/sigv-bt-keyboard" "$BIN_DIR/sigv-bt-keyboard"
+    install -m755 "$REPO_ROOT/contrib/niri/sigv-idle" "$BIN_DIR/sigv-idle"
+fi
+
 if [[ ! -f "$NIRI_DIR/config.kdl" ]]; then
     echo "fresh Niri config -> $NIRI_DIR/config.kdl"
     if [[ "$DRY_RUN" == "0" ]]; then

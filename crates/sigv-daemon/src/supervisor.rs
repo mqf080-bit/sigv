@@ -344,6 +344,22 @@ fn resolve_helpers_dir(configured: &Path) -> PathBuf {
             return candidate;
         }
     }
+    // Installed bundle layout: $XDG_DATA_HOME/sigv/helpers (default ~/.local/share/sigv/helpers).
+    let data_home = std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")));
+    if let Some(data_home) = data_home {
+        let candidate = data_home.join("sigv").join(configured);
+        if candidate.exists() {
+            return candidate;
+        }
+    }
+    for system_data in ["/usr/local/share/sigv", "/usr/share/sigv"] {
+        let candidate = PathBuf::from(system_data).join(configured);
+        if candidate.exists() {
+            return candidate;
+        }
+    }
     configured.to_path_buf()
 }
 

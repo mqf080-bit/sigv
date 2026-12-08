@@ -186,6 +186,7 @@ pub struct LauncherController {
     scroll_offset: usize,
     wheel_accum: f64,
     apps_loaded: bool,
+    refresh_apps_on_open: bool,
     apps: Vec<DesktopApp>,
     icon_cache: DesktopIconCache,
     configured_pins: Option<Vec<String>>,
@@ -215,6 +216,7 @@ impl Default for LauncherController {
             scroll_offset: 0,
             wheel_accum: 0.0,
             apps_loaded: false,
+            refresh_apps_on_open: true,
             apps: Vec::new(),
             icon_cache: DesktopIconCache::new(),
             configured_pins: None,
@@ -288,7 +290,10 @@ impl LauncherController {
     }
 
     pub fn open(&mut self, comp: &CompositorSnapshot, motion: MotionSpec, now: Instant) {
-        if !self.apps_loaded {
+        // Rescan on every open so apps installed after the daemon started (or a
+        // fresh .desktop file) appear without restarting the shell. The scan is
+        // small and only runs on an explicit user action.
+        if self.refresh_apps_on_open {
             self.apps = scan_desktop_entries();
             self.apps_loaded = true;
         }
@@ -3251,6 +3256,7 @@ mod tests {
         let now = Instant::now();
         let mut lc = LauncherController {
             apps_loaded: true,
+            refresh_apps_on_open: false,
             apps: vec![
                 DesktopApp {
                     desktop_id: "firefox".into(),

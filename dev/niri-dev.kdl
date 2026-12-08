@@ -48,6 +48,12 @@ layer-rule {
     }
 }
 
+// SIGV blurred wallpaper copy for the Niri overview backdrop (`theme.toml: backdrop_blur = true`).
+layer-rule {
+    match namespace="^sigv-backdrop$"
+    place-within-backdrop true
+}
+
 binds {
     // Open a terminal inside the nested Niri window to test window tiling & occlusion
     Mod+T { spawn-sh "command -v kitty >/dev/null && exec kitty || command -v alacritty >/dev/null && exec alacritty || exec konsole"; }

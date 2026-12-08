@@ -252,12 +252,13 @@ impl PowerProfile {
     }
 }
 
-/// System power action executed via `org.freedesktop.login1.Manager` (guarded by `LiveDomain::Power`).
+/// System session/power action executed via `org.freedesktop.login1.Manager` (guarded by `LiveDomain::Power`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum SystemPowerAction {
     Reboot,
     PowerOff,
+    Logout,
 }
 
 /// Aggregated live snapshot of hardware, media, and tray state hydrated over D-Bus.

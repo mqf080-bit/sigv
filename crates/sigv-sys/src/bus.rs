@@ -935,17 +935,41 @@ async fn handle_command(
             let method = match action {
                 SystemPowerAction::Reboot => "Reboot",
                 SystemPowerAction::PowerOff => "PowerOff",
+                SystemPowerAction::Logout => "TerminateSession",
             };
             if let Some(sys_bus) = &routes.real_system {
-                let _ = sys_bus
-                    .call_method(
-                        Some("org.freedesktop.login1"),
-                        "/org/freedesktop/login1",
-                        Some("org.freedesktop.login1.Manager"),
-                        method,
-                        &(false,),
-                    )
-                    .await;
+                match action {
+                    SystemPowerAction::Reboot | SystemPowerAction::PowerOff => {
+                        let _ = sys_bus
+                            .call_method(
+                                Some("org.freedesktop.login1"),
+                                "/org/freedesktop/login1",
+                                Some("org.freedesktop.login1.Manager"),
+                                method,
+                                &(false,),
+                            )
+                            .await;
+                    }
+                    SystemPowerAction::Logout => {
+                        let Ok(session) = std::env::var("XDG_SESSION_ID") else {
+                            eprintln!("[sigv-sys] logout blocked: XDG_SESSION_ID is unset");
+                            return (false, mask);
+                        };
+                        if session.trim().is_empty() {
+                            eprintln!("[sigv-sys] logout blocked: XDG_SESSION_ID is empty");
+                            return (false, mask);
+                        }
+                        let _ = sys_bus
+                            .call_method(
+                                Some("org.freedesktop.login1"),
+                                "/org/freedesktop/login1",
+                                Some("org.freedesktop.login1.Manager"),
+                                method,
+                                &(session.as_str(),),
+                            )
+                            .await;
+                    }
+                }
             }
         }
         SysCommand::SystemSuspend => {

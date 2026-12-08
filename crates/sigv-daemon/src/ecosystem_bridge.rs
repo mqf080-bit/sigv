@@ -1,14 +1,18 @@
 //! Ecosystem theme bridge syncing SIGV's live OKLCH palette and polarity into:
 //! 1. `wofi` (`sigv-style.css` + `sigv-config`) for 0px architectural `cliphist` & Emoji pickers
-//! 2. `qt6ct` (`colors/sigv.conf` + `qt6ct.conf` with `breeze` / `breeze-dark` icons) so Dolphin
-//!    and Qt6 apps stay polarity-locked under Niri without ever touching KDE's `kdeglobals`
-//! 3. `$SIGV_CONFIG_DIR/palette.env` for `slurp` screenshot borders and custom user scripts
+//! 2. `qt6ct` (`colors/sigv.conf` + `qt6ct.conf` with `breeze` / `breeze-dark` icons) for
+//!    non-KDE Qt6 apps. KDE apps (Dolphin/Kate/Ark) still read `kdeglobals`; qt6ct does not
+//!    override those apps.
+//! 3. GTK3/GTK4 `sigv-colors.css` and the GNOME/GTK portal color scheme + accent, so
+//!    Flatpak Firefox/Zen and native GTK apps follow SIGV polarity/chroma.
+//! 4. `$SIGV_CONFIG_DIR/palette.env` for `slurp` screenshot borders and custom user scripts
 //!
 //! Strictly sandbox-safe: when `SIGV_ISOLATED=1`, all exports resolve inside the sandbox
 //! `XDG_CONFIG_HOME` directory and never mutate host user configs.
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 use sigv_chroma::{PolarityTokens, Rgba8};
 use sigv_config::{Polarity, SigvConfig};
@@ -66,6 +70,12 @@ pub fn sync_ecosystem_themes(config: &SigvConfig, config_dir: &Path, tokens: &Po
         let _ = write_if_changed(&qt6ct_conf_path, &updated);
     }
 
+    // GTK / portal is a separate pipeline from Qt/KDE. This is the SIGV-owned side:
+    // generate GTK CSS and set the GNOME/GTK portal values used by Flatpak browsers.
+    if config.theme.sync_portal_color_scheme {
+        sync_gtk_theme(&xdg_root, &v2);
+    }
+
     // Niri focus-ring / border theme snippet (included from the user's config.kdl).
     // Niri 26.04 merges included sections per-property, so this only overrides colors.
     let niri_theme = render_niri_theme(&v2);
@@ -83,6 +93,153 @@ pub fn sync_ecosystem_themes(config: &SigvConfig, config_dir: &Path, tokens: &Po
 
     let env_text = render_palette_env(config, &xdg_root, &v2);
     let _ = write_if_changed(&config_dir.join("palette.env"), &env_text);
+}
+
+/// Write SIGV GTK3/GTK4 color overrides and mirror polarity/accent into the GNOME/GTK
+/// portal values consumed by Flatpak Firefox/Zen. `SIGV_ISOLATED` never touches host
+/// `gsettings`; the sandbox only receives the CSS files.
+fn sync_gtk_theme(xdg_root: &Path, v2: &V2Tokens) {
+    let css = render_gtk_colors_css(v2);
+    for dir_name in ["gtk-3.0", "gtk-4.0"] {
+        let dir = xdg_root.join(dir_name);
+        let _ = fs::create_dir_all(&dir);
+        let _ = write_if_changed(&dir.join("sigv-colors.css"), &css);
+
+        let gtk_css = dir.join("gtk.css");
+        let mut existing = fs::read_to_string(&gtk_css).unwrap_or_default();
+        if !existing.contains("sigv-colors.css") {
+            if !existing.is_empty() && !existing.ends_with('\n') {
+                existing.push('\n');
+            }
+            existing.push_str("@import 'sigv-colors.css';\n");
+            let _ = write_if_changed(&gtk_css, &existing);
+        }
+    }
+
+    if std::env::var_os("SIGV_ISOLATED").is_none() {
+        set_gsetting(
+            "color-scheme",
+            if v2.dark { "prefer-dark" } else { "prefer-light" },
+        );
+        set_gsetting("accent-color", gnome_accent_for(v2.sig_vivid));
+        set_gsetting("gtk-theme", if v2.dark { "adw-gtk3-dark" } else { "adw-gtk3" });
+    }
+}
+
+fn set_gsetting(key: &str, value: &str) {
+    let _ = Command::new("gsettings")
+        .args(["set", "org.gnome.desktop.interface", key, value])
+        .status();
+}
+
+/// GNOME 47+ only accepts a fixed accent enum; pick the nearest built-in to SIGV vivid.
+fn gnome_accent_for(c: Rgba8) -> &'static str {
+    const ACCENTS: [(&str, (u8, u8, u8)); 9] = [
+        ("blue", (53, 132, 228)),
+        ("teal", (33, 144, 164)),
+        ("green", (58, 148, 74)),
+        ("yellow", (200, 136, 0)),
+        ("orange", (237, 91, 0)),
+        ("red", (230, 45, 66)),
+        ("pink", (213, 97, 153)),
+        ("purple", (145, 65, 172)),
+        ("slate", (111, 131, 150)),
+    ];
+    let mut best = ACCENTS[0].0;
+    let mut best_d = u32::MAX;
+    for (name, (r, g, b)) in ACCENTS {
+        let dr = c.r as i32 - r as i32;
+        let dg = c.g as i32 - g as i32;
+        let db = c.b as i32 - b as i32;
+        let d = (dr * dr + dg * dg + db * db) as u32;
+        if d < best_d {
+            best_d = d;
+            best = name;
+        }
+    }
+    best
+}
+
+/// GTK3/GTK4 color definitions derived from SIGV's V2 tokens. The generated file is
+/// appended after the distro/theming `colors.css`, so SIGV wins without replacing the
+/// theme's structural CSS.
+fn render_gtk_colors_css(v2: &V2Tokens) -> String {
+    let bg = rgba_hex(v2.surface_base_solid);
+    let elev = rgba_hex(v2.surface_elevated_solid);
+    let fg = rgba_hex(v2.text_primary);
+    let fg_sec = rgba_hex(v2.text_secondary);
+    let muted = rgba_hex(v2.text_muted);
+    let vivid = rgba_hex(v2.sig_vivid);
+    let on_vivid = rgba_hex(v2.on_vivid);
+    let hair = rgba_hex(v2.border_hairline);
+    let outline = rgba_hex(v2.outline);
+
+    format!(
+        concat!(
+            "/* Auto-generated by sigv-daemon. Do not edit. */\n",
+            "@define-color theme_bg_color {bg};\n",
+            "@define-color theme_fg_color {fg};\n",
+            "@define-color theme_base_color {bg};\n",
+            "@define-color theme_text_color {fg};\n",
+            "@define-color theme_selected_bg_color {vivid};\n",
+            "@define-color theme_selected_fg_color {on_vivid};\n",
+            "@define-color theme_unfocused_bg_color {bg};\n",
+            "@define-color theme_unfocused_fg_color {fg};\n",
+            "@define-color theme_unfocused_text_color {fg};\n",
+            "@define-color theme_unfocused_base_color {bg};\n",
+            "@define-color theme_unfocused_selected_bg_color {vivid};\n",
+            "@define-color theme_unfocused_selected_fg_color {on_vivid};\n",
+            "@define-color insensitive_bg_color {elev};\n",
+            "@define-color insensitive_fg_color {muted};\n",
+            "@define-color insensitive_base_color {bg};\n",
+            "@define-color borders {outline};\n",
+            "@define-color unfocused_borders {hair};\n",
+            "@define-color accent_color {vivid};\n",
+            "@define-color accent_bg_color {vivid};\n",
+            "@define-color accent_fg_color {on_vivid};\n",
+            "@define-color window_bg_color {bg};\n",
+            "@define-color window_fg_color {fg};\n",
+            "@define-color view_bg_color {bg};\n",
+            "@define-color view_fg_color {fg};\n",
+            "@define-color headerbar_bg_color {elev};\n",
+            "@define-color headerbar_fg_color {fg};\n",
+            "@define-color headerbar_backdrop_color {bg};\n",
+            "@define-color sidebar_bg_color {elev};\n",
+            "@define-color sidebar_fg_color {fg};\n",
+            "@define-color secondary_sidebar_bg_color {bg};\n",
+            "@define-color secondary_sidebar_fg_color {fg};\n",
+            "@define-color card_bg_color {elev};\n",
+            "@define-color card_fg_color {fg};\n",
+            "@define-color popover_bg_color {elev};\n",
+            "@define-color popover_fg_color {fg};\n",
+            "@define-color dialog_bg_color {elev};\n",
+            "@define-color dialog_fg_color {fg};\n",
+            "@define-color tooltip_bg_color {elev};\n",
+            "@define-color tooltip_fg_color {fg};\n",
+            "@define-color text_view_bg {bg};\n",
+            "@define-color destructive_bg_color #da4453;\n",
+            "@define-color destructive_fg_color #ffffff;\n",
+            "@define-color error_bg_color #da4453;\n",
+            "@define-color error_fg_color #ffffff;\n",
+            "@define-color warning_bg_color #f67400;\n",
+            "@define-color warning_fg_color #ffffff;\n",
+            "@define-color success_bg_color #27ae60;\n",
+            "@define-color success_fg_color #ffffff;\n",
+            "@define-color link_color {vivid};\n",
+            "@define-color link_visited_color {muted};\n",
+            "@define-color theme_text_secondary {fg_sec};\n",
+            "@define-color theme_text_muted {muted};\n",
+        ),
+        bg = bg,
+        elev = elev,
+        fg = fg,
+        fg_sec = fg_sec,
+        muted = muted,
+        vivid = vivid,
+        on_vivid = on_vivid,
+        hair = hair,
+        outline = outline,
+    )
 }
 
 /// Render an isolated-session `kdeglobals` from the matching Breeze palette, re-accented
@@ -559,5 +716,12 @@ mod tests {
             assert!(kdeglobals.contains("Theme=breeze-dark"));
             assert!(!kdeglobals.contains("61,174,233"));
         }
+
+        let gtk = render_gtk_colors_css(&v2);
+        assert!(gtk.contains("@define-color theme_selected_bg_color"));
+        assert!(gtk.contains(&rgba_hex(v2.sig_vivid)));
+        assert!(gtk.contains("@define-color accent_bg_color"));
+        assert_eq!(gnome_accent_for(Rgba8::rgb(86, 151, 255)), "blue");
+        assert_eq!(gnome_accent_for(Rgba8::rgb(33, 144, 164)), "teal");
     }
 }
