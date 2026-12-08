@@ -1,6 +1,8 @@
 //! Fast zero-GPU CLI client (`sigv`) speaking JSON-Lines over `$SIGV_RUNTIME_DIR/cli.sock`
 //! plus standalone offline tools (`sigv chroma`, `sigv motion`, `sigv config`).
 
+mod tools;
+
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -114,6 +116,11 @@ enum Command {
         /// Override config directory (defaults to $XDG_CONFIG_HOME/sigv).
         #[arg(long)]
         config_dir: Option<PathBuf>,
+    },
+    /// Run SIGV-skinned Wayland desktop utilities (clipboard, emoji, color, screenshot).
+    Tool {
+        #[command(subcommand)]
+        action: tools::ToolAction,
     },
 }
 
@@ -333,6 +340,22 @@ fn main() {
             }
             return;
         }
+        Command::Tool { action } => {
+            let rt_dir = args.runtime_dir.clone().unwrap_or_else(runtime_dir);
+            let sock = rt_dir.join(CLI_SOCKET_NAME);
+            match tools::run_tool(action, &sock) {
+                Ok(msg) => {
+                    if !msg.is_empty() && msg != "cancelled" {
+                        println!("{msg}");
+                    }
+                    return;
+                }
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    std::process::exit(1);
+                }
+            }
+        }
         _ => {}
     }
 
@@ -451,7 +474,10 @@ fn main() {
         },
         Command::Reload => CliRequest::Reload,
         Command::Shutdown => CliRequest::Shutdown,
-        Command::Chroma { .. } | Command::MotionExport { .. } | Command::ConfigDiff { .. } => {
+        Command::Chroma { .. }
+        | Command::MotionExport { .. }
+        | Command::ConfigDiff { .. }
+        | Command::Tool { .. } => {
             unreachable!()
         }
     };

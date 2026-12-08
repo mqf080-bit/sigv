@@ -101,8 +101,17 @@ pub struct ThemeConfig {
     pub hue_shift_deg: f64,
     pub chroma_ceiling: f64,
     pub sync_portal_color_scheme: bool,
+    /// Sync SIGV OKLCH palette & breeze/breeze-dark icon theme into `qt6ct` (isolated from KDE `kdeglobals`).
+    #[serde(default = "default_true")]
+    pub sync_qt6ct_theme: bool,
+    /// Sync SIGV 0px OKLCH stylesheet into `wofi/sigv-style.css` and `sigv/palette.env` for utility pickers.
+    #[serde(default = "default_true")]
+    pub sync_wofi_theme: bool,
     pub wallpaper_backend: WallpaperBackend,
     pub wallpaper: Option<PathBuf>,
+    /// Additional wallpaper library folders scanned by `sigv-settings` (defaults to `~/Pictures/Wallpapers`).
+    #[serde(default)]
+    pub wallpaper_dirs: Vec<PathBuf>,
     /// Light-mode mineral film grain intensity (`0.000` Eco, `0.032` Standard, `0.060` Heavy).
     pub grain_opacity: f32,
     /// Locked 6-preset monumental display clock font ID (`"01"`..`"06"`, default `"01"`).
@@ -120,8 +129,11 @@ impl Default for ThemeConfig {
             hue_shift_deg: 0.0,
             chroma_ceiling: 0.24,
             sync_portal_color_scheme: true,
+            sync_qt6ct_theme: true,
+            sync_wofi_theme: true,
             wallpaper_backend: WallpaperBackend::Builtin,
             wallpaper: None,
+            wallpaper_dirs: Vec::new(),
             grain_opacity: 0.032,
             display_font: "01".into(),
         }

@@ -241,6 +241,8 @@ enum AsyncBackendMsg {
         banner: Option<String>,
         tag: &'static str,
     },
+    WallpaperFilePicked(PathBuf),
+    WallpaperDirPicked(PathBuf),
 }
 
 /// Complete live state powering the native Wayland `sigv-settings` v2 window.
@@ -322,6 +324,10 @@ pub struct SettingsApp {
     pub selected_display: usize,
     pub niri_kdl_health: niri_kdl::NiriKdlHealth,
     pub wallpapers: Vec<WallpaperThumb>,
+    pub wall_page: usize,
+    pub wall_dir_editor_open: bool,
+    pub wall_dir_input: String,
+    pub wall_dir_focused: bool,
     pub status_banner: Option<String>,
     pub status_tag: &'static str,
     pub should_close: bool,
@@ -405,6 +411,10 @@ impl SettingsApp {
             selected_display: 0,
             niri_kdl_health,
             wallpapers,
+            wall_page: 0,
+            wall_dir_editor_open: false,
+            wall_dir_input: String::new(),
+            wall_dir_focused: false,
             status_banner: None,
             status_tag: "HOT-RELOAD SYNCED",
             should_close: false,
@@ -668,9 +678,91 @@ impl SettingsApp {
                         self.status_tag = tag;
                     }
                 }
+                AsyncBackendMsg::WallpaperFilePicked(path) => {
+                    if path.is_file() {
+                        self.config.theme.wallpaper = Some(path.clone());
+                        if let Some(parent) = path.parent() {
+                            let parent_buf = parent.to_path_buf();
+                            if !self.config.theme.wallpaper_dirs.contains(&parent_buf) {
+                                self.config.theme.wallpaper_dirs.push(parent_buf);
+                            }
+                        }
+                        self.reload_wallpapers();
+                        self.persist_and_refresh(format!(
+                            "Selected wallpaper {}",
+                            path.file_name().and_then(|s| s.to_str()).unwrap_or("image")
+                        ));
+                    }
+                }
+                AsyncBackendMsg::WallpaperDirPicked(dir) => {
+                    if dir.is_dir() {
+                        if !self.config.theme.wallpaper_dirs.contains(&dir) {
+                            self.config.theme.wallpaper_dirs.push(dir.clone());
+                        }
+                        self.reload_wallpapers();
+                        self.persist_and_refresh(format!("Added wallpaper folder {}", dir.display()));
+                    }
+                }
             }
         }
         true
+    }
+
+    pub fn reload_wallpapers(&mut self) {
+        self.wallpapers = discover_wallpapers(&self.config);
+        let max_page = self.wallpapers.len().saturating_sub(1) / 8;
+        if self.wall_page > max_page {
+            self.wall_page = max_page;
+        }
+    }
+
+    fn spawn_file_dialog(&mut self, pick_dir: bool) {
+        let Some(tx) = self.wakeup_tx.clone() else {
+            return;
+        };
+        let inbox = Arc::clone(&self.async_inbox);
+        let start_dir = self.primary_wallpaper_dir();
+        let _ = std::thread::Builder::new()
+            .name("sigv-wall-dialog".into())
+            .spawn(move || {
+                let chosen = run_native_picker_dialog(&start_dir, pick_dir);
+                if let Some(path) = chosen
+                    && let Ok(mut q) = inbox.lock()
+                {
+                    q.push(if pick_dir {
+                        AsyncBackendMsg::WallpaperDirPicked(path)
+                    } else {
+                        AsyncBackendMsg::WallpaperFilePicked(path)
+                    });
+                    let _ = tx.send("__async_inbox".to_string());
+                }
+            });
+    }
+
+    pub fn default_user_wallpaper_dir(&self) -> PathBuf {
+        std::env::var("HOME")
+            .ok()
+            .filter(|h| !h.is_empty())
+            .map(|h| PathBuf::from(h).join("Pictures/Wallpapers"))
+            .unwrap_or_else(|| PathBuf::from("Wallpapers"))
+    }
+
+    pub fn primary_wallpaper_dir(&self) -> PathBuf {
+        for dir in &self.config.theme.wallpaper_dirs {
+            if dir.is_dir() {
+                return dir.clone();
+            }
+        }
+        let user_default = self.default_user_wallpaper_dir();
+        if user_default.is_dir() {
+            return user_default;
+        }
+        if let Some(w) = self.wallpapers.first()
+            && let Some(p) = w.path.parent()
+        {
+            return p.to_path_buf();
+        }
+        user_default
     }
 
     fn spawn_async_power<F>(&mut self, busy_msg: &str, job: F)
@@ -823,8 +915,14 @@ impl SettingsApp {
     pub fn estimated_content_height(&self) -> f32 {
         match self.domain {
             DomainId::Appearance => {
-                let rows = self.wallpapers.len().div_ceil(4).max(1) as f32;
-                rows * 96.0 + 540.0
+                // Match the real scroll content: 106px per wallpaper row (96px tile + 10px gap),
+                // plus header/swatches/folders (139), the controls + ecosystem sections (631),
+                // and the scroll viewport's 20px top / 36px bottom padding.
+                let visible_count = self.wallpapers.len().min(8);
+                let rows = visible_count.div_ceil(4) as f32;
+                let pager_h = if self.wallpapers.len() > 8 { 36.0 } else { 0.0 };
+                let dir_ed_h = if self.wall_dir_editor_open { 50.0 } else { 0.0 };
+                rows * 106.0 + pager_h + dir_ed_h + 826.0
             }
             DomainId::Surfaces => 1100.0,
             DomainId::Widgets => {
@@ -1009,6 +1107,7 @@ impl SettingsApp {
                 self.wifi_pass_input.clear();
                 self.ics_input_focused = false;
                 self.eww_win_focused = false;
+                self.wall_dir_focused = false;
                 self.ensure_domain_hydrated(dom);
                 self.maybe_auto_scan_domain(dom);
                 return true;
@@ -1046,6 +1145,130 @@ impl SettingsApp {
         }
 
         // Appearance actions
+        if action == "wall:page:prev" {
+            self.wall_page = self.wall_page.saturating_sub(1);
+            return true;
+        }
+        if action == "wall:page:next" {
+            let max_page = self.wallpapers.len().saturating_sub(1) / 8;
+            if self.wall_page < max_page {
+                self.wall_page += 1;
+            }
+            return true;
+        }
+        if action == "wall:refresh" {
+            self.reload_wallpapers();
+            self.status_banner = Some(format!("Indexed {} wallpaper(s)", self.wallpapers.len()));
+            self.status_tag = "WALLPAPERS";
+            return true;
+        }
+        if action == "wall:open_folder" {
+            let target = self.primary_wallpaper_dir();
+            if !target.exists() {
+                let _ = std::fs::create_dir_all(&target);
+            }
+            let opener = if binary_in_path("dolphin") {
+                "dolphin"
+            } else {
+                "xdg-open"
+            };
+            let _ = Command::new(opener)
+                .arg(&target)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn();
+            self.status_banner = Some(format!("Opened {}", target.display()));
+            self.status_tag = "DOLPHIN";
+            return true;
+        }
+        if action == "wall:create_default_dir" {
+            let target = self.default_user_wallpaper_dir();
+            match std::fs::create_dir_all(&target) {
+                Ok(_) => {
+                    if !self.config.theme.wallpaper_dirs.contains(&target) {
+                        self.config.theme.wallpaper_dirs.push(target.clone());
+                    }
+                    self.reload_wallpapers();
+                    self.persist_and_refresh(format!("Created {}", target.display()));
+                }
+                Err(err) => {
+                    self.status_banner = Some(format!("Could not create folder: {err}"));
+                    self.status_tag = "ERROR";
+                }
+            }
+            return true;
+        }
+        if action == "wall:pick_file" {
+            if binary_in_path("kdialog") || binary_in_path("zenity") {
+                self.spawn_file_dialog(false);
+                self.status_banner = Some("Opening image picker dialog...".into());
+                self.status_tag = "WALLPAPERS";
+            } else {
+                self.wall_dir_editor_open = true;
+                self.wall_dir_focused = true;
+                self.status_banner = Some("Enter a wallpaper directory path below".into());
+                self.status_tag = "WALLPAPERS";
+            }
+            return true;
+        }
+        if action == "wall:dir:toggle_add" {
+            self.wall_dir_editor_open = !self.wall_dir_editor_open;
+            self.wall_dir_focused = self.wall_dir_editor_open;
+            self.search_focused = false;
+            self.ics_input_focused = false;
+            self.eww_win_focused = false;
+            return true;
+        }
+        if action == "wall:dir:browse" {
+            if binary_in_path("kdialog") || binary_in_path("zenity") {
+                self.spawn_file_dialog(true);
+                self.status_banner = Some("Opening folder picker dialog...".into());
+                self.status_tag = "WALLPAPERS";
+            } else {
+                self.wall_dir_focused = true;
+                self.status_banner = Some("Type a directory path and click ADD DIR".into());
+                self.status_tag = "WALLPAPERS";
+            }
+            return true;
+        }
+        if action == "wall:dir:focus" {
+            self.search_focused = false;
+            self.ics_input_focused = false;
+            self.eww_win_focused = false;
+            self.wall_dir_focused = true;
+            return true;
+        }
+        if action == "wall:dir:add" {
+            let expanded = expand_tilde_path(self.wall_dir_input.trim());
+            if expanded.is_dir() {
+                if !self.config.theme.wallpaper_dirs.contains(&expanded) {
+                    self.config.theme.wallpaper_dirs.push(expanded.clone());
+                }
+                self.wall_dir_input.clear();
+                self.wall_dir_focused = false;
+                self.wall_dir_editor_open = false;
+                self.reload_wallpapers();
+                self.persist_and_refresh(format!(
+                    "Added folder {} ({} wallpapers)",
+                    expanded.display(),
+                    self.wallpapers.len()
+                ));
+            } else {
+                self.status_banner = Some(format!("Directory not found: {}", expanded.display()));
+                self.status_tag = "INVALID PATH";
+            }
+            return true;
+        }
+        if let Some(idx_s) = action.strip_prefix("wall:dir:remove:")
+            && let Ok(idx) = idx_s.parse::<usize>()
+            && idx < self.config.theme.wallpaper_dirs.len()
+        {
+            self.config.theme.wallpaper_dirs.remove(idx);
+            self.reload_wallpapers();
+            self.persist_and_refresh("Removed wallpaper folder");
+            return true;
+        }
         if let Some(idx_str) = action.strip_prefix("wall:")
             && let Ok(idx) = idx_str.parse::<usize>()
             && let Some(w) = self.wallpapers.get(idx)
@@ -1053,6 +1276,28 @@ impl SettingsApp {
             let label = w.label.clone();
             self.config.theme.wallpaper = Some(w.path.clone());
             self.persist_and_refresh(format!("Wallpaper set to {label}"));
+            return true;
+        }
+        if action == "theme:qt6ct" {
+            self.config.theme.sync_qt6ct_theme = !self.config.theme.sync_qt6ct_theme;
+            self.persist_and_refresh("Toggled isolated Qt6/Dolphin qt6ct theme sync");
+            return true;
+        }
+        if action == "theme:wofi" {
+            self.config.theme.sync_wofi_theme = !self.config.theme.sync_wofi_theme;
+            self.persist_and_refresh("Toggled 0px OKLCH wofi & utility palette sync");
+            return true;
+        }
+        if action == "theme:rebuild_dolphin" {
+            let _ = Command::new("kbuildsycoca6")
+                .arg("--noincremental")
+                .env("XDG_MENU_PREFIX", "plasma-")
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn();
+            self.status_banner = Some("Rebuilding Dolphin KDE service cache (XDG_MENU_PREFIX=plasma-)".into());
+            self.status_tag = "DOLPHIN";
             return true;
         }
         if let Some(pol) = action.strip_prefix("theme:pol:") {
@@ -2703,9 +2948,10 @@ impl XdgWindowApp for SettingsApp {
                 self.wifi_pass_input.clear();
                 return true;
             }
-            if self.ics_input_focused || self.eww_win_focused {
+            if self.ics_input_focused || self.eww_win_focused || self.wall_dir_focused {
                 self.ics_input_focused = false;
                 self.eww_win_focused = false;
+                self.wall_dir_focused = false;
                 return true;
             }
             if self.search_focused || !self.search_query.is_empty() {
@@ -2790,6 +3036,30 @@ impl XdgWindowApp for SettingsApp {
                             .collect();
                         if !clean.is_empty() && self.eww_win_input.chars().count() < 48 {
                             self.eww_win_input.push_str(&clean);
+                            return true;
+                        }
+                    }
+                }
+            }
+            return false;
+        }
+        if self.wall_dir_focused {
+            match event.keysym {
+                Keysym::BackSpace => {
+                    self.wall_dir_input.pop();
+                    return true;
+                }
+                Keysym::Return | Keysym::KP_Enter => {
+                    return self.handle_custom_action("wall:dir:add", now);
+                }
+                _ => {
+                    if !event.ctrl
+                        && !event.alt
+                        && let Some(txt) = event.utf8.as_deref()
+                    {
+                        let clean: String = txt.chars().filter(|c| !c.is_control()).collect();
+                        if !clean.is_empty() && self.wall_dir_input.chars().count() < 180 {
+                            self.wall_dir_input.push_str(&clean);
                             return true;
                         }
                     }
@@ -2928,7 +3198,7 @@ fn load_or_build_thumb_rgba(path: &Path, w: u32, h: u32) -> Option<Vec<u8>> {
     mtime.hash(&mut hasher);
     w.hash(&mut hasher);
     h.hash(&mut hasher);
-    let cache_dir = std::env::temp_dir().join("sigv-settings-thumbs");
+    let cache_dir = resolve_thumb_cache_dir();
     let cache_file = cache_dir.join(format!("{:016x}.rgba", hasher.finish()));
 
     if let Ok(bytes) = std::fs::read(&cache_file)
@@ -2946,29 +3216,124 @@ fn load_or_build_thumb_rgba(path: &Path, w: u32, h: u32) -> Option<Vec<u8>> {
     Some(rgba)
 }
 
+fn resolve_thumb_cache_dir() -> PathBuf {
+    if std::env::var_os("SIGV_ISOLATED").is_some() {
+        return std::env::temp_dir().join("sigv-settings-thumbs");
+    }
+    if let Ok(xdg_cache) = std::env::var("XDG_CACHE_HOME")
+        && !xdg_cache.trim().is_empty()
+    {
+        return PathBuf::from(xdg_cache).join("sigv/wall-thumbs");
+    }
+    if let Ok(home) = std::env::var("HOME")
+        && !home.trim().is_empty()
+    {
+        return PathBuf::from(home).join(".cache/sigv/wall-thumbs");
+    }
+    std::env::temp_dir().join("sigv-settings-thumbs")
+}
+
+fn expand_tilde_path(raw: &str) -> PathBuf {
+    if let Some(rest) = raw.strip_prefix("~/")
+        && let Ok(home) = std::env::var("HOME")
+    {
+        return PathBuf::from(home).join(rest);
+    }
+    if raw == "~"
+        && let Ok(home) = std::env::var("HOME")
+    {
+        return PathBuf::from(home);
+    }
+    PathBuf::from(raw)
+}
+
+fn run_native_picker_dialog(start_dir: &Path, pick_dir: bool) -> Option<PathBuf> {
+    let start_s = start_dir.display().to_string();
+    if binary_in_path("kdialog") {
+        let mut cmd = Command::new("kdialog");
+        if pick_dir {
+            cmd.args(["--getexistingdirectory", &start_s, "--title", "Select Wallpaper Folder"]);
+        } else {
+            cmd.args([
+                "--getopenfilename",
+                &start_s,
+                "Images (*.png *.jpg *.jpeg *.webp)",
+                "--title",
+                "Select Wallpaper Image",
+            ]);
+        }
+        let out = cmd.output().ok()?;
+        if out.status.success() {
+            let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !s.is_empty() {
+                return Some(PathBuf::from(s));
+            }
+        }
+        return None;
+    }
+    if binary_in_path("zenity") {
+        let mut cmd = Command::new("zenity");
+        cmd.arg("--file-selection");
+        if pick_dir {
+            cmd.arg("--directory");
+        } else {
+            cmd.args(["--file-filter=Images | *.png *.jpg *.jpeg *.webp"]);
+        }
+        let out = cmd.output().ok()?;
+        if out.status.success() {
+            let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !s.is_empty() {
+                return Some(PathBuf::from(s));
+            }
+        }
+    }
+    None
+}
+
 fn discover_wallpapers(cfg: &SigvConfig) -> Vec<WallpaperThumb> {
+    const MAX_WALLPAPERS: usize = 64;
     let mut paths: Vec<PathBuf> = Vec::new();
     if let Some(p) = &cfg.theme.wallpaper
         && p.exists()
     {
         paths.push(p.clone());
     }
-    let mut dirs = Vec::new();
-    if let Ok(cwd) = std::env::current_dir() {
-        dirs.push(cwd.join("Wallpapers"));
-        if let Some(p1) = cwd.parent() {
-            dirs.push(p1.join("Wallpapers"));
-            if let Some(p2) = p1.parent() {
-                dirs.push(p2.join("Wallpapers"));
-            }
+
+    // Priority order: user-configured `wallpaper_dirs` -> `~/Pictures/Wallpapers` -> repo fallback.
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    for custom in &cfg.theme.wallpaper_dirs {
+        let expanded = expand_tilde_path(&custom.display().to_string());
+        if !dirs.contains(&expanded) {
+            dirs.push(expanded);
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        let std_dir = PathBuf::from(&home).join("Pictures").join("Wallpapers");
+        if !dirs.contains(&std_dir) {
+            dirs.push(std_dir);
         }
     }
     if let Ok(repo) = std::env::var("SIGV_REPO_ROOT") {
-        dirs.push(PathBuf::from(repo).join("Wallpapers"));
+        let p = PathBuf::from(repo).join("Wallpapers");
+        if !dirs.contains(&p) {
+            dirs.push(p);
+        }
     }
-    if let Ok(home) = std::env::var("HOME") {
-        dirs.push(PathBuf::from(&home).join("Pictures").join("Wallpapers"));
+    if let Ok(cwd) = std::env::current_dir() {
+        for cand in [
+            Some(cwd.join("Wallpapers")),
+            cwd.parent().map(|p| p.join("Wallpapers")),
+            cwd.parent().and_then(|p| p.parent()).map(|p| p.join("Wallpapers")),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if !dirs.contains(&cand) {
+                dirs.push(cand);
+            }
+        }
     }
+
     for dir in dirs {
         if let Ok(entries) = std::fs::read_dir(&dir) {
             let mut found: Vec<PathBuf> = entries
@@ -2977,7 +3342,12 @@ fn discover_wallpapers(cfg: &SigvConfig) -> Vec<WallpaperThumb> {
                 .filter(|p| {
                     p.extension()
                         .and_then(|e| e.to_str())
-                        .is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "jpg" | "jpeg" | "png" | "webp"))
+                        .is_some_and(|e| {
+                            matches!(
+                                e.to_ascii_lowercase().as_str(),
+                                "jpg" | "jpeg" | "png" | "webp"
+                            )
+                        })
                 })
                 .collect();
             found.sort();
@@ -2985,18 +3355,18 @@ fn discover_wallpapers(cfg: &SigvConfig) -> Vec<WallpaperThumb> {
                 if !paths.contains(&p) {
                     paths.push(p);
                 }
-                if paths.len() >= 8 {
+                if paths.len() >= MAX_WALLPAPERS {
                     break;
                 }
             }
         }
-        if paths.len() >= 8 {
+        if paths.len() >= MAX_WALLPAPERS {
             break;
         }
     }
 
     let mut out = Vec::new();
-    for (idx, path) in paths.into_iter().take(8).enumerate() {
+    for (idx, path) in paths.into_iter().take(MAX_WALLPAPERS).enumerate() {
         let Some(rgba) = load_or_build_thumb_rgba(&path, 160, 96) else {
             continue;
         };
@@ -3004,8 +3374,9 @@ fn discover_wallpapers(cfg: &SigvConfig) -> Vec<WallpaperThumb> {
             .file_stem()
             .and_then(|s| s.to_str())
             .unwrap_or("wallpaper");
-        let short_label = if stem.len() > 14 {
-            format!("W{:02} · {}", idx + 1, &stem[..10])
+        let short_label = if stem.chars().count() > 14 {
+            let head: String = stem.chars().take(10).collect();
+            format!("W{:02} · {head}…", idx + 1)
         } else {
             format!("W{:02} · {stem}", idx + 1)
         };

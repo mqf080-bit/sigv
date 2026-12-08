@@ -12,6 +12,7 @@ mod art;
 mod bar;
 mod control;
 mod dashboard;
+mod ecosystem_bridge;
 mod eww_bridge;
 mod inbox;
 mod launcher;
@@ -797,6 +798,7 @@ impl DaemonState {
             self.tokens.text_primary,
         );
         self.sync_eww_theme();
+        ecosystem_bridge::sync_ecosystem_themes(&self.config, &self.config_dir, &self.tokens);
 
         let Some(wall_path) = self.config.theme.wallpaper.clone() else {
             self.ready_wallpaper = None;
@@ -1186,6 +1188,11 @@ fn spawn_wallpaper_worker(
                             resolve_tokens_cached(&guard.config, guard.cached_extraction.as_ref());
                         guard.theme_epoch = guard.theme_epoch.wrapping_add(1);
                         guard.sync_eww_theme();
+                        ecosystem_bridge::sync_ecosystem_themes(
+                            &guard.config,
+                            &guard.config_dir,
+                            &guard.tokens,
+                        );
                     }
                     if let Some(rw) = ready_wall {
                         guard.ready_wallpaper = Some(rw);

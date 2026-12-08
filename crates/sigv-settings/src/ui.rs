@@ -449,27 +449,72 @@ fn build_domain_body(app: &SettingsApp, v2: &V2Tokens, col_w: f32, now: Instant)
 }
 
 fn build_appearance_domain(app: &SettingsApp, v2: &V2Tokens, col_w: f32) -> Element {
-    // 1) Graphical Picker: Wallpaper Gallery + 6-Color OKLCH Swatch Strip
-    let mut wall_section = col().full_w().gap(10.0).child(section_kicker(
-        "01",
-        "WALLPAPER & LIVE OKLCH CHROMA",
-        Some("THEME.TOML"),
-        v2,
-    ));
+    // 1) Graphical Picker: Paginated 4x2 Wallpaper Gallery + 6-Color OKLCH Swatch Strip + Library Bar
+    let total_walls = app.wallpapers.len();
+    let per_page = 8usize;
+    let total_pages = total_walls.div_ceil(per_page).max(1);
+    let page = app.wall_page.min(total_pages - 1);
+    let page_start = page * per_page;
+    let page_end = (page_start + per_page).min(total_walls);
 
-    if !app.wallpapers.is_empty() {
+    let wall_btn = |label: &str, active: bool, action: &str| -> Element {
+        row()
+            .h(22.0)
+            .px(8.0)
+            .align_center()
+            .bg(if active { v2.tint } else { v2.surface_base_solid })
+            .hover_bg(v2.elev_sub)
+            .border_all(1.0, if active { v2.sig_vivid } else { v2.border_hairline })
+            .shrink(0.0)
+            .id(cid(action))
+            .child(
+                text(
+                    label,
+                    FontRole::Mono,
+                    9.0,
+                    if active { v2.sig_vivid } else { v2.text_secondary },
+                )
+                .shrink(0.0),
+            )
+    };
+
+    let wall_header = row()
+        .full_w()
+        .pb(8.0)
+        .align_center()
+        .gap(8.0)
+        .border_bottom(1.0, v2.border_hairline)
+        .children([
+            text("01", FontRole::Mono, 10.0, v2.sig_vivid).shrink(0.0),
+            text(
+                format!("WALLPAPER & LIVE OKLCH CHROMA · {total_walls}"),
+                FontRole::Mono,
+                10.0,
+                v2.text_primary,
+            )
+            .shrink(0.0),
+            spacer(),
+            wall_btn("+ FILE", false, "wall:pick_file"),
+            wall_btn("+ FOLDER", app.wall_dir_editor_open, "wall:dir:toggle_add"),
+            wall_btn("OPEN", false, "wall:open_folder"),
+            wall_btn("REFRESH", false, "wall:refresh"),
+        ]);
+
+    let mut wall_section = col().full_w().gap(10.0).child(wall_header);
+
+    if total_walls > 0 {
         let cols = 4usize;
         let gap = 8.0_f32;
         let tile_w = ((col_w - gap * (cols as f32 - 1.0)) / cols as f32).floor();
         let tile_h = (tile_w * 0.56).round().clamp(64.0, 96.0);
-        for chunk in app.wallpapers.chunks(cols) {
+        for chunk in app.wallpapers[page_start..page_end].chunks(cols) {
             let mut r = row().full_w().gap(gap);
             for (local_i, thumb) in chunk.iter().enumerate() {
                 let global_i = app
                     .wallpapers
                     .iter()
                     .position(|w| w.path == thumb.path)
-                    .unwrap_or(local_i);
+                    .unwrap_or(page_start + local_i);
                 let active = app.config.theme.wallpaper.as_ref() == Some(&thumb.path);
                 let tile = col()
                     .w(tile_w)
@@ -500,6 +545,32 @@ fn build_appearance_domain(app: &SettingsApp, v2: &V2Tokens, col_w: f32) -> Elem
                 r = r.child(tile);
             }
             wall_section = wall_section.child(r);
+        }
+
+        if total_pages > 1 {
+            let pager = row()
+                .full_w()
+                .h(26.0)
+                .align_center()
+                .justify_between()
+                .children([
+                    wall_btn("‹ PREV", false, "wall:page:prev"),
+                    text(
+                        format!(
+                            "PAGE {} / {}  ·  SHOWING {}-{} OF {}",
+                            page + 1,
+                            total_pages,
+                            page_start + 1,
+                            page_end,
+                            total_walls
+                        ),
+                        FontRole::Mono,
+                        9.0,
+                        v2.text_muted,
+                    ),
+                    wall_btn("NEXT ›", false, "wall:page:next"),
+                ]);
+            wall_section = wall_section.child(pager);
         }
     }
 
@@ -543,6 +614,102 @@ fn build_appearance_domain(app: &SettingsApp, v2: &V2Tokens, col_w: f32) -> Elem
         );
     }
     wall_section = wall_section.child(sw_row);
+
+    // Compact Wallpaper Folders bar (custom dirs + default ~/Pictures/Wallpapers)
+    let default_user_dir = app.default_user_wallpaper_dir();
+    let default_exists = default_user_dir.is_dir();
+    let mut dir_chips = row().align_center().gap(6.0).shrink(0.0);
+    if app.config.theme.wallpaper_dirs.is_empty() {
+        if default_exists {
+            dir_chips = dir_chips.child(text(
+                "~/Pictures/Wallpapers",
+                FontRole::Mono,
+                9.5,
+                v2.text_secondary,
+            ));
+        } else {
+            dir_chips = dir_chips.child(wall_btn(
+                "CREATE ~/Pictures/Wallpapers",
+                true,
+                "wall:create_default_dir",
+            ));
+        }
+    } else {
+        for (i, d) in app.config.theme.wallpaper_dirs.iter().take(3).enumerate() {
+            let name = d
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("folder");
+            dir_chips = dir_chips.child(
+                row()
+                    .h(22.0)
+                    .px(7.0)
+                    .align_center()
+                    .gap(5.0)
+                    .bg(v2.surface_base_solid)
+                    .border_all(1.0, v2.border_hairline)
+                    .hover_bg(v2.elev_sub)
+                    .id(cid(format!("wall:dir:remove:{i}")))
+                    .children([
+                        text(truncate_chars(name, 16), FontRole::Mono, 9.0, v2.text_primary),
+                        text("×", FontRole::Mono, 9.5, v2.sig_vivid),
+                    ]),
+            );
+        }
+    }
+    wall_section = wall_section.child(hairline_row(
+        "Wallpaper Library Folders",
+        Some("Scans ~/Pictures/Wallpapers + custom folders (cached in ~/.cache/sigv/wall-thumbs)."),
+        app.is_key_modified("theme.toml", "wallpaper_dirs"),
+        dir_chips,
+        v2,
+    ));
+
+    if app.wall_dir_editor_open {
+        let input_text = if app.wall_dir_input.is_empty() {
+            "Type folder path (e.g. ~/Pictures/Wallpapers) or click BROWSE...".to_string()
+        } else {
+            truncate_chars(&app.wall_dir_input, 54)
+        };
+        wall_section = wall_section.child(
+            row()
+                .full_w()
+                .py(6.0)
+                .gap(8.0)
+                .align_center()
+                .border_bottom(1.0, v2.hair_soft)
+                .children([
+                    row()
+                        .grow(1.0)
+                        .h(28.0)
+                        .px(10.0)
+                        .align_center()
+                        .bg(v2.surface_base_solid)
+                        .border_all(
+                            1.0,
+                            if app.wall_dir_focused {
+                                v2.sig_vivid
+                            } else {
+                                v2.border_hairline
+                            },
+                        )
+                        .id(cid("wall:dir:focus"))
+                        .clip()
+                        .child(text(
+                            input_text,
+                            FontRole::Mono,
+                            10.0,
+                            if app.wall_dir_input.is_empty() {
+                                v2.text_muted
+                            } else {
+                                v2.text_primary
+                            },
+                        )),
+                    wall_btn("BROWSE", false, "wall:dir:browse"),
+                    wall_btn("ADD DIR", true, "wall:dir:add"),
+                ]),
+        );
+    }
 
     // 2) Hairline-separated rows for Polarity, Material, Scheme, Grain, Font, Blur, Outline
     let scheme = app.config.theme.scheme.as_str();
@@ -639,7 +806,43 @@ fn build_appearance_domain(app: &SettingsApp, v2: &V2Tokens, col_w: f32) -> Elem
         )),
     ]);
 
-    col().full_w().gap(20.0).children([wall_section, controls])
+    let eco_sec = col().full_w().children([
+        section_kicker("03", "ECOSYSTEM SKINNING (DOLPHIN & UTILITIES)", Some("ISOLATED SYNC"), v2),
+        hairline_row(
+            "Sync Dolphin / Qt6 Theme (qt6ct)",
+            Some("Writes qt6ct/colors/sigv.conf & breeze/breeze-dark icons; never edits KDE kdeglobals."),
+            app.is_key_modified("theme.toml", "sync_qt6ct_theme"),
+            switch_0px(app.config.theme.sync_qt6ct_theme, cid("theme:qt6ct"), v2),
+            v2,
+        ),
+        hairline_row(
+            "Sync Wofi & Utility Palette",
+            Some("Exports 0px OKLCH wofi/sigv-style.css & palette.env for cliphist, emoji, and slurp."),
+            app.is_key_modified("theme.toml", "sync_wofi_theme"),
+            switch_0px(app.config.theme.sync_wofi_theme, cid("theme:wofi"), v2),
+            v2,
+        ),
+        hairline_row(
+            "Dolphin Open-With Service Cache",
+            Some("Runs `XDG_MENU_PREFIX=plasma- kbuildsycoca6` to keep file associations intact under Niri."),
+            false,
+            wall_btn("REBUILD CACHE", false, "theme:rebuild_dolphin"),
+            v2,
+        ),
+    ]);
+
+    // Definite width instead of `full_w()`: taffy 0.7 mis-sizes auto-height columns
+    // whose width is a percentage of another percentage-width column, using width-0
+    // text measurements that inflate the page by thousands of pixels and push the
+    // controls far below the fold.
+    col()
+        .w(col_w)
+        .gap(20.0)
+        .children([
+            wall_section.shrink(0.0),
+            controls.shrink(0.0),
+            eco_sec.shrink(0.0),
+        ])
 }
 
 fn build_surfaces_domain(app: &SettingsApp, v2: &V2Tokens) -> Element {

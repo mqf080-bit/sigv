@@ -1481,6 +1481,16 @@ pub fn set_default_app_slot(desktop_id: &str, slot: &DefaultAppSlot) -> bool {
             .status()
             .is_ok_and(|s| s.success());
     }
+    if ok {
+        // Keep Dolphin's KDE Service Cache synchronized with updated MIME defaults.
+        let _ = Command::new("kbuildsycoca6")
+            .arg("--noincremental")
+            .env("XDG_MENU_PREFIX", "plasma-")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn();
+    }
     ok
 }
 

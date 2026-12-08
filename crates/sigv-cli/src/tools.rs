@@ -1,0 +1,525 @@
+//! Skinned Wayland desktop utility wrappers (`sigv tool ...`):
+//! - `clipboard`: `cliphist` + `wofi` skinned with SIGV's live 0px OKLCH `sigv-style.css`
+//! - `emoji`: searchable Unicode emoji & architectural symbol picker via `wofi` + `wl-copy`
+//! - `color`: `hyprpicker` eyedropper + `sigv-chroma` OKLCH readout toast
+//! - `screenshot`: `grim` + `slurp` (colored with live SIGV accent) + optional `swappy` editor
+//! - `rebuild-dolphin-cache`: refreshes KDE Service Cache (`XDG_MENU_PREFIX=plasma- kbuildsycoca6`)
+
+use std::collections::HashMap;
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+use clap::Subcommand;
+use sigv_chroma::{Rgba8, rgba_to_oklch};
+use sigv_config::config_dir;
+use sigv_ipc::CliRequest;
+
+use crate::send_request;
+
+#[derive(Debug, Subcommand)]
+pub enum ToolAction {
+    /// Open clipboard history picker (`cliphist` + 0px SIGV-skinned `wofi`).
+    Clipboard,
+    /// Open Unicode emoji & technical symbol picker (0px SIGV-skinned `wofi` + `wl-copy`).
+    Emoji,
+    /// Pick a screen color (`hyprpicker`), copy HEX, and display HEX + OKLCH notification.
+    Color,
+    /// Capture a screenshot (`region` | `screen` | `edit`) using `grim` + `slurp` (+ `swappy`).
+    Screenshot {
+        /// Capture mode: `region` (default), `screen`, or `edit` (opens `swappy`).
+        #[arg(default_value = "region")]
+        mode: String,
+    },
+    /// Refresh KDE Service Cache (`XDG_MENU_PREFIX=plasma- kbuildsycoca6`) so Dolphin Open-With stays intact.
+    RebuildDolphinCache,
+}
+
+pub fn run_tool(action: &ToolAction, cli_sock: &Path) -> Result<String, String> {
+    let palette = load_palette_env();
+    match action {
+        ToolAction::Clipboard => run_clipboard(&palette, cli_sock),
+        ToolAction::Emoji => run_emoji(&palette, cli_sock),
+        ToolAction::Color => run_color_picker(cli_sock),
+        ToolAction::Screenshot { mode } => run_screenshot(mode, &palette, cli_sock),
+        ToolAction::RebuildDolphinCache => run_rebuild_dolphin_cache(cli_sock),
+    }
+}
+
+fn load_palette_env() -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    let path = config_dir().join("palette.env");
+    if let Ok(raw) = fs::read_to_string(path) {
+        for line in raw.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            if let Some((k, v)) = trimmed.split_once('=') {
+                map.insert(k.trim().to_string(), v.trim().to_string());
+            }
+        }
+    }
+    map
+}
+
+fn push_toast(cli_sock: &Path, title: &str, body: &str, urgency: &str) {
+    let _ = send_request(
+        cli_sock,
+        &CliRequest::NotifySend {
+            app: "SIGV · TOOLS".into(),
+            title: title.into(),
+            body: body.into(),
+            urgency: urgency.into(),
+        },
+    );
+}
+
+fn binary_exists(name: &str) -> bool {
+    let Some(paths) = std::env::var_os("PATH") else {
+        return false;
+    };
+    std::env::split_paths(&paths).any(|dir| dir.join(name).is_file())
+}
+
+fn copy_text_wayland(text: &str) -> Result<(), String> {
+    let mut child = Command::new("wl-copy")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("failed to spawn wl-copy: {e}"))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(text.as_bytes())
+            .map_err(|e| format!("failed to write wl-copy stdin: {e}"))?;
+    }
+    let status = child
+        .wait()
+        .map_err(|e| format!("failed waiting on wl-copy: {e}"))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err("wl-copy exited with non-zero status".into())
+    }
+}
+
+fn copy_bytes_wayland(mime: &str, bytes: &[u8]) -> Result<(), String> {
+    let mut child = Command::new("wl-copy")
+        .args(["--type", mime])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("failed to spawn wl-copy: {e}"))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(bytes)
+            .map_err(|e| format!("failed to write image to wl-copy: {e}"))?;
+    }
+    let status = child
+        .wait()
+        .map_err(|e| format!("failed waiting on wl-copy: {e}"))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err("wl-copy exited with non-zero status".into())
+    }
+}
+
+fn run_wofi_dmenu(
+    prompt: &str,
+    input: &str,
+    palette: &HashMap<String, String>,
+) -> Result<Option<String>, String> {
+    if !binary_exists("wofi") {
+        return Err("wofi is not installed (install package: wofi)".into());
+    }
+    let mut cmd = Command::new("wofi");
+    cmd.args(["--dmenu", "--prompt", prompt]);
+    if let Some(style) = palette.get("SIGV_WOFI_STYLE")
+        && Path::new(style).is_file()
+    {
+        cmd.args(["--style", style]);
+    }
+    if let Some(conf) = palette.get("SIGV_WOFI_CONFIG")
+        && Path::new(conf).is_file()
+    {
+        cmd.args(["--conf", conf]);
+    }
+    let mut child = cmd
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("failed to spawn wofi: {e}"))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(input.as_bytes());
+    }
+    let out = child
+        .wait_with_output()
+        .map_err(|e| format!("wofi failed: {e}"))?;
+    if !out.status.success() {
+        return Ok(None);
+    }
+    let chosen = String::from_utf8_lossy(&out.stdout)
+        .trim_end_matches(&['\r', '\n'][..])
+        .to_string();
+    if chosen.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(chosen))
+    }
+}
+
+fn run_clipboard(palette: &HashMap<String, String>, cli_sock: &Path) -> Result<String, String> {
+    if !binary_exists("cliphist") {
+        let msg = "cliphist not installed — install with `sudo pacman -S cliphist`";
+        push_toast(cli_sock, "Clipboard History Unavailable", msg, "normal");
+        return Err(msg.into());
+    }
+    let list_out = Command::new("cliphist")
+        .arg("list")
+        .output()
+        .map_err(|e| format!("cliphist list failed: {e}"))?;
+    if !list_out.status.success() {
+        return Err("cliphist list exited with an error".into());
+    }
+    let list_str = String::from_utf8_lossy(&list_out.stdout);
+    if list_str.trim().is_empty() {
+        push_toast(
+            cli_sock,
+            "Clipboard Empty",
+            "Copy text or an image to populate cliphist history.",
+            "low",
+        );
+        return Ok("clipboard history empty".into());
+    }
+    let Some(selected) = run_wofi_dmenu("Clipboard", &list_str, palette)? else {
+        return Ok("cancelled".into());
+    };
+    let mut dec = Command::new("cliphist")
+        .arg("decode")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("cliphist decode failed: {e}"))?;
+    if let Some(mut stdin) = dec.stdin.take() {
+        let _ = stdin.write_all(selected.as_bytes());
+        let _ = stdin.write_all(b"\n");
+    }
+    let decoded = dec
+        .wait_with_output()
+        .map_err(|e| format!("cliphist decode wait failed: {e}"))?;
+    if !decoded.status.success() {
+        return Err("cliphist decode returned error".into());
+    }
+    let mut wl = Command::new("wl-copy")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("wl-copy failed: {e}"))?;
+    if let Some(mut stdin) = wl.stdin.take() {
+        let _ = stdin.write_all(&decoded.stdout);
+    }
+    let _ = wl.wait();
+    let preview = selected
+        .split_once('\t')
+        .map_or(selected.as_str(), |(_, rest)| rest)
+        .trim();
+    push_toast(cli_sock, "Clipboard Restored", preview, "low");
+    Ok("copied clipboard entry".into())
+}
+
+fn run_emoji(palette: &HashMap<String, String>, cli_sock: &Path) -> Result<String, String> {
+    let Some(selected) = run_wofi_dmenu("Emoji & Symbols", SYMBOL_CATALOG, palette)? else {
+        return Ok("cancelled".into());
+    };
+    let glyph = extract_catalog_glyph(&selected);
+    if glyph.is_empty() {
+        return Ok("cancelled".into());
+    }
+    copy_text_wayland(glyph)?;
+    push_toast(cli_sock, "Symbol Copied", &format!("{glyph}  {selected}"), "low");
+    Ok(format!("copied {glyph}"))
+}
+
+pub(crate) fn extract_catalog_glyph(line: &str) -> &str {
+    line.split_whitespace().next().unwrap_or("")
+}
+
+fn run_color_picker(cli_sock: &Path) -> Result<String, String> {
+    if !binary_exists("hyprpicker") {
+        let msg = "hyprpicker not installed — install with `sudo pacman -S hyprpicker`";
+        push_toast(cli_sock, "Color Picker Unavailable", msg, "normal");
+        return Err(msg.into());
+    }
+    let out = Command::new("hyprpicker")
+        .args(["-a", "-f", "hex"])
+        .output()
+        .map_err(|e| format!("hyprpicker failed: {e}"))?;
+    if !out.status.success() {
+        return Ok("cancelled".into());
+    }
+    let hex = String::from_utf8_lossy(&out.stdout).trim().to_uppercase();
+    if hex.is_empty() {
+        return Ok("cancelled".into());
+    }
+    let _ = copy_text_wayland(&hex);
+    let body = if let Some(rgba) = Rgba8::from_hex(&hex) {
+        let oklch = rgba_to_oklch(rgba);
+        format!(
+            "{hex}  ·  oklch({:.2} {:.3} {:.1}°)  ·  copied",
+            oklch.l, oklch.c, oklch.h
+        )
+    } else {
+        format!("{hex}  ·  copied to clipboard")
+    };
+    push_toast(cli_sock, "Color Picked", &body, "low");
+    Ok(hex)
+}
+
+fn run_screenshot(
+    mode: &str,
+    palette: &HashMap<String, String>,
+    cli_sock: &Path,
+) -> Result<String, String> {
+    if !binary_exists("grim") {
+        return Err("grim not installed — install with `sudo pacman -S grim`".into());
+    }
+    let mode_low = mode.trim().to_ascii_lowercase();
+    let geometry = if mode_low == "screen" {
+        None
+    } else {
+        if !binary_exists("slurp") {
+            return Err("slurp not installed — install with `sudo pacman -S slurp`".into());
+        }
+        let bg = palette
+            .get("SIGV_SLURP_BG")
+            .map(String::as_str)
+            .unwrap_or("#0c0e1455");
+        let border = palette
+            .get("SIGV_SLURP_BORDER")
+            .map(String::as_str)
+            .unwrap_or("#6fa8dcff");
+        let slurp = Command::new("slurp")
+            .args(["-b", bg, "-c", border, "-w", "2"])
+            .output()
+            .map_err(|e| format!("slurp failed: {e}"))?;
+        if !slurp.status.success() {
+            return Ok("cancelled".into());
+        }
+        let geom = String::from_utf8_lossy(&slurp.stdout).trim().to_string();
+        if geom.is_empty() {
+            return Ok("cancelled".into());
+        }
+        Some(geom)
+    };
+
+    let mut grim = Command::new("grim");
+    if let Some(geom) = &geometry {
+        grim.args(["-g", geom]);
+    }
+    grim.arg("-");
+    let img = grim
+        .output()
+        .map_err(|e| format!("grim capture failed: {e}"))?;
+    if !img.status.success() || img.stdout.is_empty() {
+        return Err("grim returned empty image".into());
+    }
+
+    if mode_low == "edit" && binary_exists("swappy") {
+        let mut swappy = Command::new("swappy")
+            .args(["-f", "-"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| format!("swappy launch failed: {e}"))?;
+        if let Some(mut stdin) = swappy.stdin.take() {
+            let _ = stdin.write_all(&img.stdout);
+        }
+        return Ok("opened screenshot in swappy".into());
+    }
+
+    let _ = copy_bytes_wayland("image/png", &img.stdout);
+    let save_path = next_screenshot_path();
+    if let Some(parent) = save_path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let saved = fs::write(&save_path, &img.stdout).is_ok();
+    let msg = if saved {
+        format!("Copied & saved to {}", save_path.display())
+    } else {
+        "Copied PNG to clipboard".into()
+    };
+    push_toast(cli_sock, "Screenshot Captured", &msg, "low");
+    Ok(msg)
+}
+
+fn next_screenshot_path() -> PathBuf {
+    let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
+    let stamp = Command::new("date")
+        .arg("+%Y%m%d-%H%M%S")
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "capture".into());
+    PathBuf::from(home)
+        .join("Pictures/Screenshots")
+        .join(format!("sigv-{stamp}.png"))
+}
+
+fn run_rebuild_dolphin_cache(cli_sock: &Path) -> Result<String, String> {
+    if !binary_exists("kbuildsycoca6") {
+        return Err("kbuildsycoca6 not found".into());
+    }
+    let status = Command::new("kbuildsycoca6")
+        .arg("--noincremental")
+        .env("XDG_MENU_PREFIX", "plasma-")
+        .status()
+        .map_err(|e| format!("kbuildsycoca6 failed: {e}"))?;
+    if status.success() {
+        push_toast(
+            cli_sock,
+            "Dolphin Service Cache Rebuilt",
+            "MIME associations and Open-With menu refreshed.",
+            "low",
+        );
+        Ok("rebuilt KDE service cache".into())
+    } else {
+        Err("kbuildsycoca6 exited with non-zero status".into())
+    }
+}
+
+const SYMBOL_CATALOG: &str = "\
+→  right arrow next
+←  left arrow back
+↑  up arrow
+↓  down arrow
+↔  left right arrow
+↵  return enter newline
+⇥  tab indent
+⌘  command key
+⌥  option alt key
+⇧  shift key
+⌃  control key
+✓  check mark done pass
+✕  cross mark close cancel
+⚠  warning alert caution
+★  star favorite
+☆  star outline
+•  bullet dot
+·  middle dot separator
+▪  small square registration
+■  filled square block
+□  hollow square box
+◆  diamond accent
+◇  diamond outline
+—  em dash
+–  en dash
+…  ellipsis
+§  section sign
+±  plus minus
+×  multiply times
+÷  divide
+≈  approximately equal
+≠  not equal
+≤  less than or equal
+≥  greater than or equal
+∞  infinity
+°  degree angle temperature
+μ  micro mu
+π  pi math
+Σ  sigma sum
+Δ  delta change
+λ  lambda function
+€  euro currency
+£  pound currency
+¥  yen yuan currency
+©  copyright
+™  trademark
+「  cjk left corner bracket
+」  cjk right corner bracket
+《  cjk left book title mark
+》  cjk right book title mark
+😀  grinning face smile happy
+😄  grinning squinting smile
+😅  grinning sweat awkward laugh
+😂  tears of joy laugh lol
+🤣  rolling laughing rofl
+🙂  slightly smiling face
+😉  wink face
+😊  blush smile warm
+😍  heart eyes love
+🤔  thinking hmm ponder
+🤨  raised eyebrow skeptical
+😐  neutral face
+😑  expressionless
+🙄  eye roll
+😴  sleeping tired zzz
+🤯  mind blown shocked
+😎  sunglasses cool
+🥳  party celebrate
+😢  crying sad tear
+😭  loudly crying sob
+😤  steam triumph frustrated
+😠  angry mad
+👍  thumbs up approve ok
+👎  thumbs down disapprove
+👌  ok hand perfect
+👏  clapping applause
+🙏  folded hands thanks please
+🤝  handshake deal agree
+🔥  fire hot lit
+✨  sparkles magic clean
+⚡  lightning fast zap
+💡  lightbulb idea tip
+🎯  bullseye target exact
+🚀  rocket launch ship
+🛠  hammer wrench tools build
+⚙  gear settings config
+🔒  lock security private
+🔓  unlock open
+🔑  key auth secret
+📌  pushpin pin tack
+📎  paperclip attach
+📁  folder directory files
+📄  document page file
+📝  memo note edit
+📅  calendar date schedule
+⏰  alarm clock time
+🔋  battery power
+📶  wifi signal network
+🎧  headphones audio music
+🎵  musical note song
+📷  camera photo screenshot
+🎨  palette color theme art
+🖥  desktop monitor display
+💻  laptop computer
+🐧  penguin linux
+🦀  crab rust
+🐍  snake python
+❤️  red heart love
+💙  blue heart
+💚  green heart
+✅  green check verified ok
+❌  red cross error fail
+";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extracts_leading_symbol_glyph_from_catalog_lines() {
+        assert_eq!(extract_catalog_glyph("→  right arrow next"), "→");
+        assert_eq!(extract_catalog_glyph("🦀  crab rust"), "🦀");
+        assert_eq!(extract_catalog_glyph(""), "");
+    }
+}

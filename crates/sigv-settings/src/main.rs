@@ -182,6 +182,31 @@ mod tests {
             );
         }
 
+        // Regression guard: auto-height columns using percentage widths used to inflate the
+        // Appearance page to >15k px, pushing Section 02 far below the fold. Keep it near
+        // the top of the scroll content at the default viewport size.
+        app.domain = DomainId::Appearance;
+        let mut engine = sigv_render::atlas::TextAndAtlasEngine::new();
+        let scene = sigv_render::layout::compute_scene(
+            app.build(1280.0, 800.0, 1.25, now),
+            Some(1280.0),
+            Some(800.0),
+            1.25,
+            None,
+            &mut engine,
+        );
+        let pol_hit = scene
+            .hits
+            .iter()
+            .find(|h| h.id == WidgetId::Custom("theme:pol:dark".into()))
+            .expect("theme:pol:dark must exist in Appearance hit list");
+        assert!(
+            pol_hit.rect.y < 1200.0 && pol_hit.rect.h > 10.0,
+            "Section 02 Polarity Mode pushed out of view: rect={:?} clip={:?}",
+            pol_hit.rect,
+            pol_hit.clip
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 

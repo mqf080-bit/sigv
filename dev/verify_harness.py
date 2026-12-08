@@ -504,16 +504,28 @@ occluded_auto_sleep = true
         procs.append(s3_daemon)
         assert wait_for(lambda: (s3_rt_dir / "cli.sock").exists()), "s3 daemon socket missing"
 
-        # Verify atomic `eww` SCSS token export stays isolated inside sandbox XDG dir & tracks polarity
+        # Verify atomic `eww` SCSS + `wofi` + `qt6ct` + `palette.env` exports stay isolated & track polarity
         eww_tokens_path = s3_cfg_root / "eww" / "sigv-tokens.scss"
-        assert wait_for(lambda: eww_tokens_path.exists(), timeout=4.0), "sigv-tokens.scss not exported"
+        wofi_css_path = s3_cfg_root / "wofi" / "sigv-style.css"
+        qt6ct_conf_path = s3_cfg_root / "qt6ct" / "qt6ct.conf"
+        palette_env_path = s3_cfg_dir / "palette.env"
+        assert wait_for(
+            lambda: eww_tokens_path.exists()
+            and wofi_css_path.exists()
+            and qt6ct_conf_path.exists()
+            and palette_env_path.exists(),
+            timeout=4.0,
+        ), "ecosystem bridge files not exported"
         dark_scss = eww_tokens_path.read_text(encoding="utf-8")
         assert '$sigv-radius: 0px;' in dark_scss and '$sigv-polarity: "dark";' in dark_scss, dark_scss
+        assert "border-radius: 0px;" in wofi_css_path.read_text(encoding="utf-8")
+        assert "icon_theme=breeze-dark" in qt6ct_conf_path.read_text(encoding="utf-8")
         run_cli(sigv_bin, str(s3_rt_dir), "theme", "polarity", "light")
         assert wait_for(
-            lambda: '$sigv-polarity: "light";' in eww_tokens_path.read_text(encoding="utf-8"),
+            lambda: '$sigv-polarity: "light";' in eww_tokens_path.read_text(encoding="utf-8")
+            and "icon_theme=breeze\n" in qt6ct_conf_path.read_text(encoding="utf-8"),
             timeout=3.0,
-        ), "sigv-tokens.scss did not update on polarity switch"
+        ), "eww / qt6ct theme bridge did not update on polarity switch"
 
         # Verify `agenda-local` helper parses the configured `.ics` feed and writes `ics_cache.json`
         ics_cache_file = s3_cfg_dir / "ics_cache.json"

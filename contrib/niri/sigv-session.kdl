@@ -1,0 +1,37 @@
+// SIGV + Niri 26.04 Production Session Snippet
+// Include or paste into ~/.config/niri/config.kdl.
+
+environment {
+    // 1. Dolphin "Open With" & MIME association fix (matches /etc/xdg/menus/plasma-applications.menu)
+    XDG_MENU_PREFIX "plasma-"
+    // 2. Isolated Qt6/Dolphin theme sync via qt6ct (never mutates KDE's ~/.config/kdeglobals)
+    QT_QPA_PLATFORMTHEME "qt6ct"
+    QT_QPA_PLATFORM "wayland;xcb"
+    // 3. Fcitx5 Wayland input method
+    XMODIFIERS "@im=fcitx"
+}
+
+// Start SIGV desktop shell and Zero-Idle clipboard history watcher
+spawn-at-startup "sigv-daemon"
+spawn-at-startup "wl-paste" "--type" "text" "--watch" "cliphist" "store"
+spawn-at-startup "wl-paste" "--type" "image" "--watch" "cliphist" "store"
+
+// Refresh KDE Service Cache once at Niri startup so Dolphin file associations stay valid
+spawn-at-startup "sh" "-c" "XDG_MENU_PREFIX=plasma- kbuildsycoca6 >/dev/null 2>&1"
+
+binds {
+    // Core SIGV surfaces
+    Mod+Space { spawn "sigv" "toggle" "launcher"; }
+    Mod+A { spawn "sigv" "toggle" "dashboard"; }
+    Mod+N { spawn "sigv" "toggle" "inbox"; }
+    Mod+I { spawn "sigv-settings"; }
+    Mod+Shift+L { spawn "sigv" "lock"; }
+
+    // SIGV-skinned desktop utilities (cliphist + wofi, emoji, hyprpicker, grim/slurp/swappy)
+    Mod+V { spawn "sigv" "tool" "clipboard"; }
+    Mod+Period { spawn "sigv" "tool" "emoji"; }
+    Mod+Shift+C { spawn "sigv" "tool" "color"; }
+    Print { spawn "sigv" "tool" "screenshot" "region"; }
+    Shift+Print { spawn "sigv" "tool" "screenshot" "edit"; }
+    Mod+Print { spawn "sigv" "tool" "screenshot" "screen"; }
+}
