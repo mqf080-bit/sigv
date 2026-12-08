@@ -3,10 +3,11 @@
 #
 # Niri exposes ext-idle-notify-v1; swayidle consumes it. This helper keeps the
 # policy in one place and reads ~/.config/sigv/power.toml:
-#   idle_dim_secs  -> dim backlight (brightnessctl --save/--restore)
-#   idle_lock_secs -> sigv lock
-#   lock_on_sleep  -> sigv lock before sleep
-#   inhibit_idle_lock -> skip dim/lock while "Keep Awake" is active
+#   idle_dim_secs     -> dim backlight to 30% of its current level
+#   idle_lock_secs    -> sigv lock
+#   idle_suspend_secs -> lock (when lock_on_sleep) then suspend
+#   lock_on_sleep     -> sigv lock before sleep
+#   inhibit_idle_lock -> skip dim/lock/suspend while "Keep Awake" is active
 #
 # It is intentionally a separate process: SIGV's control center still owns the
 # Keep Awake tile, and swayidle owns the compositor idle notification.
@@ -16,6 +17,8 @@ CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/sigv"
 CONFIG="${SIGV_IDLE_CONFIG:-$CONFIG_DIR/power.toml}"
 SIGV="${SIGV_BIN:-$HOME/.local/bin/sigv}"
 BRIGHTNESS="${BRIGHTNESSCTL_BIN:-brightnessctl}"
+SELF="$(readlink -f "${BASH_SOURCE[0]}")"
+SUSPEND_CMD="${SIGV_IDLE_SUSPEND_CMD:-systemctl suspend}"
 
 read_secs() {
     local key="$1"
@@ -33,6 +36,96 @@ read_true() {
     grep -Eq "^[[:space:]]*${key}[[:space:]]*=[[:space:]]*true([[:space:]]|$)" "$CONFIG" 2>/dev/null
 }
 
+inhibited() {
+    read_true inhibit_idle_lock
+}
+
+lid_closed() {
+    if command -v busctl >/dev/null 2>&1; then
+        local state
+        state="$(busctl get-property org.freedesktop.login1 /org/freedesktop/login1 \
+            org.freedesktop.login1.Manager LidClosed 2>/dev/null || true)"
+        case "$state" in
+            *" true"*) return 0 ;;
+            *" false"*) return 1 ;;
+        esac
+    fi
+    grep -qs closed /proc/acpi/button/lid/*/state 2>/dev/null
+}
+
+dim_now() {
+    inhibited && return 0
+    local current target
+    current="$("$BRIGHTNESS" -m --class=backlight 2>/dev/null \
+        | awk -F, '{gsub(/[^0-9]/, "", $4); print $4; exit}')"
+    [ -n "$current" ] && [ "$current" -gt 1 ] 2>/dev/null || return 0
+
+    target=$((current * 30 / 100))
+    [ "$target" -lt 1 ] && target=1
+    [ "$target" -ge "$current" ] && target=$((current - 1))
+    [ "$target" -lt 1 ] && return 0
+
+    "$BRIGHTNESS" --save --class=backlight >/dev/null 2>&1 || true
+    if "$BRIGHTNESS" --class=backlight set "${target}%" >/dev/null 2>&1; then
+        echo "sigv-idle: dim ${current}% -> ${target}%" >&2
+    fi
+}
+
+restore_now() {
+    "$BRIGHTNESS" --restore --class=backlight >/dev/null 2>&1 || true
+}
+
+lock_now() {
+    inhibited && return 0
+    if [ -n "${SIGV_IDLE_LOCK_CMD:-}" ]; then
+        sh -c "$SIGV_IDLE_LOCK_CMD"
+    else
+        "$SIGV" lock
+    fi
+}
+
+suspend_now() {
+    inhibited && return 0
+    # Lid-close policy belongs to sigv-daemon: it may suspend immediately, defer
+    # while media is playing, or deliberately stay awake on AC. Never race it with
+    # the independent idle-suspend timeout.
+    if lid_closed; then
+        echo "sigv-idle: lid closed; lid policy owns suspend" >&2
+        return 0
+    fi
+    if read_true lock_on_sleep; then
+        lock_now
+    fi
+    sh -c "$SUSPEND_CMD"
+}
+
+# swayidle invokes this script once per event, so each action must be cheap and
+# must read the live power.toml (Keep Awake can change between idle events).
+case "${1:-}" in
+    --dim)
+        dim_now
+        exit 0
+        ;;
+    --restore)
+        restore_now
+        exit 0
+        ;;
+    --lock)
+        lock_now
+        exit 0
+        ;;
+    --suspend)
+        suspend_now
+        exit 0
+        ;;
+    --lock-sleep)
+        if read_true lock_on_sleep; then
+            lock_now
+        fi
+        exit 0
+        ;;
+esac
+
 command -v swayidle >/dev/null 2>&1 || {
     echo "sigv-idle: swayidle is not installed" >&2
     exit 1
@@ -40,29 +133,28 @@ command -v swayidle >/dev/null 2>&1 || {
 
 DIM="${SIGV_IDLE_DIM_SECS:-$(read_secs idle_dim_secs)}"
 LOCK="${SIGV_IDLE_LOCK_SECS:-$(read_secs idle_lock_secs)}"
+SUSPEND="${SIGV_IDLE_SUSPEND_SECS:-$(read_secs idle_suspend_secs)}"
 DIM="${DIM:-0}"
 LOCK="${LOCK:-0}"
-
-if [ "$LOCK" -le 0 ]; then
-    exit 0
-fi
-
-INHIBIT_RE='^[[:space:]]*inhibit_idle_lock[[:space:]]*=[[:space:]]*true([[:space:]]|$)'
-DIM_CMD="if ! grep -Eq '$INHIBIT_RE' '$CONFIG'; then '$BRIGHTNESS' --save --class=backlight set 15% >/dev/null 2>&1; fi"
-RESTORE_CMD="'$BRIGHTNESS' --restore --class=backlight >/dev/null 2>&1"
-LOCK_CMD="${SIGV_IDLE_LOCK_CMD:-if ! grep -Eq '$INHIBIT_RE' '$CONFIG'; then '$SIGV' lock; fi}"
+SUSPEND="${SUSPEND:-0}"
 
 args=(-w)
 
 if [ "$DIM" -gt 0 ]; then
-    args+=(timeout "$DIM" "$DIM_CMD")
-    args+=(resume "$RESTORE_CMD")
+    args+=(timeout "$DIM" "'$SELF' --dim")
+    args+=(resume "'$SELF' --restore")
 fi
 
-args+=(timeout "$LOCK" "$LOCK_CMD")
+if [ "$LOCK" -gt 0 ]; then
+    args+=(timeout "$LOCK" "'$SELF' --lock")
+fi
+
+if [ "$SUSPEND" -gt 0 ]; then
+    args+=(timeout "$SUSPEND" "'$SELF' --suspend")
+fi
 
 if read_true lock_on_sleep; then
-    args+=(before-sleep "$SIGV lock")
+    args+=(before-sleep "'$SELF' --lock-sleep")
 fi
 
 exec swayidle "${args[@]}"

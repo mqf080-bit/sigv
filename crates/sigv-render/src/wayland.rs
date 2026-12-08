@@ -504,6 +504,15 @@ impl Drop for WallpaperSurface {
     }
 }
 
+/// Copy image bytes into a SlotPool canvas, tolerating the 64-byte slot padding.
+fn copy_wallpaper_pixels(canvas: &mut [u8], bytes: &[u8]) -> bool {
+    if bytes.len() > canvas.len() {
+        return false;
+    }
+    canvas[..bytes.len()].copy_from_slice(bytes);
+    true
+}
+
 impl WallpaperSurface {
     /// Commit the sharp or blurred wallpaper copy for this surface.
     ///
@@ -579,7 +588,17 @@ impl WallpaperSurface {
         ) else {
             return None;
         };
-        canvas.copy_from_slice(&bytes);
+        // SlotPool aligns the slot up to 64 bytes, so the writable canvas can be
+        // slightly larger than the image. Copy only the image prefix; fractional
+        // scales can produce odd strides (e.g. 1921x1080) where the padding is real.
+        if !copy_wallpaper_pixels(canvas, &bytes) {
+            eprintln!(
+                "[sigv-render] wallpaper canvas too small: image={} canvas={}",
+                bytes.len(),
+                canvas.len()
+            );
+            return None;
+        }
 
         if let Some(vp) = &self.viewport {
             vp.set_destination(self.logical_w as i32, self.logical_h as i32);
@@ -3561,5 +3580,27 @@ impl Dispatch<ZwpTextInputV3, ()> for HostState {
             }
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod wallpaper_copy_tests {
+    use super::copy_wallpaper_pixels;
+
+    #[test]
+    fn slot_padding_is_not_written_into() {
+        // 1921x1080x4 = 8_298_720; SlotPool rounds the slot up to 8_298_752.
+        let bytes = vec![0xAB; 8_298_720];
+        let mut canvas = vec![0u8; 8_298_752];
+        assert!(copy_wallpaper_pixels(&mut canvas, &bytes));
+        assert_eq!(canvas[8_298_719], 0xAB);
+        assert_eq!(&canvas[8_298_720..], &[0u8; 32]);
+    }
+
+    #[test]
+    fn short_canvas_is_rejected_instead_of_panicking() {
+        let bytes = vec![1u8; 64];
+        let mut canvas = vec![0u8; 63];
+        assert!(!copy_wallpaper_pixels(&mut canvas, &bytes));
     }
 }

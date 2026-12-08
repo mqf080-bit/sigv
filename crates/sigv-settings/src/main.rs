@@ -847,6 +847,8 @@ mod tests {
         assert!(!app.config.power.defer_sleep_while_media);
         assert!(app.on_click(WidgetId::Custom("power:lock_sleep".into()), now));
         assert!(!app.config.power.lock_on_sleep);
+        assert!(app.on_click(WidgetId::Custom("power:suspend:900".into()), now));
+        assert_eq!(app.config.power.idle_suspend_secs, 900);
         assert!(app.on_click(WidgetId::Custom("power:limit80".into()), now));
         assert!(!app.config.power.charge_limit_enabled);
         assert_eq!(app.config.power.charge_limit_pct, 100);
@@ -871,6 +873,7 @@ mod tests {
         assert_eq!(reloaded.motion.personality, "custom");
         assert_eq!(reloaded.power.profile, "performance");
         assert!(!reloaded.power.lock_on_sleep);
+        assert_eq!(reloaded.power.idle_suspend_secs, 900);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

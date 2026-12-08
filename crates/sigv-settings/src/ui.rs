@@ -3140,6 +3140,7 @@ fn build_power_domain(app: &SettingsApp, v2: &V2Tokens) -> Element {
     let prof = app.config.power.profile.as_str();
     let dim = app.config.power.idle_dim_secs;
     let idle = app.config.power.idle_lock_secs;
+    let susp = app.config.power.idle_suspend_secs;
     let lid_ac = app.config.power.lid_action_ac.as_str();
     let lid_bat = app.config.power.lid_action_battery.as_str();
     let mode_tag = if app.power_sys.live {
@@ -3258,6 +3259,21 @@ fn build_power_domain(app: &SettingsApp, v2: &V2Tokens) -> Element {
                     ("5m", idle == 300, cid("power:idle:300")),
                     ("10m", idle == 600, cid("power:idle:600")),
                     ("Off", idle == 0, cid("power:idle:0")),
+                ],
+                v2,
+            ),
+            v2,
+        ),
+        hairline_row(
+            "Suspend Inactivity Timeout",
+            Some("Suspends after this idle period; locks first when Lock Before Suspend is on."),
+            app.is_key_modified("power.toml", "idle_suspend_secs"),
+            seg_rail(
+                &[
+                    ("10m", susp == 600, cid("power:suspend:600")),
+                    ("15m", susp == 900, cid("power:suspend:900")),
+                    ("30m", susp == 1800, cid("power:suspend:1800")),
+                    ("Off", susp == 0, cid("power:suspend:0")),
                 ],
                 v2,
             ),

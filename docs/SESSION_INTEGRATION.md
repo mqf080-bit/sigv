@@ -520,6 +520,7 @@ Do not make that cleanup while the browser is already correct without re-testing
 ```toml
 idle_dim_secs = 180
 idle_lock_secs = 300
+idle_suspend_secs = 900   # 0 disables; 15m here, i.e. 10m after the 5m lock
 lock_on_sleep = true
 inhibit_idle_lock = false
 ```
@@ -533,12 +534,18 @@ dead configuration.
 Use **Niri's `ext-idle-notify-v1` through `swayidle`**, kept in a small SIGV-owned helper
 `contrib/niri/sigv-idle`:
 
-- read `idle_dim_secs`, `idle_lock_secs`, and `lock_on_sleep` from `power.toml`
-- dim with `brightnessctl --save --class=backlight set 15%` at `idle_dim_secs`
-- restore with `brightnessctl --restore` on resume
+- read `idle_dim_secs`, `idle_lock_secs`, `idle_suspend_secs`, and `lock_on_sleep`
+  from `power.toml`
+- dim to **30% of the current backlight** at `idle_dim_secs`, after
+  `brightnessctl --save`; restore with `brightnessctl --restore` on resume. The old
+  absolute `set 15%` was a no-op when the panel was already below 15%
 - run `$HOME/.local/bin/sigv lock` at `idle_lock_secs`
+- lock (when `lock_on_sleep`) and run `systemctl suspend` at `idle_suspend_secs`
+- suppress idle suspend while the lid is closed: `sigv-daemon` owns the lid state
+  machine (AC `lock-screen-off`, battery `suspend`, media-deferred battery sleep), so the
+  idle timer must not race a lid-triggered suspend or wake-on-AC policy
 - run `sigv lock` before sleep when `lock_on_sleep = true`
-- skip dim/lock while `inhibit_idle_lock = true` (Keep Awake); the check is re-evaluated
+- skip dim/lock/suspend while `inhibit_idle_lock = true` (Keep Awake); the check is re-evaluated
   each time the timeout fires, so toggling Keep Awake later is honored on the next idle
   cycle
 - require `swayidle`; `brightnessctl` is optional for the dim stage
@@ -777,7 +784,7 @@ The last `sigv doctor` run on this host: **34 OK, 0 warnings**, result **READY**
 
 The 2-second override fired, confirming Niri `ext-idle-notify-v1` reaches `swayidle` and
 the SIGV helper runs its lock command. The real `sigv-idle` instance is started by Niri and
-uses `idle_lock_secs = 300`.
+uses `idle_lock_secs = 600` (current host setting).
 
 Tests run for the logout change:
 
@@ -815,6 +822,12 @@ cargo clippy -p sigv-sys -p sigv-daemon --all-targets -> clean
    GTK ownership assumes that page is not used.
 10. **GNOME accent is an enum, not a hex color.** SIGV's exact vivid color lives in
     `sigv-colors.css`; the portal gets the nearest enum (currently `blue` for `#5697ff`).
+
+11. **`SlotPool` canvases are 64-byte aligned.** Do not copy an RGB image into the full
+    canvas: at fractional scales the canvas can be a few bytes longer than the image
+    (for example 1921x1080), and a full-slice `copy_from_slice` panics. Copy only
+    `bytes.len()` and leave the alignment padding zeroed. `sigv-render` now does this and
+    has a regression test for the 8_298_720 / 8_298_752 case.
 
 ---
 

@@ -443,6 +443,10 @@ pub struct PowerConfig {
     pub charge_limit_pct: u32,
     pub idle_dim_secs: u32,
     pub idle_lock_secs: u32,
+    /// Suspend after this many seconds of inactivity (`0` disables). Locks first when
+    /// `lock_on_sleep` is enabled.
+    #[serde(default)]
+    pub idle_suspend_secs: u32,
     #[serde(default = "default_true")]
     pub lock_on_sleep: bool,
     /// Lid close action on AC power: `"lock-screen-off"` (default) | `"suspend"` | `"ignore"`.
@@ -467,6 +471,7 @@ impl Default for PowerConfig {
             charge_limit_pct: 80,
             idle_dim_secs: 180,
             idle_lock_secs: 300,
+            idle_suspend_secs: 0,
             lock_on_sleep: true,
             lid_action_ac: default_lid_ac(),
             lid_action_battery: default_lid_battery(),
@@ -1206,6 +1211,7 @@ mod tests {
         assert_eq!(cfg.lock.font_preset, "01");
         assert!(!cfg.lock.stage1_micro_widgets);
         assert_eq!(cfg.lock.inactivity_timeout_secs, 12);
+        assert_eq!(cfg.power.idle_suspend_secs, 0);
         assert_eq!(cfg.motion.enter_ms, 200);
         assert_eq!(cfg.motion.exit_ms, 155);
         assert!(cfg.diff_from_defaults().is_empty());
