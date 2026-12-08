@@ -1,0 +1,20 @@
+[Unit]
+Description=SIGV desktop shell daemon
+Documentation=https://github.com/mqf080-bit/sigv
+# Niri implements xdg-session-manager_v1; keep the shell tied to the graphical session.
+PartOf=graphical-session.target
+After=graphical-session.target
+ConditionEnvironment=WAYLAND_DISPLAY
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/sigv-daemon
+Restart=on-failure
+RestartSec=2
+Slice=session.slice
+# Keep the daemon in the session's Wayland/Niri environment.
+PassEnvironment=WAYLAND_DISPLAY NIRI_SOCKET XDG_RUNTIME_DIR XDG_CURRENT_DESKTOP
+Environment=RUST_BACKTRACE=1
+
+[Install]
+WantedBy=graphical-session.target

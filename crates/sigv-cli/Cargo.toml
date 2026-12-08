@@ -18,3 +18,4 @@ sigv-chroma.workspace = true
 sigv-config.workspace = true
 sigv-ipc.workspace = true
 sigv-motion.workspace = true
+wayland-client.workspace = true

@@ -19,7 +19,8 @@ use sigv_chroma::{
     extract_from_path, extract_from_rgba, static_preset,
 };
 use sigv_config::{
-    BarEdge, BarForm, ConfigDiffEntry, Material, Polarity, SigvConfig, WidgetStyle, niri_kdl,
+    BarEdge, BarForm, ConfigDiffEntry, Material, NightLightSchedule, Polarity, SigvConfig,
+    WidgetStyle, distro_icons, format_clock, niri_kdl, parse_clock,
 };
 use sigv_motion::{CubicBezier, MotionPersonality, MotionSpec};
 use sigv_render::atlas::DisplayFontPreset;
@@ -106,9 +107,9 @@ pub const ALL_DOMAINS: [DomainMeta; 11] = [
         key: "displays",
         group: "HARDWARE & NIRI",
         name: "Displays",
-        file: "~/.config/niri/config.kdl",
-        subtitle: "Multi-Monitor Blueprint Topology, Fractional Scale & VRR",
-        tags: "monitor display resolution refresh vrr scale kdl output",
+        file: "~/.config/niri/config.kdl · nightlight.toml",
+        subtitle: "Multi-Monitor Blueprint, Fractional Scale, VRR & Night Light",
+        tags: "monitor display resolution refresh vrr scale kdl output night light warm gamma",
     },
     DomainMeta {
         id: DomainId::Input,
@@ -225,6 +226,13 @@ pub struct DisplayOutputInfo {
     pub primary: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WeatherField {
+    City,
+    Lat,
+    Lon,
+}
+
 enum AsyncBackendMsg {
     Network {
         state: NetworkState,
@@ -243,6 +251,8 @@ enum AsyncBackendMsg {
     },
     WallpaperFilePicked(PathBuf),
     WallpaperDirPicked(PathBuf),
+    WeatherLocation(Result<(String, f64, f64), String>),
+    WeatherGeocode(Result<(String, f64, f64), String>),
 }
 
 /// Complete live state powering the native Wayland `sigv-settings` v2 window.
@@ -314,6 +324,10 @@ pub struct SettingsApp {
     pub eww_win_input: String,
     pub eww_win_focused: bool,
     pub eww_installed: bool,
+    pub weather_city_input: String,
+    pub weather_lat_input: String,
+    pub weather_lon_input: String,
+    pub weather_focus: Option<WeatherField>,
 
     // Interactive Motion Cubic-Bezier editor state (S2 Part 2)
     pub motion_edit_exit: bool,
@@ -352,6 +366,9 @@ impl SettingsApp {
         let inspector_mode = initial_inspector.unwrap_or(InspectorMode::LiveStage);
         let domain = initial_domain.unwrap_or(DomainId::Appearance);
         let brightness_pct = sigv_sys::audio::read_backlight_pct().unwrap_or(72);
+        let weather_city_input = config.widgets.weather_city.clone();
+        let weather_lat_input = format!("{:.4}", config.widgets.weather_lat);
+        let weather_lon_input = format!("{:.4}", config.widgets.weather_lon);
 
         let mut app = Self {
             config_dir,
@@ -404,6 +421,10 @@ impl SettingsApp {
             eww_win_input: String::new(),
             eww_win_focused: false,
             eww_installed: binary_in_path("eww"),
+            weather_city_input,
+            weather_lat_input,
+            weather_lon_input,
+            weather_focus: None,
             motion_edit_exit: false,
             active_bezier_handle: 1,
             motion_preview_started: None,
@@ -636,6 +657,60 @@ impl SettingsApp {
         }
     }
 
+    fn weather_input_mut(&mut self, field: WeatherField) -> &mut String {
+        match field {
+            WeatherField::City => &mut self.weather_city_input,
+            WeatherField::Lat => &mut self.weather_lat_input,
+            WeatherField::Lon => &mut self.weather_lon_input,
+        }
+    }
+
+    fn spawn_weather_geocode(&mut self) {
+        let raw = self.weather_city_input.trim();
+        let query = raw
+            .split(',')
+            .next()
+            .unwrap_or(raw)
+            .trim()
+            .chars()
+            .take(64)
+            .collect::<String>();
+        if query.is_empty() {
+            self.status_banner = Some("Enter a city name to search".into());
+            self.status_tag = "GEOCODE";
+            return;
+        }
+        self.status_banner = Some(format!("Searching Open-Meteo geocoder for '{query}'..."));
+        self.status_tag = "GEOCODE";
+        let inbox = Arc::clone(&self.async_inbox);
+        let tx = self.wakeup_tx.clone();
+        thread::spawn(move || {
+            let result = geocode_weather_city(&query);
+            if let Ok(mut q) = inbox.lock() {
+                q.push(AsyncBackendMsg::WeatherGeocode(result));
+            }
+            if let Some(tx) = tx {
+                let _ = tx.send("__async_inbox".to_string());
+            }
+        });
+    }
+
+    fn spawn_weather_detect(&mut self) {
+        self.status_banner = Some("Detecting location via ipinfo.io...".into());
+        self.status_tag = "GEOIP";
+        let inbox = Arc::clone(&self.async_inbox);
+        let tx = self.wakeup_tx.clone();
+        thread::spawn(move || {
+            let result = detect_weather_location();
+            if let Ok(mut q) = inbox.lock() {
+                q.push(AsyncBackendMsg::WeatherLocation(result));
+            }
+            if let Some(tx) = tx {
+                let _ = tx.send("__async_inbox".to_string());
+            }
+        });
+    }
+
     fn drain_async_inbox(&mut self) -> bool {
         let msgs: Vec<AsyncBackendMsg> = match self.async_inbox.lock() {
             Ok(mut q) => q.drain(..).collect(),
@@ -694,6 +769,36 @@ impl SettingsApp {
                         ));
                     }
                 }
+                AsyncBackendMsg::WeatherGeocode(result) => match result {
+                    Ok((city, lat, lon)) => {
+                        self.weather_city_input = city.clone();
+                        self.weather_lat_input = format!("{lat:.4}");
+                        self.weather_lon_input = format!("{lon:.4}");
+                        self.weather_focus = None;
+                        self.status_banner =
+                            Some(format!("Found {city} ({lat:.4}, {lon:.4}) — review and APPLY"));
+                        self.status_tag = "GEOCODE";
+                    }
+                    Err(err) => {
+                        self.status_banner = Some(format!("City search failed: {err}"));
+                        self.status_tag = "GEOCODE";
+                    }
+                },
+                AsyncBackendMsg::WeatherLocation(result) => match result {
+                    Ok((city, lat, lon)) => {
+                        self.weather_city_input = city.clone();
+                        self.weather_lat_input = format!("{lat:.4}");
+                        self.weather_lon_input = format!("{lon:.4}");
+                        self.weather_focus = None;
+                        self.status_banner =
+                            Some(format!("Detected {city} ({lat:.4}, {lon:.4}) — review and APPLY"));
+                        self.status_tag = "GEOIP";
+                    }
+                    Err(err) => {
+                        self.status_banner = Some(format!("Location detection failed: {err}"));
+                        self.status_tag = "GEOIP";
+                    }
+                },
                 AsyncBackendMsg::WallpaperDirPicked(dir) => {
                     if dir.is_dir() {
                         if !self.config.theme.wallpaper_dirs.contains(&dir) {
@@ -924,10 +1029,12 @@ impl SettingsApp {
                 let dir_ed_h = if self.wall_dir_editor_open { 50.0 } else { 0.0 };
                 rows * 106.0 + pager_h + dir_ed_h + 826.0
             }
-            DomainId::Surfaces => 1100.0,
+            // Measured at 1280x800 after the 6x2 launcher-mark rail landed in Section 01 and the
+            // Night Light tile row joined the control-grid editor.
+            DomainId::Surfaces => 1230.0,
             DomainId::Widgets => {
                 let ics_h = (self.config.widgets.agenda_ics_urls.len() as f32) * 44.0;
-                920.0 + ics_h
+                914.0 + ics_h
             }
             DomainId::Motion => 640.0,
             DomainId::Displays => {
@@ -936,7 +1043,14 @@ impl SettingsApp {
                     .get(self.selected_display)
                     .map_or(0.0, |d| if d.available_modes.len() > 1 { 64.0 } else { 0.0 });
                 let pos_extra = if self.displays.len() > 1 { 64.0 } else { 0.0 };
-                700.0 + modes_extra + pos_extra
+                // 24px safety covers subtitle re-wrapping on narrower settings windows
+                // (e.g. the "Ease-in-out Fade" caption grows to two lines).
+                let nightlight_extra = match self.config.nightlight.schedule {
+                    NightLightSchedule::Time => 130.0,
+                    NightLightSchedule::Solar => 65.0,
+                    NightLightSchedule::Off => 0.0,
+                };
+                1071.0 + modes_extra + pos_extra + nightlight_extra
             }
             DomainId::Network => {
                 let pass_h = if self.wifi_pass_ssid.is_some() { 112.0 } else { 0.0 };
@@ -1097,6 +1211,55 @@ impl SettingsApp {
         }
     }
 
+    /// Niri config path derived from SIGV's config root (`<root>/sigv` → `<root>/niri/config.kdl`).
+    /// Deriving it from `config_dir` keeps `--config-dir` / tests independent of the process env.
+    fn niri_kdl_path(&self) -> PathBuf {
+        self.config_dir
+            .parent()
+            .unwrap_or(&self.config_dir)
+            .join("niri/config.kdl")
+    }
+
+    /// Upsert all Niri output blocks into the managed `sigv-outputs` section. In an
+    /// isolated sandbox this is only allowed inside the sandbox `XDG_CONFIG_HOME`.
+    fn save_display_kdl(&mut self, reload: bool) -> Result<PathBuf, String> {
+        let mut body = String::new();
+        for d in &self.displays {
+            body.push_str(&niri_kdl::format_output_block_full(
+                &d.name,
+                &d.mode,
+                d.scale,
+                d.pos_x,
+                d.pos_y,
+                &d.transform,
+                &d.vrr_mode,
+            ));
+        }
+        let kdl_path = self.niri_kdl_path();
+        if std::env::var("SIGV_ISOLATED").as_deref() == Ok("1") {
+            let root = std::env::var("XDG_CONFIG_HOME").unwrap_or_default();
+            let root = PathBuf::from(root);
+            if root.as_os_str().is_empty() || !kdl_path.starts_with(&root) {
+                return Err("isolated session: refusing to write outside XDG_CONFIG_HOME".into());
+            }
+        }
+        let existing = std::fs::read_to_string(&kdl_path).unwrap_or_default();
+        let updated = niri_kdl::upsert_managed_block(&existing, "sigv-outputs", &body);
+        if let Some(parent) = kdl_path.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|err| format!("create {}: {err}", parent.display()))?;
+        }
+        std::fs::write(&kdl_path, updated)
+            .map_err(|err| format!("write {}: {err}", kdl_path.display()))?;
+        if reload {
+            let _ = Command::new("niri")
+                .args(["msg", "action", "load-config-file"])
+                .status();
+        }
+        self.niri_kdl_health = inspect_local_niri_kdl();
+        Ok(kdl_path)
+    }
+
     fn handle_custom_action(&mut self, action: &str, now: Instant) -> bool {
         if let Some(key) = action.strip_prefix("nav:") {
             if let Some(dom) = DomainId::parse(key) {
@@ -1108,6 +1271,7 @@ impl SettingsApp {
                 self.ics_input_focused = false;
                 self.eww_win_focused = false;
                 self.wall_dir_focused = false;
+                self.weather_focus = None;
                 self.ensure_domain_hydrated(dom);
                 self.maybe_auto_scan_domain(dom);
                 return true;
@@ -1115,6 +1279,7 @@ impl SettingsApp {
             return false;
         }
         if action == "search:focus" {
+            self.weather_focus = None;
             self.search_focused = true;
             return true;
         }
@@ -1236,6 +1401,7 @@ impl SettingsApp {
             self.search_focused = false;
             self.ics_input_focused = false;
             self.eww_win_focused = false;
+            self.weather_focus = None;
             self.wall_dir_focused = true;
             return true;
         }
@@ -1369,6 +1535,12 @@ impl SettingsApp {
             self.persist_and_refresh("Updated bar.toml screen edge");
             return true;
         }
+        if let Some(mark) = action.strip_prefix("bar:mark:") {
+            let icon = distro_icons::resolve(mark);
+            self.config.bar.distro_mark = icon.id.to_string();
+            self.persist_and_refresh(format!("Launcher mark set to {}", icon.name));
+            return true;
+        }
         if let Some(key) = action.strip_prefix("bar:tray:unpin:") {
             self.config
                 .bar
@@ -1404,6 +1576,65 @@ impl SettingsApp {
         {
             self.config.lock.inactivity_timeout_secs = sec;
             self.persist_and_refresh(format!("Lock Stage 2 timeout set to {sec}s"));
+            return true;
+        }
+        if action == "nightlight:enabled" {
+            self.config.nightlight.enabled = !self.config.nightlight.enabled;
+            let state = if self.config.nightlight.enabled {
+                "on"
+            } else {
+                "off"
+            };
+            self.persist_and_refresh(format!("Night Light {state} · saved to nightlight.toml"));
+            return true;
+        }
+        if let Some(schedule) = action.strip_prefix("nightlight:schedule:") {
+            if let Some(mode) = NightLightSchedule::parse(schedule) {
+                self.config.nightlight.schedule = mode;
+                self.persist_and_refresh(format!(
+                    "Night Light schedule: {}",
+                    mode.as_str().to_ascii_uppercase()
+                ));
+            }
+            return true;
+        }
+        if let Some(rest) = action.strip_prefix("nightlight:start:")
+            && let Ok(delta) = rest.parse::<i32>()
+        {
+            let cur = parse_clock(&self.config.nightlight.start).unwrap_or(21 * 60);
+            let next = (cur as i32 + delta).rem_euclid(24 * 60) as u32;
+            self.config.nightlight.start = format_clock(next);
+            self.persist_and_refresh(format!("Night Light starts at {}", self.config.nightlight.start));
+            return true;
+        }
+        if let Some(rest) = action.strip_prefix("nightlight:end:")
+            && let Ok(delta) = rest.parse::<i32>()
+        {
+            let cur = parse_clock(&self.config.nightlight.end).unwrap_or(7 * 60);
+            let next = (cur as i32 + delta).rem_euclid(24 * 60) as u32;
+            self.config.nightlight.end = format_clock(next);
+            self.persist_and_refresh(format!("Night Light ends at {}", self.config.nightlight.end));
+            return true;
+        }
+        if let Some(raw) = action.strip_prefix("nightlight:temp:")
+            && let Ok(kelvin) = raw.parse::<u16>()
+        {
+            self.config.nightlight.temperature = kelvin.clamp(2000, 6500);
+            self.persist_and_refresh(format!("Night Light warmth {}K", self.config.nightlight.temperature));
+            return true;
+        }
+        if let Some(raw) = action.strip_prefix("nightlight:fade:")
+            && let Ok(minutes) = raw.parse::<u32>()
+        {
+            self.config.nightlight.transition_minutes = minutes.min(24 * 60);
+            self.persist_and_refresh(format!(
+                "Night Light ease-in-out fade: {}",
+                if minutes == 0 {
+                    "instant".to_string()
+                } else {
+                    format!("{minutes}m")
+                }
+            ));
             return true;
         }
         if let Some(rest) = action.strip_prefix("ctrl:tile:")
@@ -1487,6 +1718,7 @@ impl SettingsApp {
         if action == "widget:ics:focus" {
             self.search_focused = false;
             self.eww_win_focused = false;
+            self.weather_focus = None;
             self.ics_input_focused = true;
             return true;
         }
@@ -1566,6 +1798,7 @@ impl SettingsApp {
         if action == "widget:eww:win:focus" {
             self.search_focused = false;
             self.ics_input_focused = false;
+            self.weather_focus = None;
             self.eww_win_focused = true;
             return true;
         }
@@ -1596,6 +1829,61 @@ impl SettingsApp {
                 .eww_managed_windows
                 .retain(|w| w != name);
             self.persist_and_refresh(format!("Removed managed eww window '{name}'"));
+            return true;
+        }
+        if let Some(field) = action.strip_prefix("widget:weather:focus:") {
+            self.search_focused = false;
+            self.ics_input_focused = false;
+            self.eww_win_focused = false;
+            self.wall_dir_focused = false;
+            self.weather_focus = match field {
+                "lat" => Some(WeatherField::Lat),
+                "lon" => Some(WeatherField::Lon),
+                _ => Some(WeatherField::City),
+            };
+            return true;
+        }
+        if action == "widget:weather:detect" {
+            self.spawn_weather_detect();
+            return true;
+        }
+        if action == "widget:weather:geocode" {
+            self.spawn_weather_geocode();
+            return true;
+        }
+        if action == "widget:weather:apply" {
+            let city = {
+                let trimmed = self.weather_city_input.trim();
+                if trimmed.is_empty() {
+                    "Local".to_string()
+                } else {
+                    trimmed.chars().take(48).collect()
+                }
+            };
+            let lat = self.weather_lat_input.trim().parse::<f64>();
+            let lon = self.weather_lon_input.trim().parse::<f64>();
+            let (Ok(lat), Ok(lon)) = (lat, lon) else {
+                self.status_banner = Some("Weather latitude/longitude must be decimal numbers".into());
+                self.status_tag = "ERROR";
+                return true;
+            };
+            if !(-90.0..=90.0).contains(&lat) || !(-180.0..=180.0).contains(&lon) {
+                self.status_banner =
+                    Some("Latitude must be -90..90 and longitude -180..180".into());
+                self.status_tag = "ERROR";
+                return true;
+            }
+            self.config.widgets.weather_city = city.clone();
+            self.config.widgets.weather_lat = lat;
+            self.config.widgets.weather_lon = lon;
+            self.weather_city_input = city.clone();
+            self.weather_lat_input = format!("{lat:.4}");
+            self.weather_lon_input = format!("{lon:.4}");
+            self.weather_focus = None;
+            self.persist_and_refresh(format!(
+                "Weather location set to {city} ({lat:.4}, {lon:.4})"
+            ));
+            trigger_weather_helper_refresh();
             return true;
         }
         if action == "widget:eww:install_starter" {
@@ -1689,30 +1977,58 @@ impl SettingsApp {
         }
         if let Some(sc_s) = action.strip_prefix("disp:scale:")
             && let Ok(sc) = sc_s.parse::<f32>()
-            && let Some(d) = self.displays.get_mut(self.selected_display)
         {
             let clamped = ((sc.clamp(0.75, 3.0) * 100.0).round()) / 100.0;
+            let Some(d) = self.displays.get_mut(self.selected_display) else {
+                return false;
+            };
             d.scale = clamped;
             let name = d.name.clone();
             let _ = Command::new("niri")
                 .args(["msg", "output", &name, "scale", &format!("{clamped}")])
                 .spawn();
-            self.status_banner = Some(format!("Requested Niri output {name} scale {clamped:.2}x"));
-            self.status_tag = "NIRI IPC";
+            match self.save_display_kdl(false) {
+                Ok(path) => {
+                    self.status_banner = Some(format!(
+                        "Requested {name} scale {clamped:.2}x · saved {}",
+                        path.display()
+                    ));
+                    self.status_tag = "NIRI KDL";
+                }
+                Err(err) => {
+                    self.status_banner =
+                        Some(format!("Requested {name} scale {clamped:.2}x; KDL: {err}"));
+                    self.status_tag = "ERROR";
+                }
+            }
             return true;
         }
         if let Some(step_s) = action.strip_prefix("disp:scale_step:")
             && let Ok(delta) = step_s.parse::<f32>()
-            && let Some(d) = self.displays.get_mut(self.selected_display)
         {
+            let Some(d) = self.displays.get_mut(self.selected_display) else {
+                return false;
+            };
             let next = (((d.scale + delta).clamp(0.75, 3.0) * 20.0).round()) / 20.0;
             d.scale = next;
             let name = d.name.clone();
             let _ = Command::new("niri")
                 .args(["msg", "output", &name, "scale", &format!("{next:.2}")])
                 .spawn();
-            self.status_banner = Some(format!("Requested Niri output {name} scale {next:.2}x"));
-            self.status_tag = "NIRI IPC";
+            match self.save_display_kdl(false) {
+                Ok(path) => {
+                    self.status_banner = Some(format!(
+                        "Requested {name} scale {next:.2}x · saved {}",
+                        path.display()
+                    ));
+                    self.status_tag = "NIRI KDL";
+                }
+                Err(err) => {
+                    self.status_banner =
+                        Some(format!("Requested {name} scale {next:.2}x; KDL: {err}"));
+                    self.status_tag = "ERROR";
+                }
+            }
             return true;
         }
         if let Some(xform) = action.strip_prefix("disp:transform:")
@@ -1785,38 +2101,11 @@ impl SettingsApp {
             return true;
         }
         if action == "disp:apply_kdl" {
-            let mut body = String::new();
-            for d in &self.displays {
-                body.push_str(&niri_kdl::format_output_block_full(
-                    &d.name,
-                    &d.mode,
-                    d.scale,
-                    d.pos_x,
-                    d.pos_y,
-                    &d.transform,
-                    &d.vrr_mode,
-                ));
-            }
-            if std::env::var("SIGV_ISOLATED").as_deref() == Ok("1") {
-                self.status_banner = Some("Staged Niri output {} KDL blocks (isolated sandbox)".into());
-                self.status_tag = "ISOLATED READ-ONLY";
-                return true;
-            }
-            let kdl_path = resolve_niri_kdl_path();
-            let existing = std::fs::read_to_string(&kdl_path).unwrap_or_default();
-            let updated = niri_kdl::upsert_managed_block(&existing, "sigv-outputs", &body);
-            if let Some(parent) = kdl_path.parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
-            match std::fs::write(&kdl_path, updated) {
-                Ok(()) => {
-                    let _ = Command::new("niri")
-                        .args(["msg", "action", "load-config-file"])
-                        .status();
-                    self.niri_kdl_health = inspect_local_niri_kdl();
+            match self.save_display_kdl(true) {
+                Ok(path) => {
                     self.status_banner = Some(format!(
                         "Saved managed output blocks to {} & reloaded Niri",
-                        kdl_path.display()
+                        path.display()
                     ));
                     self.status_tag = "NIRI KDL";
                 }
@@ -2989,6 +3278,52 @@ impl XdgWindowApp for SettingsApp {
             }
             return false;
         }
+        if let Some(field) = self.weather_focus {
+            match event.keysym {
+                Keysym::BackSpace => {
+                    self.weather_input_mut(field).pop();
+                    return true;
+                }
+                Keysym::Return | Keysym::KP_Enter => {
+                    return self.handle_custom_action("widget:weather:apply", now);
+                }
+                Keysym::Escape => {
+                    self.weather_focus = None;
+                    return true;
+                }
+                _ => {
+                    if !event.ctrl
+                        && !event.alt
+                        && let Some(txt) = event.utf8.as_deref()
+                    {
+                        let clean: String = if field == WeatherField::City {
+                            txt.chars()
+                                .filter(|c| !c.is_control())
+                                .take(48)
+                                .collect()
+                        } else {
+                            txt.chars()
+                                .filter(|c| c.is_ascii_digit() || matches!(c, '.' | '-' | '+'))
+                                .take(16)
+                                .collect()
+                        };
+                        if !clean.is_empty() {
+                            let limit: usize = if field == WeatherField::City { 48 } else { 16 };
+                            let input = self.weather_input_mut(field);
+                            let room = limit.saturating_sub(input.chars().count());
+                            if room > 0 {
+                                let addition: String = clean.chars().take(room).collect();
+                                if !addition.is_empty() {
+                                    input.push_str(&addition);
+                                    return true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            return false;
+        }
         if self.ics_input_focused {
             if event.ctrl && matches!(event.keysym, Keysym::v | Keysym::V) {
                 return self.handle_custom_action("widget:ics:paste", now);
@@ -3599,6 +3934,132 @@ fn read_wayland_clipboard() -> Option<String> {
     (!text.is_empty()).then_some(text)
 }
 
+fn trigger_weather_helper_refresh() {
+    let sigv_bin = std::env::var_os("SIGV_BIN")
+        .map(PathBuf::from)
+        .filter(|p| p.is_file())
+        .or_else(|| {
+            std::env::current_exe()
+                .ok()
+                .and_then(|exe| exe.parent().map(|d| d.join("sigv")))
+                .filter(|p| p.is_file())
+        })
+        .unwrap_or_else(|| PathBuf::from("sigv"));
+    let _ = Command::new(sigv_bin)
+        .args(["helper", "action", "weather-openmeteo", "refresh"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
+}
+
+fn geocode_weather_city(query: &str) -> Result<(String, f64, f64), String> {
+    let out = Command::new("curl")
+        .args([
+            "-fsSL",
+            "--max-time",
+            "4",
+            "--get",
+            "--data-urlencode",
+            &format!("name={query}"),
+            "--data",
+            "count=1",
+            "--data",
+            "language=en",
+            "--data",
+            "format=json",
+            "https://geocoding-api.open-meteo.com/v1/search",
+        ])
+        .output()
+        .map_err(|err| format!("curl unavailable: {err}"))?;
+    if !out.status.success() {
+        return Err(format!("Open-Meteo geocoder returned {}", out.status));
+    }
+    parse_weather_geocode(&out.stdout)
+}
+
+fn parse_weather_geocode(bytes: &[u8]) -> Result<(String, f64, f64), String> {
+    let value: serde_json::Value = serde_json::from_slice(bytes)
+        .map_err(|err| format!("invalid geocoder JSON: {err}"))?;
+    let first = value
+        .get("results")
+        .and_then(|v| v.as_array())
+        .and_then(|v| v.first())
+        .ok_or_else(|| "no matching city".to_string())?;
+    let name = first
+        .get("name")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| "geocoder result has no name".to_string())?;
+    let country = first
+        .get("country_code")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let label = if country.is_empty() {
+        name.to_string()
+    } else {
+        format!("{name}, {country}")
+    };
+    let lat = first
+        .get("latitude")
+        .and_then(|v| v.as_f64())
+        .ok_or_else(|| "geocoder result has no latitude".to_string())?;
+    let lon = first
+        .get("longitude")
+        .and_then(|v| v.as_f64())
+        .ok_or_else(|| "geocoder result has no longitude".to_string())?;
+    if !(-90.0..=90.0).contains(&lat) || !(-180.0..=180.0).contains(&lon) {
+        return Err("geocoder returned out-of-range coordinates".into());
+    }
+    Ok((label, lat, lon))
+}
+
+fn detect_weather_location() -> Result<(String, f64, f64), String> {
+    let out = Command::new("curl")
+        .args(["-fsSL", "--max-time", "4", "https://ipinfo.io/json"])
+        .output()
+        .map_err(|err| format!("curl unavailable: {err}"))?;
+    if !out.status.success() {
+        return Err(format!("ipinfo.io returned {}", out.status));
+    }
+    parse_weather_location(&out.stdout)
+}
+
+fn parse_weather_location(bytes: &[u8]) -> Result<(String, f64, f64), String> {
+    let value: serde_json::Value = serde_json::from_slice(bytes)
+        .map_err(|err| format!("invalid geolocation JSON: {err}"))?;
+    let city = value
+        .get("city")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("Local");
+    let country = value.get("country").and_then(|v| v.as_str()).unwrap_or("");
+    let label = if country.is_empty() {
+        city.to_string()
+    } else {
+        format!("{city}, {country}")
+    };
+    let loc = value
+        .get("loc")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| "geolocation response has no loc".to_string())?;
+    let (lat_s, lon_s) = loc
+        .split_once(',')
+        .ok_or_else(|| "geolocation loc must be 'lat,lon'".to_string())?;
+    let lat = lat_s
+        .trim()
+        .parse::<f64>()
+        .map_err(|err| format!("invalid latitude: {err}"))?;
+    let lon = lon_s
+        .trim()
+        .parse::<f64>()
+        .map_err(|err| format!("invalid longitude: {err}"))?;
+    if !(-90.0..=90.0).contains(&lat) || !(-180.0..=180.0).contains(&lon) {
+        return Err("geolocation returned out-of-range coordinates".into());
+    }
+    Ok((label, lat, lon))
+}
+
 fn trigger_agenda_helper_refresh() {
     let sigv_bin = std::env::current_exe()
         .ok()
@@ -3640,5 +4101,36 @@ fn install_eww_starter_template(target_dir: &Path) -> std::io::Result<String> {
             installed.join(" & "),
             target_dir.display()
         ))
+    }
+}
+
+#[cfg(test)]
+mod weather_location_tests {
+    use super::{parse_weather_geocode, parse_weather_location};
+
+    #[test]
+    fn parses_open_meteo_geocode_result() {
+        let raw = br#"{"results":[{"name":"Madrid","country_code":"ES","latitude":40.4168,"longitude":-3.7038}]}"#;
+        let (city, lat, lon) = parse_weather_geocode(raw).expect("geocode payload");
+        assert_eq!(city, "Madrid, ES");
+        assert!((lat - 40.4168).abs() < 0.0001);
+        assert!((lon + 3.7038).abs() < 0.0001);
+        assert!(parse_weather_geocode(br#"{"results":[]}"#).is_err());
+    }
+
+    #[test]
+    fn parses_ipinfo_city_and_coordinates() {
+        let raw = br#"{"city":"Barcelona","country":"ES","loc":"41.4324,2.1655"}"#;
+        let (city, lat, lon) = parse_weather_location(raw).expect("ipinfo payload");
+        assert_eq!(city, "Barcelona, ES");
+        assert!((lat - 41.4324).abs() < 0.0001);
+        assert!((lon - 2.1655).abs() < 0.0001);
+    }
+
+    #[test]
+    fn rejects_missing_or_out_of_range_coordinates() {
+        assert!(parse_weather_location(br#"{"city":"X"}"#).is_err());
+        assert!(parse_weather_location(br#"{"city":"X","loc":"91,0"}"#).is_err());
+        assert!(parse_weather_location(br#"{"city":"X","loc":"0,181"}"#).is_err());
     }
 }

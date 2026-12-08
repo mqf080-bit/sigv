@@ -36,6 +36,7 @@ use sigv_sys::proc_metrics::TelemetrySnapshot;
 use sigv_sys::{PlaybackStatus, SystemSnapshot};
 
 use crate::inbox::{AgendaEvent, WeatherData};
+use crate::weather_icons;
 
 const OCCLUSION_TRANSITION_MS: f32 = 180.0;
 const OCCLUDED_OPACITY: f32 = 0.42;
@@ -1003,7 +1004,10 @@ fn build_poster_clock_widget(
         .children([
             text(date_str, FontRole::Mono, 10.5, pal.ink_sub),
             spacer(),
-            text_lh(temp_str, FontRole::SansLight, 23.0, 24.0, pal.ink),
+            row().align_center().gap(5.0).children([
+                weather_icons::element(&ctx.weather.cond, is_day, 15.0, phase_accent),
+                text_lh(temp_str, FontRole::SansLight, 23.0, 24.0, pal.ink),
+            ]),
         ]);
 
     // Diurnal progress rail: sunrise -> sunset during SOLAR day, sunset -> sunrise during NIGHT.
@@ -1193,16 +1197,21 @@ fn build_agenda_telemetry_widget(
     } else {
         0
     };
-    let bat_pct = ctx.sys.battery.percentage.round().clamp(0.0, 100.0) as u32;
+    let bat_pct = ctx
+        .sys
+        .battery
+        .present
+        .then(|| ctx.sys.battery.percentage.round().clamp(0.0, 100.0) as u32);
 
-    let meter_item = |label: &str, pct: u32, bar_col: Rgba8| -> Element {
-        let frac = (pct as f32 / 100.0).clamp(0.0, 1.0);
+    let meter_item = |label: &str, pct: Option<u32>, bar_col: Rgba8| -> Element {
+        let frac = pct.map_or(0.0, |p| (p as f32 / 100.0).clamp(0.0, 1.0));
+        let pct_label = pct.map_or_else(|| "N/A".to_string(), |p| format!("{p}%"));
         let track_col = pal.ink.with_alpha_f32(0.20);
         col().grow(1.0).min_w(0.0).gap(4.0).children([
             row().full_w().align_center().children([
                 text(label, FontRole::Mono, 9.0, pal.ink_muted),
                 spacer(),
-                text(format!("{pct}%"), FontRole::Mono, 9.5, pal.ink_sub),
+                text(pct_label, FontRole::Mono, 9.5, pal.ink_sub),
             ]),
             canvas(Arc::new(move |rect, scale, cmds| {
                 let phys = rect.snap_physical(scale);
@@ -1229,8 +1238,8 @@ fn build_agenda_telemetry_widget(
     };
 
     let telem_foot = row().full_w().gap(10.0).pt(2.0).children([
-        meter_item("CPU", cpu_pct, pal.accent),
-        meter_item("MEM", mem_pct, pal.secondary),
+        meter_item("CPU", Some(cpu_pct), pal.accent),
+        meter_item("MEM", Some(mem_pct), pal.secondary),
         meter_item("BAT", bat_pct, pal.accent),
     ]);
 

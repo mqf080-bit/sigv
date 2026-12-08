@@ -58,47 +58,19 @@ def widgets_toml_path() -> Path:
     return resolve_config_dir() / "widgets.toml"
 
 
-def seed_default_events() -> list[dict[str, str]]:
-    today = date.today()
-    tomorrow = today + timedelta(days=1)
-    next_week = today + timedelta(days=3)
-    return [
-        {
-            "id": "ev-focus-01",
-            "date": today.isoformat(),
-            "time": "14:00",
-            "title": "Architecture Review",
-            "accent": "vivid",
-        },
-        {
-            "id": "ev-sync-02",
-            "date": tomorrow.isoformat(),
-            "time": "10:30",
-            "title": "Niri Shell Profiling",
-            "accent": "secondary",
-        },
-        {
-            "id": "ev-rel-03",
-            "date": next_week.isoformat(),
-            "time": "16:00",
-            "title": "Release Cut",
-            "accent": "vivid",
-        },
-    ]
-
-
 def load_local_events(path: Path) -> list[dict[str, str]]:
+    # Never invent demo events: an absent or corrupt agenda is an honest empty agenda.
+    # The file is still created so `add_quick` has a stable target and watchers see changes.
     if not path.exists():
-        events = seed_default_events()
-        save_local_events(path, events)
-        return events
+        save_local_events(path, [])
+        return []
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
         if isinstance(raw, list):
             return [ev for ev in raw if isinstance(ev, dict)]
     except (OSError, ValueError):
         pass
-    return seed_default_events()
+    return []
 
 
 def save_local_events(path: Path, events: list[dict[str, str]]) -> None:

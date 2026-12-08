@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use sigv_chroma::{PolarityTokens, Rgba8};
-use sigv_config::{BarEdge, Material, Polarity, SigvConfig};
+use sigv_config::{BarEdge, Material, NightLightSchedule, Polarity, SigvConfig};
 use sigv_motion::MotionSpec;
 use sigv_render::atlas::FontRole;
 use sigv_render::kit::apply_surface_chrome;
@@ -53,6 +53,24 @@ const ICON_CAFFEINE_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" view
   <line x1="2" y1="14" x2="12" y2="14"/>
 </svg>"##;
 
+const ICON_NIGHT_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="#ffffff" stroke-width="1.5" stroke-linecap="square" stroke-linejoin="miter">
+  <path d="M12.8 9.6 A5.6 5.6 0 0 1 6.4 3.2 A5.2 5.2 0 1 0 12.8 9.6 Z"/>
+  <rect x="12" y="2.6" width="1.4" height="1.4" fill="#ffffff" stroke="none"/>
+</svg>"##;
+
+/// Compact state label for the 2x1 Night Light tile.
+fn night_light_sub(config: &SigvConfig) -> String {
+    let nl = &config.nightlight;
+    if !nl.enabled {
+        return "Off".into();
+    }
+    match nl.schedule {
+        NightLightSchedule::Off => format!("Warm {}K", nl.temperature_kelvin()),
+        NightLightSchedule::Time => format!("{}–{}", nl.start, nl.end),
+        NightLightSchedule::Solar => "Sunset → Sunrise".into(),
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TileKind {
     Wifi,
@@ -63,6 +81,7 @@ enum TileKind {
     PowerProfile,
     MicMute,
     Caffeine,
+    NightLight,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -89,6 +108,7 @@ fn parse_tile_spec(raw: &str) -> Option<TileSpec> {
         "power_profile" | "power" | "perf" => (TileKind::PowerProfile, 1),
         "mic_mute" | "mic" => (TileKind::MicMute, 1),
         "caffeine" | "keep_awake" | "inhibit" | "inhibit_lock" => (TileKind::Caffeine, 1),
+        "night_light" | "nightlight" | "night" => (TileKind::NightLight, 1),
         _ => return None,
     };
     let span = span_part.unwrap_or(default_span).clamp(1, 2);
@@ -110,6 +130,7 @@ fn pack_tile_rows(raw_tiles: &[String]) -> Vec<Vec<TileSpec>> {
             TileSpec { kind: TileKind::Theme, span: 1 },
             TileSpec { kind: TileKind::Material, span: 1 },
             TileSpec { kind: TileKind::PowerProfile, span: 1 },
+            TileSpec { kind: TileKind::NightLight, span: 2 },
         ];
     }
 
@@ -552,49 +573,54 @@ impl ControlController {
             Rgba8::rgba(12, 16, 24, 13)
         };
 
-        // 1. Header ("Control" + battery pill + lock / reload / power actions)
-        let bat_pct = sys.battery.percentage.round() as u32;
-        let bat_label = if sys.battery.charging {
-            format!("+{bat_pct}%")
-        } else {
-            format!("{bat_pct}%")
-        };
-        let header = row().full_w().align_center().justify_between().children([
-            text("Control", FontRole::SansLight, 27.0, tokens.text_primary),
-            row().align_center().gap(8.0).children([
+        // 1. Header ("Control" + optional battery pill + lock / reload / power actions)
+        let mut header_right = row().align_center().gap(8.0);
+        if sys.battery.present {
+            let bat_pct = sys.battery.percentage.round().clamp(0.0, 100.0) as u32;
+            let bat_label = if sys.battery.charging {
+                format!("+{bat_pct}%")
+            } else {
+                format!("{bat_pct}%")
+            };
+            header_right = header_right.children([
                 row().align_center().gap(5.0).children([
                     svg_icon("ctrl-bat", ICON_BAT_SVG, 14.0, tokens.text_secondary),
                     text(bat_label, FontRole::Mono, 11.5, tokens.text_secondary),
                 ]),
                 row().w(1.0).h(14.0).bg(hair),
-                row().align_center().gap(2.0).children([
-                    row()
-                        .w(28.0)
-                        .h(28.0)
-                        .align_center()
-                        .justify_center()
-                        .hover_bg(elev_sub)
-                        .id(WidgetId::ControlPower(0))
-                        .child(svg_icon("ctrl-lock", ICON_LOCK_SVG, 13.5, tokens.text_muted)),
-                    row()
-                        .w(28.0)
-                        .h(28.0)
-                        .align_center()
-                        .justify_center()
-                        .hover_bg(elev_sub)
-                        .id(WidgetId::ControlPower(1))
-                        .child(svg_icon("ctrl-reload", ICON_RELOAD_SVG, 13.5, tokens.text_muted)),
-                    row()
-                        .w(28.0)
-                        .h(28.0)
-                        .align_center()
-                        .justify_center()
-                        .hover_bg(ttint)
-                        .id(WidgetId::ControlPower(2))
-                        .child(svg_icon("ctrl-pwr", ICON_POWER_SVG, 13.5, tokens.sig_tertiary)),
-                ]),
-            ]),
-        ]);
+            ]);
+        }
+        header_right = header_right.child(row().align_center().gap(2.0).children([
+            row()
+                .w(28.0)
+                .h(28.0)
+                .align_center()
+                .justify_center()
+                .hover_bg(elev_sub)
+                .id(WidgetId::ControlPower(0))
+                .child(svg_icon("ctrl-lock", ICON_LOCK_SVG, 13.5, tokens.text_muted)),
+            row()
+                .w(28.0)
+                .h(28.0)
+                .align_center()
+                .justify_center()
+                .hover_bg(elev_sub)
+                .id(WidgetId::ControlPower(1))
+                .child(svg_icon("ctrl-reload", ICON_RELOAD_SVG, 13.5, tokens.text_muted)),
+            row()
+                .w(28.0)
+                .h(28.0)
+                .align_center()
+                .justify_center()
+                .hover_bg(ttint)
+                .id(WidgetId::ControlPower(2))
+                .child(svg_icon("ctrl-pwr", ICON_POWER_SVG, 13.5, tokens.sig_tertiary)),
+        ]));
+        let header = row()
+            .full_w()
+            .align_center()
+            .justify_between()
+            .children([text("Control", FontRole::SansLight, 27.0, tokens.text_primary), header_right]);
 
         // 2. Upward-Growing 4-Unit Architectural Tile Grid (`2x1` Hero + `1x1` Toggle, arbitrary mixing)
         let wifi_on = sys.network.wifi_enabled;
@@ -606,7 +632,9 @@ impl ControlController {
         let grid_inner_w = (logical_w - 44.0).max(160.0);
         let unit_w = (grid_inner_w - 3.0 * tile_gap) / 4.0;
 
+        let night_sub = night_light_sub(config);
         let build_tile = |spec: TileSpec, row_h: f32| -> Element {
+            let night_sub = night_sub.as_str();
             let (id, icon_k, svg, title, sub, short_lbl, on, alert) = match spec.kind {
                 TileKind::Wifi => (
                     0_u8,
@@ -706,6 +734,16 @@ impl ControlController {
                         "Idle"
                     },
                     config.power.inhibit_idle_lock,
+                    false,
+                ),
+                TileKind::NightLight => (
+                    8_u8,
+                    "ctrl-night",
+                    ICON_NIGHT_SVG,
+                    "Night Light",
+                    night_sub,
+                    "Night",
+                    config.nightlight.enabled,
                     false,
                 ),
             };
@@ -1355,6 +1393,63 @@ mod tests {
     use super::*;
 
     #[test]
+    fn renders_night_light_tile_and_reports_warm_state() {
+        let now = Instant::now();
+        let settled = now + Duration::from_millis(300);
+        let motion = MotionSpec::default();
+        let tokens = sigv_chroma::static_preset(sigv_chroma::ChromaScheme::Obsidian)
+            .for_polarity(sigv_chroma::ChromaPolarity::Dark)
+            .clone();
+        let sys = SystemSnapshot::default();
+        let mut ctrl = ControlController::default();
+        ctrl.open(motion, now);
+        ctrl.tick(motion, settled);
+
+        let mut cfg = SigvConfig::default();
+        assert!(cfg.controls.tiles.iter().any(|t| t.starts_with("night_light")));
+        cfg.nightlight.enabled = true;
+        cfg.nightlight.schedule = NightLightSchedule::Time;
+        cfg.nightlight.start = "21:00".into();
+        cfg.nightlight.end = "07:00".into();
+        let h = ctrl.computed_height(&cfg);
+        let el = ctrl.build_element(&cfg, &tokens, &sys, CTRL_W as f32, h as f32);
+
+        let mut engine = sigv_render::atlas::TextAndAtlasEngine::new();
+        let scene = sigv_render::layout::compute_scene(
+            el,
+            Some(CTRL_W as f32),
+            Some(h as f32),
+            1.25,
+            None,
+            &mut engine,
+        );
+        assert!(
+            scene
+                .hits
+                .iter()
+                .any(|hit| hit.id == WidgetId::ControlToggle(8)),
+            "Night Light tile must be hit-testable"
+        );
+
+        if let Ok(mut renderer) = sigv_render::snapshot::OffscreenRenderer::new() {
+            let el = ctrl.build_element(&cfg, &tokens, &sys, CTRL_W as f32, h as f32);
+            let out = std::path::PathBuf::from("/tmp/sigv-control-night-light.png");
+            renderer
+                .render_element_to_png(
+                    el,
+                    CTRL_W,
+                    h,
+                    1.25,
+                    Rgba8::rgb(12, 14, 18),
+                    sigv_render::layout::SceneInteraction::default(),
+                    &out,
+                )
+                .expect("render night light control png");
+            assert!(out.exists());
+        }
+    }
+
+    #[test]
     fn renders_editable_tiles_and_power_confirm_guard_png() {
         let now = Instant::now();
         let settled = now + Duration::from_millis(300);
@@ -1374,7 +1469,7 @@ mod tests {
 
         // Armed PowerOff state grows height cleanly and confirms once
         let base_h = ctrl.computed_height(&SigvConfig::default());
-        assert_eq!(base_h, 496);
+        assert_eq!(base_h, 576);
         ctrl.arm_power(SystemPowerAction::PowerOff, settled);
         let armed_spec = ctrl
             .overlay_spec(&SigvConfig::default(), motion, settled)
@@ -1406,7 +1501,7 @@ mod tests {
         ];
         cfg_custom.controls.sliders = vec!["volume".into(), "mic".into(), "brightness".into()];
         let grown_h = ctrl.computed_height(&cfg_custom);
-        assert!(grown_h > base_h + 100, "expected upward growth: {grown_h} vs {base_h}");
+        assert!(grown_h > base_h + 40, "expected upward growth: {grown_h} vs {base_h}");
         let el_custom =
             ctrl.build_element(&cfg_custom, &tokens, &sys, CTRL_W as f32, grown_h as f32);
 

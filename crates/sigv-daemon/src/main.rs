@@ -18,11 +18,13 @@ mod inbox;
 mod launcher;
 mod lock;
 mod media;
+mod nightlight;
 mod notify;
 mod osd;
 mod spectrum;
 mod supervisor;
 mod tray;
+mod weather_icons;
 mod widgets;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -80,6 +82,7 @@ use crate::launcher::{
 };
 use crate::lock::{LockController, LockRenderContext};
 use crate::media::MediaController;
+use crate::nightlight::NightLightController;
 use crate::notify::NotifyController;
 use crate::osd::{OsdController, OsdKind};
 use crate::supervisor::HelperSupervisor;
@@ -152,6 +155,7 @@ struct DaemonState {
     lock: LockController,
     username: String,
     control: ControlController,
+    nightlight: NightLightController,
     media: MediaController,
     tray: TrayController,
     bar_scale: f32,
@@ -536,6 +540,22 @@ impl DaemonState {
     fn notify_ui(&self, signal: WakeSignal) {
         if let Some(tx) = &self.wake_tx {
             let _ = tx.send(signal);
+        }
+    }
+
+    /// Evaluate the Night Light schedule and wake the renderer only when the target changes.
+    /// `manual` marks an explicit control-panel toggle so it uses the short ease-in-out fade.
+    fn sync_night_light(&mut self, manual: bool) {
+        if let Some(req) = self.nightlight.sync(
+            &self.config.nightlight,
+            &self.config.widgets,
+            Local::now(),
+            manual,
+        ) {
+            self.notify_ui(WakeSignal::NightLight {
+                temperature: req.temperature,
+                fade_ms: req.fade_ms,
+            });
         }
     }
 
@@ -1214,7 +1234,7 @@ fn spawn_wallpaper_worker(
 
 struct DaemonShellApp {
     state: Arc<Mutex<DaemonState>>,
-    last_minute: u32,
+    widget_telemetry_dirty: bool,
 }
 
 impl ShellApp for DaemonShellApp {
@@ -1369,6 +1389,15 @@ impl ShellApp for DaemonShellApp {
                 changed = true;
             }
         }
+        if !guard.dashboard.is_open()
+            && !guard.control.is_open_or_entering()
+            && guard.widgets.needs_live_telemetry()
+            && guard.control.telemetry_deadline_ms(now) <= 55
+        {
+            guard.control.sample_telemetry_now(now);
+            self.widget_telemetry_dirty = true;
+            changed = true;
+        }
         changed |= guard.control.tick(motion, now);
         changed |= guard.media.tick(&sys.media, motion, now);
         changed |= guard.tray.sync_menu(sys.tray_menu.as_ref());
@@ -1379,6 +1408,7 @@ impl ShellApp for DaemonShellApp {
         changed |= guard.lock.tick(&cfg_clone, motion, now);
         guard.sync_mapped_flags();
         guard.sync_helper_visibility();
+        guard.sync_night_light(false);
         changed
     }
 
@@ -1574,6 +1604,14 @@ impl ShellApp for DaemonShellApp {
         }
     }
 
+    fn take_dirty_overlays(&mut self) -> Vec<SurfaceId> {
+        if std::mem::take(&mut self.widget_telemetry_dirty) {
+            vec![SurfaceId::Widget("agenda".into())]
+        } else {
+            Vec::new()
+        }
+    }
+
     fn next_deadline_ms(&self, now: Instant) -> Option<u64> {
         let guard = self.state.lock().ok()?;
         let motion = guard.motion_spec();
@@ -1585,6 +1623,10 @@ impl ShellApp for DaemonShellApp {
             guard
                 .dashboard
                 .is_open()
+                .then(|| guard.control.telemetry_deadline_ms(now)),
+            guard
+                .widgets
+                .needs_live_telemetry()
                 .then(|| guard.control.telemetry_deadline_ms(now)),
             guard.lock.next_deadline_ms(&guard.config, motion, now),
         ];
@@ -1801,6 +1843,26 @@ impl ShellApp for DaemonShellApp {
                                 "Auto-lock and automatic sleep inhibited".into()
                             } else {
                                 "Normal idle lock & sleep policy restored".into()
+                            },
+                            now,
+                        );
+                        true
+                    }
+                    8 => {
+                        let nl = &mut guard.config.nightlight;
+                        nl.enabled = !nl.enabled;
+                        let on = nl.enabled;
+                        let temp = nl.temperature_kelvin();
+                        let schedule = nl.schedule.as_str().to_string();
+                        let _ = guard.config.save_to_dir(&guard.config_dir);
+                        guard.sync_night_light(true);
+                        guard.push_system_toast(
+                            "SIGV · DISPLAY",
+                            if on { "Night Light On" } else { "Night Light Off" },
+                            if on {
+                                format!("{temp}K · {schedule} schedule · ease-in-out")
+                            } else {
+                                "Neutral 6500K daylight restored".into()
                             },
                             now,
                         );
@@ -2161,6 +2223,7 @@ impl ShellApp for DaemonShellApp {
                     WidgetId::ControlToggle(1) => Some("bluetooth"),
                     WidgetId::ControlToggle(3 | 4) => Some("appearance"),
                     WidgetId::ControlToggle(5 | 7) => Some("power"),
+                    WidgetId::ControlToggle(8) => Some("displays"),
                     WidgetId::ControlToggle(6) | WidgetId::ControlSlider(0 | 2) => Some("audio"),
                     WidgetId::ControlSlider(1) => Some("displays"),
                     _ => None,
@@ -2349,14 +2412,9 @@ impl ShellApp for DaemonShellApp {
 
     fn on_tick_or_wake(&mut self) -> bool {
         let now = Instant::now();
-        let now_min = Local::now().minute();
-        let minute_rolled = now_min != self.last_minute;
-        self.last_minute = now_min;
         if let Ok(mut guard) = self.state.lock() {
-            if minute_rolled && guard.widgets.needs_live_telemetry() {
-                guard.control.sample_telemetry_now(now);
-            }
             guard.observe_connectivity_notifications(now);
+            guard.sync_night_light(false);
         }
         true
     }
@@ -3152,6 +3210,7 @@ fn main() {
         lock: LockController::default(),
         username: std::env::var("USER").unwrap_or_else(|_| "user".into()),
         control: ControlController::default(),
+        nightlight: NightLightController::default(),
         media: MediaController::default(),
         tray: TrayController::default(),
         bar_scale: 1.0,
@@ -3341,7 +3400,7 @@ fn main() {
 
         let app = DaemonShellApp {
             state: Arc::clone(&state),
-            last_minute: Local::now().minute(),
+            widget_telemetry_dirty: false,
         };
         if let Err(err) = run_wayland_shell(app, rx, telemetry) {
             eprintln!("[sigv-daemon] Wayland shell terminated with error: {err}");
@@ -3434,6 +3493,7 @@ mod v2_phase1_snapshots {
         sys_play.network.label = "SIGV-5G".into();
         sys_play.bluetooth.powered = true;
         sys_play.bluetooth.alias = "WH-1000XM5".into();
+        sys_play.battery.present = true;
         sys_play.battery.percentage = 88.0;
         sys_play.media.title = "AerAir — Boundless".into();
         sys_play.media.artist = "Motion Study · 2026".into();
@@ -3615,7 +3675,7 @@ mod v2_phase1_snapshots {
                 .p(20.0)
                 .gap(18.0)
                 .children([
-                    ctrl.build_element(&cfg, tok, &sys_play, 396.0, 496.0),
+                    ctrl.build_element(&cfg, tok, &sys_play, 396.0, ctrl.computed_height(&cfg) as f32),
                     media.build_element(&cfg, alb, &sys_play.media, 388.0, 624.0, settled),
                     right_stack,
                 ]);
@@ -3836,6 +3896,7 @@ mod v2_phase2_snapshots {
         let mut sys = SystemSnapshot::default();
         sys.network.wifi_enabled = true;
         sys.network.label = "Atlas 5G".into();
+        sys.battery.present = true;
         sys.battery.percentage = 88.0;
         sys.media.title = "AerAir — Boundless".into();
         sys.media.artist = "Motion Study".into();
@@ -4035,6 +4096,7 @@ mod v2_phase2_snapshots {
         sys.network.label = "SIGV-5G · 866M".into();
         sys.bluetooth.powered = true;
         sys.bluetooth.alias = "WH-1000XM5".into();
+        sys.battery.present = true;
         sys.battery.percentage = 84.0;
         sys.media.title = "Aruarian Dance".into();
         sys.media.artist = "Nujabes".into();
@@ -4344,7 +4406,7 @@ mod v2_phase2_snapshots {
                 .p(16.0)
                 .gap(16.0)
                 .children([
-                    ctrl.build_element(&cfg, tok, &sys, 396.0, 496.0),
+                    ctrl.build_element(&cfg, tok, &sys, 396.0, ctrl.computed_height(&cfg) as f32),
                     media.build_element(&cfg, tok, &sys.media, 388.0, 624.0, settled),
                     right_stack,
                 ]);
@@ -4440,6 +4502,76 @@ mod v2_phase3_snapshots {
     }
 
     #[test]
+    fn renders_light_lock_veil_audit_png() {
+        let mut renderer = match OffscreenRenderer::new() {
+            Ok(r) => r,
+            Err(SnapshotError::Gpu(GpuError::NoAdapter)) => {
+                eprintln!("[sigv-daemon] skipping light lock veil audit (no GPU adapter)");
+                return;
+            }
+            Err(err) => panic!("unexpected OffscreenRenderer init error: {err}"),
+        };
+        let motion = MotionSpec::default();
+        let now = Instant::now();
+        let mut lock = LockController::default();
+        lock.lock(now);
+        let settled = now + Duration::from_millis(300);
+
+        // Flat near-white wallpaper: any visible banding comes from the lock veil, not the image.
+        let w = 640u32;
+        let h = 360u32;
+        let mut flat = Vec::with_capacity((w * h * 4) as usize);
+        for _ in 0..(w * h) {
+            flat.extend_from_slice(&[238, 241, 245, 255]);
+        }
+        let wall = Some(("lock-light-audit".into(), w, h, Arc::new(flat)));
+
+        let cfg = SigvConfig::default();
+        let preset = static_preset(ChromaScheme::Obsidian);
+        let alb_preset = static_preset(ChromaScheme::Industrial);
+        let tok = preset.for_polarity(ChromaPolarity::Dark);
+        let alb = alb_preset.for_polarity(ChromaPolarity::Dark);
+        let sys = SystemSnapshot::default();
+        let ctx = LockRenderContext {
+            config: &cfg,
+            tokens: tok,
+            album_tokens: alb,
+            album_art: None,
+            wallpaper_rgba: wall,
+            wallpaper_mean_y: 0.65,
+            sys: &sys,
+            weather: WeatherData::default(),
+            username: "lain",
+        };
+        let el = lock.build_element(&ctx, true, motion, 1920.0, 1080.0, settled);
+        let out = PathBuf::from("/tmp/sigv-lock-light-audit.png");
+        renderer
+            .render_element_to_png(
+                el,
+                1920,
+                1080,
+                1.0,
+                Rgba8::rgb(10, 12, 16),
+                SceneInteraction::default(),
+                &out,
+            )
+            .expect("render light lock veil audit png");
+        assert!(out.exists());
+
+        // A flat near-white wallpaper must stay flat under the light-paper wash: any row-to-row
+        // change at a text-free column means the old strip gradient (or a new dither) crept back.
+        let png = image::open(&out).expect("read light lock audit png").to_rgb8();
+        let probe = *png.get_pixel(100, 500);
+        for y in [8u32, 100, 250, 400, 600, 800, 1000, 1070] {
+            assert_eq!(
+                *png.get_pixel(100, y),
+                probe,
+                "light lock veil is not flat at y={y}"
+            );
+        }
+    }
+
+    #[test]
     fn renders_v2_phase3_widgets_and_two_stage_lock_pngs() {
         let mut renderer = match OffscreenRenderer::new() {
             Ok(r) => r,
@@ -4456,6 +4588,7 @@ mod v2_phase3_snapshots {
         let now = Instant::now();
 
         let mut sys = SystemSnapshot::default();
+        sys.battery.present = true;
         sys.battery.percentage = 78.0;
         sys.media.status = PlaybackStatus::Playing;
         sys.media.title = "Aruarian Dance".into();

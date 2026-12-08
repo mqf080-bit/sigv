@@ -92,6 +92,9 @@ pub struct MediaSnapshot {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BatterySnapshot {
+    /// `false` when UPower has no present battery (desktop / battery-less VM).
+    #[serde(default)]
+    pub present: bool,
     pub percentage: f64,
     pub charging: bool,
     pub time_to_empty_secs: i64,
@@ -101,15 +104,23 @@ pub struct BatterySnapshot {
     pub lid_closed: bool,
 }
 
-impl Default for BatterySnapshot {
-    fn default() -> Self {
+impl BatterySnapshot {
+    /// Explicit "no battery present" state; renderers must not substitute a fake percentage.
+    pub const fn absent() -> Self {
         Self {
-            percentage: 82.0,
+            present: false,
+            percentage: 0.0,
             charging: false,
             time_to_empty_secs: 0,
-            on_battery: true,
+            on_battery: false,
             lid_closed: false,
         }
+    }
+}
+
+impl Default for BatterySnapshot {
+    fn default() -> Self {
+        Self::absent()
     }
 }
 

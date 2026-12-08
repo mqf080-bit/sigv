@@ -1160,7 +1160,16 @@ async fn refresh_masked(
         None
     };
     let battery = if mask.battery {
-        read_upower(routes.hw_for(LiveDomain::Power)).await
+        // A missing DisplayDevice (desktop / battery-less VM) must clear the previous
+        // percentage, never keep a stale or fabricated value.
+        Some(
+            read_upower(
+                routes.hw_for(LiveDomain::Battery),
+                routes.policy.is_live(LiveDomain::Power),
+            )
+            .await
+                .unwrap_or_else(crate::BatterySnapshot::absent),
+        )
     } else {
         None
     };
@@ -1415,7 +1424,7 @@ async fn read_mpris(
     Some(snap)
 }
 
-async fn read_upower(hw_bus: &Connection) -> Option<crate::BatterySnapshot> {
+async fn read_upower(hw_bus: &Connection, read_lid: bool) -> Option<crate::BatterySnapshot> {
     let dest = "org.freedesktop.UPower";
     let path = "/org/freedesktop/UPower/devices/DisplayDevice";
     let iface = "org.freedesktop.UPower.Device";
@@ -1423,6 +1432,10 @@ async fn read_upower(hw_bus: &Connection) -> Option<crate::BatterySnapshot> {
     let pct = get_prop(hw_bus, dest, path, iface, "Percentage")
         .await
         .and_then(|v| f64::try_from(v).ok())?;
+    let present = get_prop(hw_bus, dest, path, iface, "IsPresent")
+        .await
+        .and_then(|v| bool::try_from(v).ok())
+        .unwrap_or(true);
     let state = get_prop(hw_bus, dest, path, iface, "State")
         .await
         .and_then(|v| u32::try_from(v).ok())
@@ -1442,19 +1455,25 @@ async fn read_upower(hw_bus: &Connection) -> Option<crate::BatterySnapshot> {
     .await
     .and_then(|v| bool::try_from(v).ok())
     .unwrap_or(!charging);
-    let lid_closed = get_prop(
-        hw_bus,
-        dest,
-        "/org/freedesktop/UPower",
-        "org.freedesktop.UPower",
-        "LidIsClosed",
-    )
-    .await
-    .and_then(|v| bool::try_from(v).ok())
-    .unwrap_or(false);
+    let lid_closed = if read_lid {
+        get_prop(
+            hw_bus,
+            dest,
+            "/org/freedesktop/UPower",
+            "org.freedesktop.UPower",
+            "LidIsClosed",
+        )
+        .await
+        .and_then(|v| bool::try_from(v).ok())
+        .unwrap_or(false)
+    } else {
+        // `battery` is a read-only passthrough; never let host lid events drive sleep policy.
+        false
+    };
 
     Some(crate::BatterySnapshot {
-        percentage: pct.clamp(0.0, 100.0),
+        present,
+        percentage: if present { pct.clamp(0.0, 100.0) } else { 0.0 },
         charging,
         time_to_empty_secs: tte,
         on_battery,

@@ -12,8 +12,6 @@
 //! `SIGV Expo` blade glide + dynamic workspace append re-anchoring + Per-Track Album Chroma.
 
 use std::collections::BTreeSet;
-use std::fs;
-use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -32,12 +30,6 @@ use sigv_render::{LogicalRect, PhysicalRect, snap_hairline_px};
 use sigv_sys::{PlaybackStatus, SystemSnapshot};
 
 use crate::tray::{TrayIconMap, render_tray_icon};
-
-const SIGV_MARK_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="#ffffff" stroke-width="1.5" stroke-linecap="square" stroke-linejoin="miter">
-  <rect x="2" y="2" width="12" height="12"/>
-  <rect x="5" y="5" width="2" height="6" fill="#ffffff" stroke="none"/>
-  <rect x="9" y="5" width="2" height="2" fill="#ffffff" stroke="none"/>
-</svg>"##;
 
 const ICON_WIFI_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="#ffffff" stroke-width="1.5" stroke-linecap="square" stroke-linejoin="miter">
   <path d="M2 6.5 L8 2.5 L14 6.5"/>
@@ -380,20 +372,6 @@ pub fn compute_vernier_window(workspaces: &[WorkspaceInfo], max_slots: usize) ->
     }
 }
 
-fn distro_glyph(mark: &str) -> Option<&'static str> {
-    match mark.trim().to_ascii_lowercase().as_str() {
-        "arch" => Some("\u{f303}"),
-        "nixos" | "nix" => Some("\u{f313}"),
-        "fedora" => Some("\u{f30a}"),
-        "debian" => Some("\u{f306}"),
-        "ubuntu" => Some("\u{f31b}"),
-        "endeavour" => Some("\u{f322}"),
-        "cachyos" | "gentoo" => Some("\u{f30d}"),
-        "sigv" => None,
-        _ => Some("\u{f303}"),
-    }
-}
-
 fn truncate_chars(s: &str, max_chars: usize) -> String {
     let mut chars = s.chars();
     let head: String = chars.by_ref().take(max_chars).collect();
@@ -402,21 +380,6 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
     } else {
         head
     }
-}
-
-fn read_sysfs_battery_pct() -> Option<u32> {
-    let ps_dir = Path::new("/sys/class/power_supply");
-    let entries = fs::read_dir(ps_dir).ok()?;
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        if name.to_string_lossy().starts_with("BAT")
-            && let Ok(raw) = fs::read_to_string(entry.path().join("capacity"))
-            && let Ok(pct) = raw.trim().parse::<u32>()
-        {
-            return Some(pct.min(100));
-        }
-    }
-    None
 }
 
 fn clean_app_label(app_id: Option<&str>) -> String {
@@ -547,10 +510,8 @@ pub fn build_sigv_bar(
     } else {
         v2.text_primary
     };
-    let mark_el = match distro_glyph(&config.bar.distro_mark) {
-        Some(g) => text(g, FontRole::Symbols, 16.0, mark_color),
-        None => svg_icon("sigv-mark", SIGV_MARK_SVG, 15.0, mark_color),
-    };
+    let mark = sigv_config::distro_icons::resolve(&config.bar.distro_mark);
+    let mark_el = svg_icon(format!("distro:{}", mark.id), mark.svg, 16.0, mark_color);
     let mut start_btn = if vertical {
         col().w(logical_w).h(42.0).align_center().justify_center()
     } else {
@@ -758,11 +719,10 @@ pub fn build_sigv_bar(
         );
     }
 
-    let bat_pct = if sys.battery.percentage > 0.0 {
-        sys.battery.percentage.round() as u32
-    } else {
-        read_sysfs_battery_pct().unwrap_or(82)
-    };
+    let bat_pct = sys
+        .battery
+        .present
+        .then(|| sys.battery.percentage.round().clamp(0.0, 100.0) as u32);
     let (pinned_tray, folded_tray) = crate::tray::partition_tray_items(&sys.tray_items, &config.bar);
     let tray_folded_count = folded_tray.len();
     let tray_visible_count = pinned_tray.len() + tray_folded_count;
@@ -885,8 +845,10 @@ pub fn build_sigv_bar(
             .children([
                 svg_icon("wifi", ICON_WIFI_SVG, 14.0, v2.text_secondary),
                 svg_icon("vol", ICON_VOL_SVG, 14.0, v2.text_secondary),
-                svg_icon("bat", ICON_BAT_SVG, 14.0, v2.text_secondary),
             ]);
+        if bat_pct.is_some() {
+            ctrl_col = ctrl_col.child(svg_icon("bat", ICON_BAT_SVG, 14.0, v2.text_secondary));
+        }
         if control_open {
             ctrl_col = apply_active_trigger(ctrl_col, config.bar.edge, v2.tint, v2.sig_vivid);
         }
@@ -1285,20 +1247,22 @@ pub fn build_sigv_bar(
                 svg_icon("vol", ICON_VOL_SVG, 14.0, v2.text_secondary),
                 text(vol_str, FontRole::Mono, 11.5, vol_col),
             ]),
-            row().align_center().gap(5.0).children([
-                svg_icon("bat", ICON_BAT_SVG, 14.0, v2.text_secondary),
-                text(
-                    if sys.battery.charging {
-                        format!("+{bat_pct}%")
-                    } else {
-                        format!("{bat_pct}%")
-                    },
-                    FontRole::Mono,
-                    11.5,
-                    v2.text_primary,
-                ),
-            ]),
         ]);
+    if let Some(pct) = bat_pct {
+        ctrl_zone = ctrl_zone.child(row().align_center().gap(5.0).children([
+            svg_icon("bat", ICON_BAT_SVG, 14.0, v2.text_secondary),
+            text(
+                if sys.battery.charging {
+                    format!("+{pct}%")
+                } else {
+                    format!("{pct}%")
+                },
+                FontRole::Mono,
+                11.5,
+                v2.text_primary,
+            ),
+        ]));
+    }
     if control_open {
         ctrl_zone = apply_active_trigger(ctrl_zone, config.bar.edge, v2.tint, v2.sig_vivid);
     }

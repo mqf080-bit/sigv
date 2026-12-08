@@ -137,6 +137,32 @@ impl Default for LockController {
     }
 }
 
+/// Two-anchor piecewise-linear veil ramp used by the lock backdrop.
+fn veil_alpha(u: f32, top: f32, mid: f32, bot: f32) -> f32 {
+    let u = u.clamp(0.0, 1.0);
+    if u <= 0.52 {
+        top + (mid - top) * (u / 0.52)
+    } else {
+        mid + (bot - mid) * ((u - 0.52) / 0.48)
+    }
+}
+
+/// Ordered 1-LSB dither on a 4-row repeating Bayer-ish pattern. Keeping the pattern vertical
+/// specifically targets the horizontal bands produced by stacked veil strips.
+fn dither_rgba(base: Rgba8, alpha: f32, row: i32) -> Rgba8 {
+    const THRESHOLDS: [f32; 4] = [0.125, 0.625, 0.375, 0.875];
+    let v = alpha.clamp(0.0, 1.0) * 255.0;
+    let floor_v = v.floor();
+    let frac = v - floor_v;
+    let bump = if frac > THRESHOLDS[(row & 3) as usize] {
+        1.0
+    } else {
+        0.0
+    };
+    let a = (floor_v + bump).clamp(0.0, 255.0) as u8;
+    Rgba8::rgba(base.r, base.g, base.b, a)
+}
+
 impl LockController {
     #[cfg(test)]
     pub fn stage(&self) -> LockStage {
@@ -693,42 +719,40 @@ impl LockController {
                 });
             }
 
-            // Smooth 16-strip linear protective veil settling in over the 220ms enter-lock glide
-            let strips = 16i32;
-            let (base_rgb, a_top, a_mid, a_bot) = if dark_ink {
-                (
-                    Rgba8::rgb(246, 248, 252),
-                    (0.62 + 0.10 * s2) * enter_p,
-                    (0.40 + 0.18 * s2) * enter_p,
-                    (0.18 + 0.16 * s2) * enter_p,
-                )
-            } else {
-                (
-                    Rgba8::rgb(6, 8, 12),
-                    (0.34 + 0.14 * s2) * enter_p,
-                    (0.16 + 0.22 * s2) * enter_p,
-                    (0.30 + 0.16 * s2) * enter_p,
-                )
-            };
-            for i in 0..strips {
-                let y0 = phys.y + (phys.h * i) / strips;
-                let y1 = phys.y + (phys.h * (i + 1)) / strips;
-                let u = (i as f32 + 0.5) / strips as f32;
-                let alpha = if u <= 0.52 {
-                    let k = u / 0.52;
-                    a_top + (a_mid - a_top) * k
-                } else {
-                    let k = (u - 0.52) / 0.48;
-                    a_mid + (a_bot - a_mid) * k
-                };
+            // Light wallpapers get a flat, more transparent paper wash: a vertical alpha
+            // gradient over a near-white photo is where 8-bit banding is most visible, and a
+            // uniform scrim has no spatial steps at all. Dark wallpapers keep the sculpted
+            // top/mid/bottom vignette (banding is invisible there) with a fine dither.
+            if dark_ink {
+                let alpha = (0.28 + 0.08 * s2) * enter_p;
                 cmds.push(PaintCmd::SolidQuad {
-                    rect: PhysicalRect {
-                        x: phys.x,
-                        y: y0,
-                        w: phys.w,
-                        h: (y1 - y0).max(1),
-                    },
-                    color: base_rgb.with_alpha_f32(alpha),
+                    rect: phys,
+                    color: Rgba8::rgb(246, 248, 252).with_alpha_f32(alpha),
+                });
+            } else {
+                let base_rgb = Rgba8::rgb(6, 8, 12);
+                let a_top = (0.34 + 0.14 * s2) * enter_p;
+                let a_mid = (0.16 + 0.22 * s2) * enter_p;
+                let a_bot = (0.30 + 0.16 * s2) * enter_p;
+                let strips = (phys.h / 2).clamp(32, 768);
+                for i in 0..strips {
+                    let y0 = phys.y + (phys.h * i) / strips;
+                    let y1 = phys.y + (phys.h * (i + 1)) / strips;
+                    let u = (i as f32 + 0.5) / strips as f32;
+                    let alpha = veil_alpha(u, a_top, a_mid, a_bot);
+                    cmds.push(PaintCmd::SolidQuad {
+                        rect: PhysicalRect {
+                            x: phys.x,
+                            y: y0,
+                            w: phys.w,
+                            h: (y1 - y0).max(1),
+                        },
+                        color: dither_rgba(base_rgb, alpha, i),
+                    });
+                }
+                cmds.push(PaintCmd::GrainQuad {
+                    rect: phys,
+                    color: Rgba8::rgb(8, 10, 14).with_alpha_f32(0.010),
                 });
             }
         });
@@ -743,29 +767,28 @@ impl LockController {
 
         if is_primary && ctx.config.lock.stage1_micro_widgets && s2 < 0.5 {
             let micro_alpha = (1.0 - s2 * 2.0).clamp(0.0, 1.0);
-            let bat = ctx.sys.battery.percentage.round().clamp(0.0, 100.0) as u32;
-            top_perimeter = top_perimeter.child(
-                row()
-                    .px(10.0)
-                    .py(4.0)
-                    .gap(10.0)
-                    .align_center()
-                    .border_all(1.0, ink_border.with_alpha_f32(0.24 * micro_alpha))
-                    .children([
-                        text(
-                            format!("{:.0}° {}", ctx.weather.temp_c, ctx.weather.cond.to_uppercase()),
-                            FontRole::Mono,
-                            10.0,
-                            ink_sub.with_alpha_f32(0.84 * micro_alpha),
-                        ),
-                        text(
-                            format!("BAT {bat}%"),
-                            FontRole::Mono,
-                            10.0,
-                            ink_muted.with_alpha_f32(0.72 * micro_alpha),
-                        ),
-                    ]),
-            );
+            let mut micro = row()
+                .px(10.0)
+                .py(4.0)
+                .gap(10.0)
+                .align_center()
+                .border_all(1.0, ink_border.with_alpha_f32(0.24 * micro_alpha))
+                .child(text(
+                    format!("{:.0}° {}", ctx.weather.temp_c, ctx.weather.cond.to_uppercase()),
+                    FontRole::Mono,
+                    10.0,
+                    ink_sub.with_alpha_f32(0.84 * micro_alpha),
+                ));
+            if ctx.sys.battery.present {
+                let bat = ctx.sys.battery.percentage.round().clamp(0.0, 100.0) as u32;
+                micro = micro.child(text(
+                    format!("BAT {bat}%"),
+                    FontRole::Mono,
+                    10.0,
+                    ink_muted.with_alpha_f32(0.72 * micro_alpha),
+                ));
+            }
+            top_perimeter = top_perimeter.child(micro);
         } else {
             top_perimeter = top_perimeter.child(morse_ticks(v2.sig_vivid));
         }
@@ -1303,6 +1326,28 @@ fn truncate(s: &str, max_chars: usize) -> String {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn veil_ramp_is_continuous_and_dither_average_matches_alpha() {
+        assert!((veil_alpha(0.0, 0.38, 0.20, 0.08) - 0.38).abs() < 1e-6);
+        assert!((veil_alpha(0.52, 0.38, 0.20, 0.08) - 0.20).abs() < 1e-6);
+        assert!((veil_alpha(1.0, 0.38, 0.20, 0.08) - 0.08).abs() < 1e-6);
+
+        // Over one 4-row dither period the average alpha must stay within a fraction of one
+        // 8-bit step; otherwise the veil would visibly darken or lighten.
+        let base = Rgba8::rgb(246, 248, 252);
+        for k in 0..100 {
+            let alpha = k as f32 / 100.0;
+            let avg: f32 = (0..4)
+                .map(|row| f32::from(dither_rgba(base, alpha, row).a))
+                .sum::<f32>()
+                / 4.0;
+            assert!(
+                (avg - alpha * 255.0).abs() < 0.25,
+                "alpha={alpha} average={avg}"
+            );
+        }
+    }
 
     #[test]
     fn two_stage_lock_state_machine_transitions_and_zero_idle() {

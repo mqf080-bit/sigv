@@ -1,6 +1,7 @@
 //! Fast zero-GPU CLI client (`sigv`) speaking JSON-Lines over `$SIGV_RUNTIME_DIR/cli.sock`
 //! plus standalone offline tools (`sigv chroma`, `sigv motion`, `sigv config`).
 
+mod doctor;
 mod tools;
 
 use std::io::{BufRead, BufReader, Write};
@@ -117,6 +118,15 @@ enum Command {
         #[arg(long)]
         config_dir: Option<PathBuf>,
     },
+    /// Diagnose the S4 Niri session (Wayland protocols, D-Bus, KDL include order, tools).
+    Doctor {
+        /// Back up config.kdl and move/add the SIGV theme include after the last layout block.
+        #[arg(long)]
+        fix: bool,
+        /// Override config directory (defaults to $XDG_CONFIG_HOME/sigv).
+        #[arg(long)]
+        config_dir: Option<PathBuf>,
+    },
     /// Run SIGV-skinned Wayland desktop utilities (clipboard, emoji, color, screenshot).
     Tool {
         #[command(subcommand)]
@@ -228,6 +238,9 @@ fn main() {
 
     // Standalone local commands that do not require a running daemon
     match &args.command {
+        Command::Doctor { fix, config_dir } => {
+            std::process::exit(doctor::run(*fix, config_dir.clone()));
+        }
         Command::Chroma {
             image,
             scheme,
@@ -479,6 +492,7 @@ fn main() {
         Command::Chroma { .. }
         | Command::MotionExport { .. }
         | Command::ConfigDiff { .. }
+        | Command::Doctor { .. }
         | Command::Tool { .. } => {
             unreachable!()
         }

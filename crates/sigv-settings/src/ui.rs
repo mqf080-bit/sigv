@@ -10,7 +10,10 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use sigv_chroma::Rgba8;
-use sigv_config::{BarEdge, BarForm, Material, Polarity, WidgetStyle};
+use sigv_config::{
+    BarEdge, BarForm, Material, NightLightSchedule, Polarity, SigvConfig, WidgetStyle,
+    distro_icons,
+};
 use sigv_motion::CubicBezier;
 use sigv_render::atlas::{DisplayFontPreset, FontRole};
 use sigv_render::kit::{
@@ -18,12 +21,12 @@ use sigv_render::kit::{
     reg_triad, section_kicker, seg_rail, switch_0px,
 };
 use sigv_render::layout::{
-    Element, PaintCmd, WidgetId, canvas, col, row, spacer, square, text, text_lh,
+    Element, PaintCmd, WidgetId, canvas, col, row, spacer, square, svg_icon, text, text_lh,
 };
 use sigv_render::tokens::{V2Metrics, V2Tokens};
 use sigv_render::{PhysicalRect, snap_hairline_px};
 
-use crate::state::{DomainId, InspectorMode, NAV_GROUPS, SettingsApp};
+use crate::state::{DomainId, InspectorMode, NAV_GROUPS, SettingsApp, WeatherField};
 
 fn cid(s: impl Into<String>) -> WidgetId {
     WidgetId::Custom(s.into())
@@ -218,7 +221,12 @@ fn build_left_rail(app: &SettingsApp, v2: &V2Tokens, rail_w: f32) -> Element {
         .border_top(1.0, v2.hair_soft)
         .children([
             square(5.0, v2.sig_vivid),
-            text("NIRI 26.04 · 7 TOML OK", FontRole::Mono, 9.0, v2.text_muted),
+            text(
+                format!("NIRI 26.04 · {} TOML OK", SigvConfig::MODULES.len()),
+                FontRole::Mono,
+                9.0,
+                v2.text_muted,
+            ),
         ]);
 
     col()
@@ -846,6 +854,69 @@ fn build_appearance_domain(app: &SettingsApp, v2: &V2Tokens, col_w: f32) -> Elem
 }
 
 fn build_surfaces_domain(app: &SettingsApp, v2: &V2Tokens) -> Element {
+    let mark_icon = distro_icons::resolve(&app.config.bar.distro_mark);
+    let mark_subtitle = format!(
+        "Monochrome SVG · {} · 16px in the 42px start trigger.",
+        mark_icon.name
+    );
+
+    // 6×2 icon rail: each chip is the real 16px bar glyph, drawn through the same SVG atlas.
+    let mut mark_grid = col().gap(6.0).shrink(0.0);
+    for chunk in distro_icons::DISTRO_ICONS.chunks(6) {
+        let mut grid_row = row().gap(6.0).align_center().shrink(0.0);
+        for icon in chunk {
+            let active = icon.id == mark_icon.id;
+            grid_row = grid_row.child(
+                row()
+                    .w(30.0)
+                    .h(30.0)
+                    .align_center()
+                    .justify_center()
+                    .bg(if active { v2.v_12 } else { v2.elev_sub })
+                    .border_all(
+                        1.0,
+                        if active {
+                            v2.sig_vivid
+                        } else {
+                            v2.border_hairline
+                        },
+                    )
+                    .hover_bg(v2.tint)
+                    .id(cid(format!("bar:mark:{}", icon.id)))
+                    .child(svg_icon(
+                        format!("distro:{}", icon.id),
+                        icon.svg,
+                        16.0,
+                        if active {
+                            v2.sig_vivid
+                        } else {
+                            v2.text_secondary
+                        },
+                    )),
+            );
+        }
+        mark_grid = mark_grid.child(grid_row);
+    }
+    let mark_preview = row()
+        .w(42.0)
+        .h(42.0)
+        .align_center()
+        .justify_center()
+        .bg(v2.v_12)
+        .border_all(1.0, v2.sig_vivid)
+        .shrink(0.0)
+        .child(svg_icon(
+            format!("distro:preview:{}", mark_icon.id),
+            mark_icon.svg,
+            22.0,
+            v2.sig_vivid,
+        ));
+    let mark_ctrl = row()
+        .align_center()
+        .gap(10.0)
+        .shrink(0.0)
+        .children([mark_preview, mark_grid]);
+
     let bar_sec = col().full_w().children([
         section_kicker("01", "FLOATING SIGV-BAR", Some("BAR.TOML"), v2),
         hairline_row(
@@ -880,6 +951,13 @@ fn build_surfaces_domain(app: &SettingsApp, v2: &V2Tokens) -> Element {
                 ],
                 v2,
             ),
+            v2,
+        ),
+        hairline_row(
+            "Launcher Mark",
+            Some(mark_subtitle.as_str()),
+            app.is_key_modified("bar.toml", "distro_mark"),
+            mark_ctrl,
             v2,
         ),
         {
@@ -994,6 +1072,7 @@ fn build_surfaces_domain(app: &SettingsApp, v2: &V2Tokens) -> Element {
         ("power_profile", "Power Mode Tile", "Cycles Saver / Balanced / Performance profiles."),
         ("mic_mute", "Microphone Mute Tile", "Quick source mute toggle (grows panel upward)."),
         ("caffeine", "Keep Awake (Prevent Lock) Tile", "Inhibits auto-lock and sleep; long-press for Power."),
+        ("night_light", "Night Light Tile", "Warm display toggle; long-press for Displays & schedule."),
     ] {
         let sp = tile_span(key);
         ctrl_tiles_sec = ctrl_tiles_sec.child(hairline_row(
@@ -1083,6 +1162,8 @@ fn build_surfaces_domain(app: &SettingsApp, v2: &V2Tokens) -> Element {
             launcher_pin_ctrl,
             v2,
         ),
+        // Zero-size scroll-extent sentinel; never hit-tested, never hovered.
+        col().w(0.0).h(0.0).id(cid("surfaces:content-end")),
     ]);
 
     col()
@@ -1396,10 +1477,71 @@ fn build_widgets_domain(app: &SettingsApp, v2: &V2Tokens) -> Element {
             ]),
     ]);
 
+    let weather_modified = ["weather_city", "weather_lat", "weather_lon"]
+        .iter()
+        .any(|k| app.is_key_modified("widgets.toml", k));
+    let weather_input = |value: String, field: WeatherField, width: f32| -> Element {
+        let (field_id, focused) = match field {
+            WeatherField::City => ("city", app.weather_focus == Some(WeatherField::City)),
+            WeatherField::Lat => ("lat", app.weather_focus == Some(WeatherField::Lat)),
+            WeatherField::Lon => ("lon", app.weather_focus == Some(WeatherField::Lon)),
+        };
+        row()
+            .w(width)
+            .h(28.0)
+            .px(7.0)
+            .align_center()
+            .bg(v2.surface_base_solid)
+            .border_all(
+                1.0,
+                if focused {
+                    v2.sig_vivid
+                } else {
+                    v2.border_hairline
+                },
+            )
+            .id(cid(format!("widget:weather:focus:{field_id}")))
+            .clip()
+            .child(text(
+                value,
+                FontRole::Mono,
+                9.5,
+                if focused {
+                    v2.text_primary
+                } else {
+                    v2.text_secondary
+                },
+            ))
+    };
+    let weather_sec = col().full_w().children([
+        section_kicker(
+            "04",
+            "WEATHER LOCATION & GEO-DETECT",
+            Some("WIDGETS.TOML"),
+            v2,
+        ),
+        hairline_row(
+            "Weather Region",
+            Some("City + FIND/DETECT; APPLY saves & refreshes."),
+            weather_modified,
+            row().align_center().gap(6.0).children([
+                weather_input(app.weather_city_input.clone(), WeatherField::City, 116.0),
+                weather_input(app.weather_lat_input.clone(), WeatherField::Lat, 62.0),
+                weather_input(app.weather_lon_input.clone(), WeatherField::Lon, 62.0),
+                action_chip("FIND", false, "widget:weather:geocode".into(), v2),
+                action_chip("DETECT", false, "widget:weather:detect".into(), v2),
+                action_chip("APPLY", true, "widget:weather:apply".into(), v2),
+            ]),
+            v2,
+        ),
+        // Zero-size scroll-extent sentinel; never hit-tested, never hovered.
+        col().w(0.0).h(0.0).id(cid("widgets:content-end")),
+    ]);
+
     col()
         .full_w()
         .gap(20.0)
-        .children([native_sec, ics_sec, eww_sec])
+        .children([native_sec, ics_sec, eww_sec, weather_sec])
 }
 
 fn build_motion_domain(app: &SettingsApp, v2: &V2Tokens, now: Instant) -> Element {
@@ -1761,7 +1903,7 @@ fn build_displays_domain(app: &SettingsApp, v2: &V2Tokens) -> Element {
 
     rows.push(hairline_row(
         "Fractional Scale Factor",
-        Some("Live Niri scale presets + ±0.05x fine step (0.75x–3.00x)."),
+        Some("Live Niri presets + ±0.05x step; scale is saved to Niri KDL automatically."),
         false,
         scale_controls,
         v2,
@@ -1802,6 +1944,105 @@ fn build_displays_domain(app: &SettingsApp, v2: &V2Tokens) -> Element {
         v2,
     ));
 
+    let nl = &app.config.nightlight;
+    let nl_modified = app.is_key_modified("nightlight.toml", "enabled");
+    rows.push(section_kicker(
+        "03",
+        "NIGHT LIGHT · WLR-GAMMA-CONTROL",
+        Some("NIGHTLIGHT.TOML"),
+        v2,
+    ));
+    rows.push(hairline_row(
+        "Night Light",
+        Some("Warm display whitepoint with an ease-in-out fade; neutral 6500K when inactive."),
+        nl_modified,
+        switch_0px(nl.enabled, cid("nightlight:enabled"), v2),
+        v2,
+    ));
+    rows.push(hairline_row(
+        "Schedule",
+        Some("Manual is immediate; Time wraps midnight; Sunrise/Sunset follows the Widgets weather location."),
+        app.is_key_modified("nightlight.toml", "schedule"),
+        seg_rail(
+            &[
+                ("Manual", nl.schedule == NightLightSchedule::Off, cid("nightlight:schedule:off")),
+                ("Time", nl.schedule == NightLightSchedule::Time, cid("nightlight:schedule:time")),
+                ("Sunrise/Sunset", nl.schedule == NightLightSchedule::Solar, cid("nightlight:schedule:solar")),
+            ],
+            v2,
+        ),
+        v2,
+    ));
+    if nl.schedule == NightLightSchedule::Time {
+        let clock_row = |value: &str, start: bool| {
+            let prefix = if start { "start" } else { "end" };
+            row().align_center().gap(4.0).children([
+                action_chip("−15", false, format!("nightlight:{prefix}:-15"), v2),
+                text(value, FontRole::Mono, 11.0, v2.sig_vivid).shrink(0.0),
+                action_chip("+15", false, format!("nightlight:{prefix}:15"), v2),
+            ])
+        };
+        rows.push(hairline_row(
+            "Start",
+            Some("Local wall-clock time · 15-minute increments."),
+            app.is_key_modified("nightlight.toml", "start"),
+            clock_row(&nl.start, true),
+            v2,
+        ));
+        rows.push(hairline_row(
+            "End",
+            Some("Windows that cross midnight (end < start) wrap cleanly."),
+            app.is_key_modified("nightlight.toml", "end"),
+            clock_row(&nl.end, false),
+            v2,
+        ));
+    }
+    if nl.schedule == NightLightSchedule::Solar {
+        rows.push(hairline_row(
+            "Solar Location",
+            Some(&format!(
+                "Uses Widgets §04 location · {} · {:.2}, {:.2}",
+                app.config.widgets.weather_city,
+                app.config.widgets.weather_lat,
+                app.config.widgets.weather_lon
+            )),
+            false,
+            action_chip("OPEN WIDGETS", false, "nav:widgets".into(), v2),
+            v2,
+        ));
+    }
+    rows.push(hairline_row(
+        "Warmth",
+        Some("Lower Kelvin is warmer; 6500K is neutral daylight."),
+        app.is_key_modified("nightlight.toml", "temperature"),
+        seg_rail(
+            &[
+                ("2700", nl.temperature == 2700, cid("nightlight:temp:2700")),
+                ("3000", nl.temperature == 3000, cid("nightlight:temp:3000")),
+                ("3500", nl.temperature == 3500, cid("nightlight:temp:3500")),
+                ("4000", nl.temperature == 4000, cid("nightlight:temp:4000")),
+                ("4500", nl.temperature == 4500, cid("nightlight:temp:4500")),
+            ],
+            v2,
+        ),
+        v2,
+    ));
+    rows.push(hairline_row(
+        "Ease-in-out Fade",
+        Some("Control tile toggles ease over 1.6s; scheduled boundaries use this longer fade."),
+        app.is_key_modified("nightlight.toml", "transition_minutes"),
+        seg_rail(
+            &[
+                ("Instant", nl.transition_minutes == 0, cid("nightlight:fade:0")),
+                ("15m", nl.transition_minutes == 15, cid("nightlight:fade:15")),
+                ("30m", nl.transition_minutes == 30, cid("nightlight:fade:30")),
+                ("60m", nl.transition_minutes == 60, cid("nightlight:fade:60")),
+            ],
+            v2,
+        ),
+        v2,
+    ));
+
     if app.displays.len() > 1 {
         rows.push(hairline_row(
             "Multi-Monitor Position",
@@ -1827,12 +2068,13 @@ fn build_displays_domain(app: &SettingsApp, v2: &V2Tokens) -> Element {
 
     rows.push(hairline_row(
         "Persist Output Blocks to Niri KDL",
-        Some("Upserts managed `// >>> sigv-outputs >>>` blocks in `~/.config/niri/config.kdl`."),
+        Some("Upserts managed `// >>> sigv-outputs >>>` blocks in `~/.config/niri/config.kdl`. Scale auto-saves; use this for mode/transform/VRR/position."),
         false,
         action_chip("APPLY TO NIRI KDL", true, "disp:apply_kdl".into(), v2),
         v2,
     ));
 
+    rows.push(col().w(0.0).h(0.0).id(cid("displays:content-end")));
     col().full_w().gap(12.0).children(rows)
 }
 

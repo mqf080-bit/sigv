@@ -20,10 +20,12 @@ pub enum LiveDomain {
     Net,
     Bt,
     Power,
+    /// Read-only battery/UPower state; intentionally separate from `Power` (profile/sleep writes).
+    Battery,
 }
 
 impl LiveDomain {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::Audio,
         Self::Backlight,
         Self::Media,
@@ -31,6 +33,7 @@ impl LiveDomain {
         Self::Net,
         Self::Bt,
         Self::Power,
+        Self::Battery,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -42,6 +45,7 @@ impl LiveDomain {
             Self::Net => "net",
             Self::Bt => "bt",
             Self::Power => "power",
+            Self::Battery => "battery",
         }
     }
 
@@ -53,7 +57,8 @@ impl LiveDomain {
             "tray" | "sni" => Some(Self::Tray),
             "net" | "network" | "wifi" => Some(Self::Net),
             "bt" | "bluetooth" | "bluez" => Some(Self::Bt),
-            "power" | "battery" | "upower" => Some(Self::Power),
+            "power" | "upower" => Some(Self::Power),
+            "battery" => Some(Self::Battery),
             _ => None,
         }
     }
@@ -108,6 +113,11 @@ impl HardwarePolicy {
                 }
                 if let Some(d) = LiveDomain::parse(tok) {
                     live_domains.insert(d);
+                    // `power` is the broader opt-in; battery read-only rides along so the
+                    // displayed percentage is never left at the mock value.
+                    if d == LiveDomain::Power {
+                        live_domains.insert(LiveDomain::Battery);
+                    }
                 }
             }
         }
@@ -129,6 +139,7 @@ impl HardwarePolicy {
         self.is_live(LiveDomain::Net)
             || self.is_live(LiveDomain::Bt)
             || self.is_live(LiveDomain::Power)
+            || self.is_live(LiveDomain::Battery)
     }
 
     /// Return `true` if any session-bus domain (`media`, `tray`) should connect to the captured
@@ -198,9 +209,21 @@ mod tests {
         assert!(!p.is_live(LiveDomain::Net));
         assert!(!p.is_live(LiveDomain::Bt));
         assert!(!p.is_live(LiveDomain::Power));
+        assert!(!p.is_live(LiveDomain::Battery));
         assert!(!p.is_live(LiveDomain::Backlight));
         assert!(!p.needs_real_system_bus());
         assert!(p.needs_host_session_bus());
+    }
+
+    #[test]
+    fn battery_domain_is_read_only_and_power_implies_it() {
+        let battery = HardwarePolicy::parse(true, "battery", None);
+        assert!(battery.is_live(LiveDomain::Battery));
+        assert!(!battery.is_live(LiveDomain::Power));
+
+        let power = HardwarePolicy::parse(true, "power", None);
+        assert!(power.is_live(LiveDomain::Power));
+        assert!(power.is_live(LiveDomain::Battery));
     }
 
     #[test]

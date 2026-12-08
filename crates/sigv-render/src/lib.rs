@@ -2,6 +2,7 @@
 //! and Wayland `zwlr_layer_shell_v1` + `ext_background_effect_v1` + fractional-scale runtime.
 
 pub mod atlas;
+pub mod gamma;
 pub mod gpu;
 pub mod icons;
 pub mod kit;

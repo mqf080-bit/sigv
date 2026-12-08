@@ -5,6 +5,7 @@
 //! Runs on `calloop` with strict Zero-Idle frame gating and lazy overlay VRAM lifecycles.
 
 use std::collections::BTreeMap;
+use std::os::fd::AsFd;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -56,6 +57,10 @@ use wayland_protocols::wp::text_input::zv3::client::{
 };
 use wayland_protocols::wp::viewporter::client::{
     wp_viewport::WpViewport, wp_viewporter::WpViewporter,
+};
+use wayland_protocols_wlr::gamma_control::v1::client::{
+    zwlr_gamma_control_manager_v1::ZwlrGammaControlManagerV1,
+    zwlr_gamma_control_v1::{self as gamma_control, ZwlrGammaControlV1},
 };
 
 use crate::atlas::TextAndAtlasEngine;
@@ -109,6 +114,8 @@ impl RenderTelemetry {
 pub enum WakeSignal {
     Redraw,
     Shutdown,
+    /// Fade every output to `temperature` Kelvin over `fade_ms` with the SIGV ease-in-out curve.
+    NightLight { temperature: u16, fade_ms: u32 },
 }
 
 /// Active detached floating `sigv-bar` geometry, form, and blur material configuration (`SURFACES_V2.md §1`).
@@ -378,6 +385,11 @@ pub trait ShellApp {
     ) -> Option<Element>;
     /// Optional milliseconds until next scheduled one-shot timer (OSD/Notify auto-dismiss).
     fn next_deadline_ms(&self, now: Instant) -> Option<u64>;
+    /// Overlays that must repaint after `tick` even when resting on `Layer::Bottom`
+    /// (e.g. the live agenda telemetry footer). Sleeps again as soon as it returns empty.
+    fn take_dirty_overlays(&mut self) -> Vec<SurfaceId> {
+        Vec::new()
+    }
 
     fn on_interaction(&mut self, event: ShellInteraction) -> bool;
     fn on_key(&mut self, surface: &SurfaceId, event: ShellKeyEvent) -> bool;
@@ -578,8 +590,28 @@ struct HostState {
     last_applied_bar_input: Option<Vec<(i32, i32, i32, i32)>>,
     app: Box<dyn ShellApp>,
 
+    // Night Light: `zwlr_gamma_control_v1` output ramps + ease-in-out fade clock.
+    gamma_manager: Option<ZwlrGammaControlManagerV1>,
+    gamma_outputs: BTreeMap<u32, GammaOutput>,
+    gamma_kelvin: f64,
+    gamma_from: f64,
+    gamma_to: f64,
+    gamma_started: Instant,
+    gamma_duration_ms: f32,
+    gamma_step_ms: u64,
+    gamma_timer: Option<RegistrationToken>,
+    gamma_warned: bool,
+    gamma_touched: bool,
+
     // Keep Wayland Connection last so wl_display outlives every Vulkan & Wayland proxy.
     conn: Connection,
+}
+
+struct GammaOutput {
+    control: ZwlrGammaControlV1,
+    ramp_size: u32,
+    /// Keep the last sent table fd alive until the compositor consumed it.
+    table: Option<std::fs::File>,
 }
 
 impl Drop for HostState {
@@ -1618,6 +1650,144 @@ impl HostState {
         let _ = self.conn.flush();
     }
 
+    /// Create a gamma controller for one output; the compositor replies with `gamma_size`
+    /// asynchronously, after which the current table is applied immediately.
+    fn setup_gamma_output(&mut self, output: &wl_output::WlOutput, qh: &QueueHandle<Self>) {
+        let Some(manager) = self.gamma_manager.as_ref() else {
+            return;
+        };
+        let id = output.id().protocol_id();
+        if self.gamma_outputs.contains_key(&id) {
+            return;
+        }
+        let control = manager.get_gamma_control(output, qh, id);
+        self.gamma_outputs.insert(
+            id,
+            GammaOutput {
+                control,
+                ramp_size: 0,
+                table: None,
+            },
+        );
+    }
+
+    /// Rebuild and send the gamma ramp for every output at the current Kelvin value.
+    fn gamma_apply_current(&mut self) {
+        if self.gamma_outputs.is_empty() {
+            return;
+        }
+        let kelvin = self.gamma_kelvin.round().clamp(
+            f64::from(crate::gamma::MIN_KELVIN),
+            f64::from(crate::gamma::NEUTRAL_KELVIN),
+        ) as u16;
+        // Never trample another gamma client (e.g. wlsunset) just because SIGV started with
+        // Night Light disabled. Only touch the ramp after SIGV has actually gone warm once.
+        if !self.gamma_touched && kelvin >= crate::gamma::NEUTRAL_KELVIN {
+            return;
+        }
+        self.gamma_touched = true;
+        let mut failed = false;
+        for out in self.gamma_outputs.values_mut() {
+            if out.ramp_size == 0 {
+                continue;
+            }
+            let bytes = crate::gamma::gamma_table_bytes(out.ramp_size, kelvin);
+            match crate::gamma::anonymous_table_file(&bytes) {
+                Ok(file) => {
+                    out.control.set_gamma(file.as_fd());
+                    out.table = Some(file);
+                }
+                Err(err) => {
+                    failed = true;
+                    if !self.gamma_warned {
+                        eprintln!("[sigv-render] Night Light gamma table error: {err}");
+                    }
+                }
+            }
+        }
+        if failed {
+            self.gamma_warned = true;
+        }
+        let _ = self.conn.flush();
+    }
+
+    fn gamma_cancel_timer(&mut self) {
+        if let Some(tok) = self.gamma_timer.take() {
+            self.loop_handle.remove(tok);
+        }
+    }
+
+    /// Start an ease-in-out fade from the current Kelvin value to `temperature`.
+    fn gamma_animate(&mut self, temperature: u16, fade_ms: u32, now: Instant) {
+        let target = f64::from(temperature.clamp(
+            crate::gamma::MIN_KELVIN,
+            crate::gamma::NEUTRAL_KELVIN,
+        ));
+        self.gamma_cancel_timer();
+        self.gamma_from = self.gamma_kelvin;
+        self.gamma_to = target;
+        self.gamma_started = now;
+        self.gamma_duration_ms = fade_ms as f32;
+        if fade_ms == 0 || (self.gamma_from - target).abs() < 0.5 {
+            self.gamma_kelvin = target;
+            self.gamma_apply_current();
+            return;
+        }
+        // ~120 steps over the fade, bounded to 16ms..2s; long sunrise/sunset fades stay cheap.
+        self.gamma_step_ms = ((fade_ms as f32 / 120.0).clamp(16.0, 2000.0)) as u64;
+        self.gamma_apply_current();
+        self.gamma_arm_timer();
+    }
+
+    fn gamma_arm_timer(&mut self) {
+        if self.gamma_timer.is_some() {
+            return;
+        }
+        let step = self.gamma_step_ms.max(16);
+        if let Ok(tok) = self.loop_handle.insert_source(
+            Timer::from_duration(Duration::from_millis(step)),
+            move |_, _, st| {
+                let now = Instant::now();
+                st.gamma_step(now);
+                if st.gamma_is_animating(now) {
+                    TimeoutAction::ToDuration(Duration::from_millis(step))
+                } else {
+                    st.gamma_timer = None;
+                    TimeoutAction::Drop
+                }
+            },
+        ) {
+            self.gamma_timer = Some(tok);
+        } else {
+            // If the loop refuses a timer, finish the fade immediately rather than freeze midway.
+            self.gamma_kelvin = self.gamma_to;
+            self.gamma_apply_current();
+        }
+    }
+
+    fn gamma_is_animating(&self, now: Instant) -> bool {
+        self.gamma_duration_ms > 0.0
+            && now.saturating_duration_since(self.gamma_started).as_secs_f32() * 1000.0
+                < self.gamma_duration_ms
+    }
+
+    fn gamma_step(&mut self, now: Instant) {
+        let elapsed_ms = now.saturating_duration_since(self.gamma_started).as_secs_f32() * 1000.0;
+        let t = if self.gamma_duration_ms <= 0.0 {
+            1.0
+        } else {
+            (elapsed_ms / self.gamma_duration_ms).clamp(0.0, 1.0)
+        };
+        let eased = f64::from(crate::gamma::ease_in_out(t));
+        let next = crate::gamma::lerp(self.gamma_from, self.gamma_to, eased);
+        let done = t >= 1.0;
+        let target = if done { self.gamma_to } else { next };
+        if (target - self.gamma_kelvin).abs() >= 0.05 || done {
+            self.gamma_kelvin = target;
+            self.gamma_apply_current();
+        }
+    }
+
     fn rearm_deadline_timer(&mut self, qh: &QueueHandle<Self>, now: Instant) {
         if let Some(tok) = self.deadline_token.take() {
             self.loop_handle.remove(tok);
@@ -1638,13 +1808,20 @@ impl HostState {
                         st.dirty = true;
                         // Deadline ticks (e.g. Control 1Hz telemetry, OSD auto-hide, Notify fade)
                         // only need to repaint non-Bottom active overlays or animating widgets;
-                        // never wake up resting/occluded Layer::Bottom desktop widgets.
+                        // resting/occluded Layer::Bottom widgets stay asleep unless explicitly
+                        // requested (agenda telemetry is the only current exception).
                         for ov in st.overlays.values_mut() {
                             if ov.spec.layer != OverlayLayer::Bottom || ov.spec.animating {
                                 ov.layout_dirty = true;
                                 ov.paint_dirty = true;
                             }
                         }
+                    }
+                }
+                for sid in st.app.take_dirty_overlays() {
+                    if let Some(ov) = st.overlays.get_mut(&sid) {
+                        ov.layout_dirty = true;
+                        ov.paint_dirty = true;
                     }
                 }
                 st.sync_all_surfaces(&qh_dl, now);
@@ -1925,6 +2102,9 @@ pub fn run_wayland_shell<A: ShellApp + 'static>(
     let text_input_manager = globals
         .bind::<ZwpTextInputManagerV3, _, _>(&qh, 1..=1, ())
         .ok();
+    let gamma_manager = globals
+        .bind::<ZwlrGammaControlManagerV1, _, _>(&qh, 1..=1, ())
+        .ok();
 
     let wl_surface = compositor_state.create_surface(&qh);
     let bar_bg_effect = bg_effect_manager
@@ -2009,6 +2189,17 @@ pub fn run_wayland_shell<A: ShellApp + 'static>(
         lock_c3: Concept3Tracker::default(),
         last_applied_bar_blur: None,
         last_applied_bar_input: None,
+        gamma_manager,
+        gamma_outputs: BTreeMap::new(),
+        gamma_kelvin: f64::from(crate::gamma::NEUTRAL_KELVIN),
+        gamma_from: f64::from(crate::gamma::NEUTRAL_KELVIN),
+        gamma_to: f64::from(crate::gamma::NEUTRAL_KELVIN),
+        gamma_started: Instant::now(),
+        gamma_duration_ms: 0.0,
+        gamma_step_ms: 16,
+        gamma_timer: None,
+        gamma_warned: false,
+        gamma_touched: false,
         app: Box::new(app),
     };
 
@@ -2020,6 +2211,14 @@ pub fn run_wayland_shell<A: ShellApp + 'static>(
         state.frac_scale_manager.is_some(),
         state.viewporter.is_some(),
         state.text_input_manager.is_some(),
+    );
+    eprintln!(
+        "[sigv-render] Night Light gamma control: {}",
+        if state.gamma_manager.is_some() {
+            "wlr-gamma-control"
+        } else {
+            "unavailable (compositor has no zwlr_gamma_control_manager_v1)"
+        }
     );
 
     let qh_wake = qh.clone();
@@ -2038,11 +2237,18 @@ pub fn run_wayland_shell<A: ShellApp + 'static>(
                     st.loop_signal.stop();
                 }
             }
+            ChannelEvent::Msg(WakeSignal::NightLight { temperature, fade_ms }) => {
+                st.gamma_animate(temperature, fade_ms, Instant::now());
+            }
             ChannelEvent::Msg(WakeSignal::Shutdown) | ChannelEvent::Closed => {
                 st.loop_signal.stop();
             }
         })
         .map_err(|e| WaylandError::EventLoop(e.to_string()))?;
+
+    // Push the persisted Night Light state into the freshly-created gamma output handles;
+    // the channel message is queued here and consumed on the first loop iteration.
+    let _ = state.app.on_tick_or_wake();
 
     // Minute-aligned single-shot clock timer (0 wakeups/s during the remaining 59 seconds)
     let qh_timer = qh.clone();
@@ -2204,6 +2410,7 @@ impl OutputHandler for HostState {
         &mut self.output_state
     }
     fn new_output(&mut self, _: &Connection, qh: &QueueHandle<Self>, output: wl_output::WlOutput) {
+        self.setup_gamma_output(&output, qh);
         if let Some(info) = self.output_state.info(&output)
             && let Some((w, h)) = info.logical_size
             && w > 0
@@ -2239,6 +2446,8 @@ impl OutputHandler for HostState {
         {
             self.app.on_output_logical_size(w as u32, h as u32);
         }
+        // Mode/transform/scale changes can invalidate an existing gamma ramp; reapply if warm.
+        self.gamma_apply_current();
     }
     fn output_destroyed(
         &mut self,
@@ -2247,6 +2456,7 @@ impl OutputHandler for HostState {
         output: wl_output::WlOutput,
     ) {
         let dead_id = output.id().protocol_id();
+        self.gamma_outputs.remove(&dead_id);
         if let Some(lock) = &mut self.active_lock {
             lock.surfaces.retain(|s| s.output_id != dead_id);
             if !lock.surfaces.is_empty() && !lock.surfaces.iter().any(|s| s.is_primary) {
@@ -2982,6 +3192,53 @@ impl Dispatch<ExtBackgroundEffectSurfaceV1, ()> for HostState {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
+    }
+}
+
+impl Dispatch<ZwlrGammaControlManagerV1, ()> for HostState {
+    fn event(
+        _: &mut Self,
+        _: &ZwlrGammaControlManagerV1,
+        _: <ZwlrGammaControlManagerV1 as Proxy>::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<ZwlrGammaControlV1, u32> for HostState {
+    fn event(
+        state: &mut Self,
+        _: &ZwlrGammaControlV1,
+        event: gamma_control::Event,
+        output_id: &u32,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            gamma_control::Event::GammaSize { size } => {
+                if size == 0 {
+                    // Output currently has no CRTC; keep the controller and retry on next size.
+                    if let Some(out) = state.gamma_outputs.get_mut(output_id) {
+                        out.ramp_size = 0;
+                    }
+                    return;
+                }
+                if let Some(out) = state.gamma_outputs.get_mut(output_id) {
+                    out.ramp_size = size;
+                }
+                state.gamma_apply_current();
+            }
+            gamma_control::Event::Failed => {
+                state.gamma_outputs.remove(output_id);
+                if !state.gamma_warned {
+                    eprintln!("[sigv-render] Night Light gamma control failed for output {output_id}");
+                    state.gamma_warned = true;
+                }
+            }
+            _ => {}
+        }
     }
 }
 

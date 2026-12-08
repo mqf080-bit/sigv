@@ -40,6 +40,9 @@ use sigv_render::wayland::{
 };
 use sigv_render::{PhysicalRect, SurfaceId, snap_hairline_px};
 
+/// Canonical launcher label shared by the pin, running-window rows, and commands.
+const SIGV_SETTINGS_NAME: &str = "sigv-settings";
+
 const LAUNCHER_DECK_W: u32 = 660;
 /// Fixed deck height across all 4 modes so switching tabs or typing never triggers a Wayland
 /// swapchain resize: `98px` header + `298px` body (exact fit for pins + 3 rows or 5 rows) + `34px` footer.
@@ -650,9 +653,7 @@ impl LauncherController {
                     let mut out: Vec<LauncherEntry> = Vec::with_capacity(comp.windows.len() + self.apps.len());
                     for w in &comp.windows {
                         let matched = find_app_for_window(&self.apps, &w.app_id);
-                        let app_label = matched
-                            .map(|a| a.name.clone())
-                            .unwrap_or_else(|| display_app_id(&w.app_id));
+                        let app_label = window_app_label(matched, &w.app_id);
                         let sub = if w.title.is_empty() {
                             w.app_id.clone()
                         } else {
@@ -667,7 +668,11 @@ impl LauncherController {
                         out.push(LauncherEntry {
                             badge: app_monogram(&app_label),
                             icon: None,
-                            icon_candidates: window_icon_candidates(matched, &w.app_id),
+                            icon_candidates: if w.app_id.eq_ignore_ascii_case("sigv-settings") {
+                                Vec::new()
+                            } else {
+                                window_icon_candidates(matched, &w.app_id)
+                            },
                             icon_resolved: false,
                             pin_id,
                             title: app_label,
@@ -692,9 +697,7 @@ impl LauncherController {
                 let mut out = Vec::new();
                 for w in &comp.windows {
                     let matched = find_app_for_window(&self.apps, &w.app_id);
-                    let app_label = matched
-                        .map(|a| a.name.clone())
-                        .unwrap_or_else(|| display_app_id(&w.app_id));
+                    let app_label = window_app_label(matched, &w.app_id);
                     if app_label.to_ascii_lowercase().contains(&q_low)
                         || w.app_id.to_ascii_lowercase().contains(&q_low)
                         || w.title.to_ascii_lowercase().contains(&q_low)
@@ -708,7 +711,11 @@ impl LauncherController {
                         out.push(LauncherEntry {
                             badge: app_monogram(&app_label),
                             icon: None,
-                            icon_candidates: window_icon_candidates(matched, &w.app_id),
+                            icon_candidates: if w.app_id.eq_ignore_ascii_case("sigv-settings") {
+                                Vec::new()
+                            } else {
+                                window_icon_candidates(matched, &w.app_id)
+                            },
                             icon_resolved: false,
                             pin_id,
                             title: app_label,
@@ -2232,7 +2239,21 @@ fn truncate_chars(s: &str, max: usize) -> String {
     }
 }
 
+/// Running-window display label; SIGV Settings keeps its canonical lowercase id so the
+/// pinned tile, running row, and command palette all read `sigv-settings`.
+fn window_app_label(matched: Option<&DesktopApp>, app_id: &str) -> String {
+    if app_id.trim().eq_ignore_ascii_case("sigv-settings") {
+        return SIGV_SETTINGS_NAME.into();
+    }
+    matched
+        .map(|a| a.name.clone())
+        .unwrap_or_else(|| display_app_id(app_id))
+}
+
 fn display_app_id(raw: &str) -> String {
+    if raw.trim().eq_ignore_ascii_case("sigv-settings") {
+        return SIGV_SETTINGS_NAME.into();
+    }
     let base = raw.rsplit('.').next().unwrap_or(raw).trim();
     if base.is_empty() {
         return "Window".into();
@@ -2513,15 +2534,11 @@ fn resolve_single_pin(
             .windows
             .iter()
             .find(|w| w.app_id.eq_ignore_ascii_case("sigv-settings"));
-        let settings_icon = icon_cache.resolve_any(
-            &["preferences-system", "preferences-desktop", "configure"],
-            icon_px,
-        );
         return Some(LauncherPin {
             pin_id: "sigv-settings".into(),
-            glyph: "SG".into(),
-            icon: settings_icon,
-            name: "Settings v2".into(),
+            glyph: "SI".into(),
+            icon: None,
+            name: SIGV_SETTINGS_NAME.into(),
             ws_tag: running.and_then(|w| w.workspace_idx.map(|i| format!("WS {i:02}"))),
             action: running
                 .map(|w| LauncherAction::FocusWindow(w.id))
@@ -2703,15 +2720,11 @@ fn build_pinned_launch(
     }
 
     // 4th pin is always SIGV Settings v2 in auto-default mode
-    let settings_icon = icon_cache.resolve_any(
-        &["preferences-system", "preferences-desktop", "configure"],
-        icon_px,
-    );
     pins.push(LauncherPin {
         pin_id: "sigv-settings".into(),
-        glyph: "SG".into(),
-        icon: settings_icon,
-        name: "Settings v2".into(),
+        glyph: "SI".into(),
+        icon: None,
+        name: SIGV_SETTINGS_NAME.into(),
         ws_tag: None,
         action: LauncherAction::SpawnDesktop("sigv-settings".into()),
     });
@@ -2726,7 +2739,7 @@ fn builtin_commands() -> Vec<LauncherEntry> {
             icon_candidates: Vec::new(),
             icon_resolved: true,
             pin_id: None,
-            title: "Open SIGV Settings v2".into(),
+            title: format!("Open {SIGV_SETTINGS_NAME}"),
             subtitle: "sigv-settings · 11-Domain Architectural Control Center".into(),
             ws_tag: None,
             keycap: Some("Mod+I".into()),
@@ -3135,6 +3148,17 @@ mod tests {
         let mut lc = LauncherController::default();
         lc.open(&comp, MotionSpec::default(), Instant::now());
         assert_eq!(lc.cached_pins.len(), 4);
+        let settings_pin = lc
+            .cached_pins
+            .iter()
+            .find(|p| p.pin_id == "sigv-settings")
+            .expect("settings pin");
+        assert_eq!(settings_pin.name, "sigv-settings");
+        assert_eq!(settings_pin.glyph, "SI");
+        assert!(
+            settings_pin.icon.is_none(),
+            "Settings pin must use the SI monogram, not a host KDE icon"
+        );
         assert_eq!(lc.visible_rows(), 3);
         assert!(lc.cached_entries.len() >= comp.windows.len());
         assert!(

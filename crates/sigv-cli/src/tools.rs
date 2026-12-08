@@ -36,7 +36,92 @@ pub enum ToolAction {
     RebuildDolphinCache,
 }
 
+impl ToolAction {
+    fn lock_name(&self) -> &'static str {
+        match self {
+            Self::Clipboard => "clipboard",
+            Self::Emoji => "emoji",
+            Self::Color => "color",
+            Self::Screenshot { .. } => "screenshot",
+            Self::RebuildDolphinCache => "rebuild-cache",
+        }
+    }
+}
+
+/// Single-instance guard for interactive tools. Repeated shortcut presses must not
+/// stack a second wofi/slurp/hyprpicker; a stale lock from a crashed process is
+/// reclaimed once its PID disappears from `/proc`.
+struct ToolLock {
+    dir: PathBuf,
+}
+
+impl ToolLock {
+    fn acquire(sock: &Path, name: &str) -> Option<Self> {
+        let runtime = sock.parent()?;
+        let dir = runtime.join("sigv-tools").join(name);
+        if let Some(parent) = dir.parent()
+            && fs::create_dir_all(parent).is_err()
+        {
+            return Some(Self {
+                dir: PathBuf::new(),
+            });
+        }
+        for _ in 0..2 {
+            match fs::create_dir(&dir) {
+                Ok(()) => {
+                    let _ = fs::write(dir.join("pid"), std::process::id().to_string());
+                    return Some(Self { dir });
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                    if lock_is_live(&dir) {
+                        return None;
+                    }
+                    let _ = fs::remove_dir_all(&dir);
+                }
+                // Tools must still work on read-only or exotic runtime dirs.
+                Err(_) => {
+                    return Some(Self {
+                        dir: PathBuf::new(),
+                    });
+                }
+            }
+        }
+        None
+    }
+}
+
+impl Drop for ToolLock {
+    fn drop(&mut self) {
+        if !self.dir.as_os_str().is_empty() {
+            let _ = fs::remove_dir_all(&self.dir);
+        }
+    }
+}
+
+fn lock_is_live(dir: &Path) -> bool {
+    if let Ok(raw) = fs::read_to_string(dir.join("pid"))
+        && let Ok(pid) = raw.trim().parse::<u32>()
+    {
+        return Path::new("/proc").join(pid.to_string()).exists();
+    }
+    // The winner may not have written its PID yet; only reclaim clearly stale dirs.
+    fs::metadata(dir)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.elapsed().ok())
+        .is_none_or(|age| age < std::time::Duration::from_secs(10))
+}
+
 pub fn run_tool(action: &ToolAction, cli_sock: &Path) -> Result<String, String> {
+    // Rebuild-cache is fast/idempotent; every interactive picker is single-instance.
+    let _lock = if matches!(action, ToolAction::RebuildDolphinCache) {
+        None
+    } else {
+        match ToolLock::acquire(cli_sock, action.lock_name()) {
+            Some(lock) => Some(lock),
+            None => return Ok("cancelled".into()),
+        }
+    };
     let palette = load_palette_env();
     match action {
         ToolAction::Clipboard => run_clipboard(&palette, cli_sock),
@@ -340,9 +425,7 @@ fn run_rofimoji(palette: &HashMap<String, String>, cli_sock: &Path) -> Result<St
         }
         cmd.arg(format!("--selector-args={selector_args}"));
     }
-    let out = cmd
-        .output()
-        .map_err(|e| format!("rofimoji failed: {e}"))?;
+    let out = cmd.output().map_err(|e| format!("rofimoji failed: {e}"))?;
     if !out.status.success() {
         return Ok("cancelled".into());
     }
@@ -690,6 +773,36 @@ mod tests {
     use super::*;
 
     #[test]
+    fn tool_lock_is_single_instance_and_releases() {
+        let dir = std::env::temp_dir().join(format!(
+            "sigv-tool-lock-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.subsec_nanos())
+        ));
+        fs::create_dir_all(&dir).expect("temp lock dir");
+        let sock = dir.join("cli.sock");
+
+        let first = ToolLock::acquire(&sock, "emoji").expect("first lock");
+        assert!(
+            ToolLock::acquire(&sock, "emoji").is_none(),
+            "same tool must not stack"
+        );
+        assert!(
+            ToolLock::acquire(&sock, "color").is_some(),
+            "different tools use independent locks"
+        );
+        drop(first);
+        assert!(
+            ToolLock::acquire(&sock, "emoji").is_some(),
+            "lock releases on drop"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn parses_fcitx_emoji_catalog() {
         let raw = ":grinning: 😀\n:red_heart: ❤️\nnot-an-emoji\n";
         let parsed = parse_emoji_catalog(raw);
@@ -707,8 +820,14 @@ mod tests {
 
     #[test]
     fn sniffs_image_mime_for_clipboard_restore() {
-        assert_eq!(sniff_image_mime(b"\x89PNG\r\n\x1a\nrest"), Some("image/png"));
-        assert_eq!(sniff_image_mime(&[0xFF, 0xD8, 0xFF, 0xE0]), Some("image/jpeg"));
+        assert_eq!(
+            sniff_image_mime(b"\x89PNG\r\n\x1a\nrest"),
+            Some("image/png")
+        );
+        assert_eq!(
+            sniff_image_mime(&[0xFF, 0xD8, 0xFF, 0xE0]),
+            Some("image/jpeg")
+        );
         assert_eq!(sniff_image_mime(b"GIF89a..."), Some("image/gif"));
         assert_eq!(sniff_image_mime(b"RIFF1234WEBPdata"), Some("image/webp"));
         assert_eq!(sniff_image_mime(b"plain clipboard text"), None);

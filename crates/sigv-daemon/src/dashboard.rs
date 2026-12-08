@@ -38,6 +38,7 @@ use sigv_sys::proc_metrics::TelemetrySnapshot;
 use sigv_sys::{PlaybackStatus, SystemSnapshot};
 
 use crate::inbox::{AgendaEvent, WeatherData};
+use crate::weather_icons;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DashPhase {
@@ -1027,11 +1028,15 @@ impl DashboardController {
             .shrink(0.0),
         ]);
 
-        let bat_pct = ctx.sys.battery.percentage.round().clamp(0.0, 100.0) as u32;
-        let bat_val = if ctx.sys.battery.charging {
-            format!("{bat_pct}% · CHG")
+        let bat_val = if !ctx.sys.battery.present {
+            "N/A".to_string()
         } else {
-            format!("{bat_pct}% · BAT")
+            let bat_pct = ctx.sys.battery.percentage.round().clamp(0.0, 100.0) as u32;
+            if ctx.sys.battery.charging {
+                format!("{bat_pct}% · CHG")
+            } else {
+                format!("{bat_pct}% · BAT")
+            }
         };
         let net_val = if ctx.sys.network.wifi_enabled && !ctx.sys.network.label.is_empty() {
             let ssid = ctx
@@ -1096,6 +1101,8 @@ impl DashboardController {
         let head = self.module_header("WEATHER & AGENDA", "", v2.sig_vivid, v2);
 
         let wx = &ctx.weather;
+        let wx_now_min = Local::now().hour() * 60 + Local::now().minute();
+        let wx_is_day = wx_now_min >= wx.sunrise_min && wx_now_min <= wx.sunset_min;
         let temp_str = format!("{}°C", wx.temp_c.round() as i32);
         let cond_str = format!(
             "{} · H {}° / L {}°",
@@ -1152,7 +1159,11 @@ impl DashboardController {
 
         let weather_row = row().full_w().align_center().gap(10.0).shrink(0.0).children([
             col().grow(1.0).gap(3.0).clip().children([
-                text_lh(temp_str, FontRole::SansLight, 30.0, 30.0, v2.text_primary).shrink(0.0),
+                row().align_center().gap(6.0).children([
+                    weather_icons::element(&wx.cond, wx_is_day, 18.0, v2.sig_secondary),
+                    text_lh(temp_str, FontRole::SansLight, 30.0, 30.0, v2.text_primary)
+                        .shrink(0.0),
+                ]),
                 text(
                     truncate_chars(&cond_str, 24),
                     FontRole::Mono,
@@ -1164,36 +1175,10 @@ impl DashboardController {
             hourly_chart,
         ]);
 
-        // 3 hairline .ics rows (highlight next upcoming event with 2px --v left Signal Blade)
+        // 3 hairline .ics rows (highlight next upcoming event with 2px --v left Signal Blade).
+        // Empty agenda stays honest: no fabricated demo events.
         let now_hhmm = Local::now().format("%H:%M").to_string();
-        let fallback_events: [AgendaEvent; 3] = [
-            AgendaEvent {
-                id: "d1".into(),
-                date: String::new(),
-                time: "09:30".into(),
-                title: "Niri IPC Vernier Audit".into(),
-                accent: "muted".into(),
-            },
-            AgendaEvent {
-                id: "d2".into(),
-                date: String::new(),
-                time: "14:00".into(),
-                title: "SIGV v2 Shell Surface Review".into(),
-                accent: "vivid".into(),
-            },
-            AgendaEvent {
-                id: "d3".into(),
-                date: String::new(),
-                time: "19:00".into(),
-                title: "wgpu Quad Pipeline Profiling".into(),
-                accent: "muted".into(),
-            },
-        ];
-        let items: &[AgendaEvent] = if ctx.agenda.is_empty() {
-            &fallback_events
-        } else {
-            ctx.agenda
-        };
+        let items: &[AgendaEvent] = ctx.agenda;
         let next_idx = items
             .iter()
             .take(3)
@@ -1204,6 +1189,22 @@ impl DashboardController {
             .full_w()
             .border_top(1.0, v2.hair_soft)
             .shrink(0.0);
+        if items.is_empty() {
+            list = list.child(
+                row()
+                    .full_w()
+                    .h(if compact { 28.0 } else { 31.0 })
+                    .pl(8.0)
+                    .align_center()
+                    .border_bottom(1.0, v2.hair_soft)
+                    .child(text(
+                        "NO EVENTS SCHEDULED",
+                        FontRole::Mono,
+                        10.0,
+                        v2.text_muted,
+                    )),
+            );
+        }
         for (idx, ev) in items.iter().take(3).enumerate() {
             let is_next = idx == next_idx;
             let tag = if is_next {

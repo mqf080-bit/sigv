@@ -6,7 +6,7 @@ All SIGV Python helpers run inside the isolated `helpers/.venv` environment mana
 
 | Script | Helper ID | Slot | Purpose |
 |---|---|---|---|
-| `weather_openmeteo.py` | `weather-openmeteo` | `inbox.weather` | Live Open-Meteo current temp, hi/lo, sunrise/sunset & 12-bucket hourly histogram (graceful offline fallback; sleeps when `sigv-inbox` is closed) |
+| `weather_openmeteo.py` | `weather-openmeteo` | `inbox.weather` | Live Open-Meteo current temp, hi/lo, sunrise/sunset & 12-bucket hourly histogram; re-reads `widgets.toml` location each fetch (graceful offline fallback; sleeps when `sigv-inbox` is closed) |
 | `agenda_local.py` | `agenda-local` | `inbox.agenda` | Local `$XDG_CONFIG_HOME/sigv/agenda.json` + optional CalDAV (`uv sync --extra caldav`) feeding `sigv-inbox` event dots & `.cal-slot` quick-add `+` |
 | `lyrics_widget.py` | `lyrics` | `widget:lyrics` | Standalone `sigv-widget-lyrics` desktop card with progress rail, `Prev`/`Next`/`Sync` actions & workspace occlusion sleep |
 | `custom_widget_template.py` | `custom-template` | `widget:custom` | Minimal starter template for user-authored `sigv-widget-*` surfaces |

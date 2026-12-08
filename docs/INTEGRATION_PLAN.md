@@ -1,6 +1,6 @@
 # SIGV v2.0 — System Integration Plan (S0–S4)
 
-> **Baseline**: v2.0 Visual & Surface Phases **0–4** are complete on `main` (`ba02177`: floating `sigv-bar` Form A/B, `sigv-launcher v2`, `sigv-dashboard`, square `sigv-media`, corner-staggered `sigv-widget-*` with `SOLAR`/`NIGHT` diurnal rail, Two-Stage `sigv-lock`, native `sigv-settings v2`, non-blocking Vulkan presentation; 54/54 unit tests + 6/6 sandbox harness passing).
+> **Baseline**: v2.0 Visual & Surface Phases **0–4** are complete on `main` (`ba02177`: floating `sigv-bar` Form A/B, `sigv-launcher v2`, `sigv-dashboard`, square `sigv-media`, corner-staggered `sigv-widget-*` with `SOLAR`/`NIGHT` diurnal rail, Two-Stage `sigv-lock`, native `sigv-settings v2`, non-blocking Vulkan presentation; 121/121 unit tests + 8/8 sandbox harness passing).
 >
 > **Goal of System Integration**: Connect every SIGV surface and control to live Linux / Wayland / Niri 26.04 backends so SIGV runs as a complete, rock-solid daily-driver desktop shell — without ever risking the host KDE Plasma session during development.
 
@@ -65,9 +65,28 @@
   - `sigv-settings -> Widgets` controls for toggling native widgets and managed `eww` windows + starter `0px` `.yuck`/`.scss` template under `contrib/eww/`.
 
 ### S4 — Native Niri Session Packaging & Verification
+> **Started 2026-12-08:** active checklist in `docs/S4.md`. First slice: `sigv doctor` +
+> KDL include-order guard + systemd asset.
 - `systemd --user` units (`sigv-daemon.service`, `sigv-idle-lock.service` or built-in `ext-idle-notify-v1` + `logind PrepareForSleep` hook).
 - `sigv doctor` diagnostic CLI verifying Wayland protocols (`ext-background-effect-v1`, `ext-session-lock-v1`, `wp_fractional_scale_v1`), D-Bus services, fonts, and Niri KDL rules.
 - Production `~/.config/niri/config.kdl` integration snippet, install script / Arch `PKGBUILD`, and real Niri session Zero-Idle profiling (`powertop` / `intel_gpu_top`).
+- **KDL defaults (approved 2026-12-08):** no existing `config.kdl` → ship the full SIGV
+  default; existing config → back it up, then idempotently ensure
+  `include optional=true "sigv-theme.kdl"` comes after any user/GUI `layout {}` block.
+  Later managed `output`/`input` blocks may follow; what matters is that no layout/theme
+  section comes after SIGV's include. Never rewrite the user's other lines.
+  `sigv-theme.kdl` remains SIGV-owned (colors only; preserve user width/`off`).
+- **Preinstall NiriMod (decided 2026-12-08):**
+  [`NiriMod`](https://github.com/srinivasr/nirimod) (MIT, GTK4/libadwaita, Python 3.12+)
+  is the advanced Niri settings companion. Package it system-wide (wrapper + `.desktop`)
+  instead of running its user-local `install.sh`; expose it through the installed desktop
+  entry and an optional “Advanced Niri Settings” link. It preserves comments/includes and
+  runs `niri validate` before committing a write. Do **not** preinstall `niri-settings`:
+  it injects its own focus-ring/border colors and 8px window-rule defaults.
+- **Include-order guard:** after any external KDL edit (including NiriMod’s raw editor),
+  `sigv doctor` (and an optional session-start check) must verify the
+  `sigv-theme.kdl` include is still last and warn/move it back with a backup. Keep
+  `sigv-theme.kdl` SIGV-owned even though NiriMod can technically edit it.
 
 ---
 

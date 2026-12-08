@@ -237,6 +237,323 @@ mod tests {
     }
 
     #[test]
+    fn bar_launcher_mark_persists_and_renders() {
+        use sigv_config::distro_icons;
+
+        let dir = temp_config_dir("bar-mark");
+        let mut app = SettingsApp::load(dir.clone(), Some(DomainId::Surfaces), None);
+        let now = Instant::now();
+
+        assert_eq!(app.config.bar.distro_mark, distro_icons::DEFAULT_MARK);
+        assert!(app.on_click(WidgetId::Custom("bar:mark:nixos".into()), now));
+        assert_eq!(app.config.bar.distro_mark, "nixos");
+
+        // Persist through the same atomic TOML path the live UI uses, then reload.
+        let reloaded = SigvConfig::load_from_dir(&dir).expect("reload bar.toml");
+        assert_eq!(reloaded.bar.distro_mark, "nixos");
+
+        // Legacy / mockup ids canonicalize instead of creating duplicate TOML values.
+        assert!(app.on_click(WidgetId::Custom("bar:mark:eos".into()), now));
+        assert_eq!(app.config.bar.distro_mark, "endeavouros");
+        assert!(app.on_click(WidgetId::Custom("bar:mark:not-a-distro".into()), now));
+        assert_eq!(app.config.bar.distro_mark, distro_icons::DEFAULT_MARK);
+
+        // The active chip must stay visible in the Surfaces viewport at the default size.
+        assert!(app.on_click(WidgetId::Custom("bar:mark:nixos".into()), now));
+        let root = app.build(1280.0, 800.0, 1.25, now);
+        let mut engine = sigv_render::atlas::TextAndAtlasEngine::new();
+        let scene = sigv_render::layout::compute_scene(
+            app.build(1280.0, 800.0, 1.25, now),
+            Some(1280.0),
+            Some(800.0),
+            1.25,
+            None,
+            &mut engine,
+        );
+        let chip = scene
+            .hits
+            .iter()
+            .find(|h| h.id == WidgetId::Custom("bar:mark:nixos".into()))
+            .expect("bar:mark:nixos must exist in the Surfaces hit list");
+        assert!(
+            chip.rect.w >= 29.0 && chip.rect.h >= 29.0 && chip.rect.y < 800.0,
+            "launcher mark chip is clipped or undersized: rect={:?} clip={:?}",
+            chip.rect,
+            chip.clip
+        );
+
+        // Scrolling to the estimated bottom must land the final section at the viewport edge:
+        // a short estimate would clip the Launcher Pins row, an inflated one would leave a gap.
+        app.canvas_scroll = 10_000.0;
+        let mut scroll_engine = sigv_render::atlas::TextAndAtlasEngine::new();
+        let scrolled = sigv_render::layout::compute_scene(
+            app.build(1280.0, 800.0, 1.25, now),
+            Some(1280.0),
+            Some(800.0),
+            1.25,
+            None,
+            &mut scroll_engine,
+        );
+        let end = scrolled
+            .hits
+            .iter()
+            .find(|h| h.id == WidgetId::Custom("surfaces:content-end".into()))
+            .expect("surfaces:content-end anchor missing");
+        let end_bottom = end.rect.y + end.rect.h;
+        // With the 32px status banner and the 36px canvas bottom padding the last section
+        // rests at ~732; without a banner it is ~764. Anything outside 720..=768 means the
+        // estimate is short (content clipped) or inflated (dead space above the status bar).
+        assert!(
+            (720.0..=768.0).contains(&end_bottom),
+            "Surfaces scroll estimate leaves the last section at y={end_bottom:.1} (expected 720..=768)"
+        );
+        app.canvas_scroll = 0.0;
+
+        let mut renderer = match OffscreenRenderer::new() {
+            Ok(r) => r,
+            Err(SnapshotError::Gpu(_)) => {
+                eprintln!("skipping bar_launcher_mark PNG: no GPU adapter available");
+                let _ = std::fs::remove_dir_all(&dir);
+                return;
+            }
+            Err(err) => panic!("unexpected OffscreenRenderer init error: {err}"),
+        };
+        let out = PathBuf::from("/tmp/sigv-s3-5-bar-launcher-mark.png");
+        renderer
+            .render_element_to_png(
+                root,
+                1280,
+                800,
+                1.25,
+                Rgba8::rgb(12, 13, 15),
+                SceneInteraction::default(),
+                &out,
+            )
+            .expect("render bar launcher mark png");
+        assert!(out.exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn display_scale_persists_to_niri_kdl() {
+        let root = temp_config_dir("scale-tmp");
+        let niri = root.join("niri");
+        std::fs::create_dir_all(&niri).expect("niri dir");
+        std::fs::write(niri.join("config.kdl"), "layout {}\n").expect("seed kdl");
+        let now = Instant::now();
+        let mut app = SettingsApp::load(root.join("sigv"), Some(DomainId::Displays), None);
+        assert!(!app.displays.is_empty(), "Displays fallback must exist");
+        assert!(app.on_click(WidgetId::Custom("disp:scale:1.5".into()), now));
+        let kdl = std::fs::read_to_string(niri.join("config.kdl")).expect("read kdl");
+        assert!(kdl.contains("scale 1.5"), "KDL missing scale: {kdl}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn weather_location_persists_and_renders() {
+        let dir = temp_config_dir("weather-location");
+        let mut app = SettingsApp::load(dir.clone(), Some(DomainId::Widgets), None);
+        let now = Instant::now();
+
+        app.weather_city_input = "Madrid, ES".into();
+        app.weather_lat_input = "40.4168".into();
+        app.weather_lon_input = "-3.7038".into();
+        assert!(app.on_click(WidgetId::Custom("widget:weather:apply".into()), now));
+        assert_eq!(app.config.widgets.weather_city, "Madrid, ES");
+        assert!((app.config.widgets.weather_lat - 40.4168).abs() < 0.0001);
+
+        let reloaded = SigvConfig::load_from_dir(&dir).expect("reload widgets.toml");
+        assert_eq!(reloaded.widgets.weather_city, "Madrid, ES");
+        assert!((reloaded.widgets.weather_lon + 3.7038).abs() < 0.0001);
+
+        // Scroll to the bottom so the new Section 04 is visible in the audit PNG.
+        app.canvas_scroll = 10_000.0;
+        let mut scroll_engine = sigv_render::atlas::TextAndAtlasEngine::new();
+        let scrolled = sigv_render::layout::compute_scene(
+            app.build(1280.0, 800.0, 1.25, now),
+            Some(1280.0),
+            Some(800.0),
+            1.25,
+            None,
+            &mut scroll_engine,
+        );
+        let end = scrolled
+            .hits
+            .iter()
+            .find(|h| h.id == WidgetId::Custom("widgets:content-end".into()))
+            .expect("widgets:content-end anchor missing");
+        let end_bottom = end.rect.y + end.rect.h;
+        assert!(
+            (720.0..=768.0).contains(&end_bottom),
+            "Widgets scroll estimate leaves the last section at y={end_bottom:.1}"
+        );
+        let root = app.build(1280.0, 800.0, 1.25, now);
+        let mut renderer = match OffscreenRenderer::new() {
+            Ok(r) => r,
+            Err(SnapshotError::Gpu(_)) => {
+                eprintln!("skipping weather-location PNG: no GPU adapter available");
+                let _ = std::fs::remove_dir_all(&dir);
+                return;
+            }
+            Err(err) => panic!("unexpected OffscreenRenderer init error: {err}"),
+        };
+        let out = PathBuf::from("/tmp/sigv-s3-5-weather-location.png");
+        renderer
+            .render_element_to_png(
+                root,
+                1280,
+                800,
+                1.25,
+                Rgba8::rgb(12, 13, 15),
+                SceneInteraction::default(),
+                &out,
+            )
+            .expect("render weather location png");
+        assert!(out.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn night_light_settings_persist_and_render() {
+        let dir = temp_config_dir("night-light");
+        let mut app = SettingsApp::load(dir.clone(), Some(DomainId::Displays), None);
+        let now = Instant::now();
+
+        assert!(!app.config.nightlight.enabled);
+        assert!(app.on_click(WidgetId::Custom("nightlight:enabled".into()), now));
+        assert!(app.on_click(WidgetId::Custom("nightlight:schedule:time".into()), now));
+        assert!(app.on_click(WidgetId::Custom("nightlight:start:-15".into()), now));
+        assert!(app.on_click(WidgetId::Custom("nightlight:end:15".into()), now));
+        assert!(app.on_click(WidgetId::Custom("nightlight:temp:3000".into()), now));
+        assert!(app.on_click(WidgetId::Custom("nightlight:fade:15".into()), now));
+
+        assert!(app.config.nightlight.enabled);
+        assert_eq!(app.config.nightlight.start, "20:45");
+        assert_eq!(app.config.nightlight.end, "07:15");
+        assert_eq!(app.config.nightlight.temperature, 3000);
+        assert_eq!(app.config.nightlight.transition_minutes, 15);
+
+        let reloaded = SigvConfig::load_from_dir(&dir).expect("reload nightlight.toml");
+        assert!(reloaded.nightlight.enabled);
+        assert_eq!(reloaded.nightlight.temperature, 3000);
+        assert_eq!(reloaded.nightlight.start, "20:45");
+
+        // Scroll to the bottom so the Night Light section is visible in the audit PNG, and
+        // verify the Displays page scroll estimate still lands exactly at the viewport edge.
+        app.canvas_scroll = 10_000.0;
+        let mut scroll_engine = sigv_render::atlas::TextAndAtlasEngine::new();
+        let scrolled = sigv_render::layout::compute_scene(
+            app.build(1280.0, 800.0, 1.25, now),
+            Some(1280.0),
+            Some(800.0),
+            1.25,
+            None,
+            &mut scroll_engine,
+        );
+        let end = scrolled
+            .hits
+            .iter()
+            .find(|h| h.id == WidgetId::Custom("displays:content-end".into()))
+            .expect("displays:content-end anchor missing");
+        let end_bottom = end.rect.y + end.rect.h;
+        // Exact content height scrolls the zero-size sentinel just above the 36px bottom
+        // padding (~699); anything above 768 means the last row is still clipped.
+        assert!(
+            (660.0..=768.0).contains(&end_bottom),
+            "Displays scroll estimate leaves the last section at y={end_bottom:.1}"
+        );
+        // The whole point of the last fix: the Persist Output row and its APPLY button must be
+        // reachable at maximum scroll, not cut off under the footer.
+        let apply = scrolled
+            .hits
+            .iter()
+            .find(|h| h.id == WidgetId::Custom("disp:apply_kdl".into()))
+            .expect("disp:apply_kdl anchor missing");
+        assert!(
+            apply.rect.y > 0.0 && apply.rect.y + apply.rect.h <= 800.0,
+            "Persist Output APPLY button is clipped at max scroll: {:?}",
+            apply.rect
+        );
+
+        let root_bottom = app.build(1280.0, 800.0, 1.25, now);
+        let mut renderer = match OffscreenRenderer::new() {
+            Ok(r) => r,
+            Err(SnapshotError::Gpu(_)) => {
+                eprintln!("skipping night-light PNG: no GPU adapter available");
+                let _ = std::fs::remove_dir_all(&dir);
+                return;
+            }
+            Err(err) => panic!("unexpected OffscreenRenderer init error: {err}"),
+        };
+        let bottom_out = PathBuf::from("/tmp/sigv-night-light-bottom.png");
+        renderer
+            .render_element_to_png(
+                root_bottom,
+                1280,
+                800,
+                1.25,
+                Rgba8::rgb(12, 13, 15),
+                SceneInteraction::default(),
+                &bottom_out,
+            )
+            .expect("render night light bottom png");
+        assert!(bottom_out.exists());
+
+        // Frame the Night Light section fully under the sticky header for the audit PNG.
+        app.canvas_scroll = 330.0;
+        let root = app.build(1280.0, 800.0, 1.25, now);
+        let out = PathBuf::from("/tmp/sigv-s4-night-light.png");
+        renderer
+            .render_element_to_png(
+                root,
+                1280,
+                800,
+                1.25,
+                Rgba8::rgb(12, 13, 15),
+                SceneInteraction::default(),
+                &out,
+            )
+            .expect("render night light settings png");
+        assert!(out.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn night_light_schedule_modes_fit_scroll_extent() {
+        let dir = temp_config_dir("night-light-modes");
+        let mut app = SettingsApp::load(dir.clone(), Some(DomainId::Displays), None);
+        let now = Instant::now();
+        for mode in ["manual", "solar", "time"] {
+            assert!(app.on_click(
+                WidgetId::Custom(format!("nightlight:schedule:{mode}")),
+                now
+            ));
+            app.canvas_scroll = 10_000.0;
+            let mut engine = sigv_render::atlas::TextAndAtlasEngine::new();
+            let scene = sigv_render::layout::compute_scene(
+                app.build(1280.0, 800.0, 1.25, now),
+                Some(1280.0),
+                Some(800.0),
+                1.25,
+                None,
+                &mut engine,
+            );
+            let end = scene
+                .hits
+                .iter()
+                .find(|h| h.id == WidgetId::Custom("displays:content-end".into()))
+                .expect("displays:content-end anchor missing");
+            let end_bottom = end.rect.y + end.rect.h;
+            assert!(
+                (660.0..=768.0).contains(&end_bottom),
+                "Displays {mode} estimate leaves the last section at y={end_bottom:.1}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn v2_phase4_snapshots() {
         let mut renderer = match OffscreenRenderer::new() {
             Ok(r) => r,

@@ -20,7 +20,7 @@ use sigv_motion::MotionSpec;
 use sigv_render::atlas::FontRole;
 use sigv_render::kit::apply_surface_chrome;
 use sigv_render::layout::{
-    Element, PaintCmd, WidgetId, canvas, col, row, spacer, square, svg_icon, text,
+    Element, PaintCmd, WidgetId, canvas, col, row, spacer, square, text,
 };
 use sigv_render::tokens::{V2Metrics, V2Tokens};
 use sigv_render::wayland::{
@@ -28,6 +28,8 @@ use sigv_render::wayland::{
 };
 use sigv_render::{LogicalRect, PhysicalRect, SurfaceId, snap_hairline_px};
 use sigv_sys::notifications::{IncomingNotification, NotifyUrgency};
+
+use crate::weather_icons;
 
 const INBOX_W: u32 = 392;
 const ATMO_H: f32 = 192.0;
@@ -38,22 +40,11 @@ const FEED_EMPTY_H: f32 = 42.0;
 const FEED_ITEM_H: f32 = 66.0;
 const MAX_HISTORY: usize = 32;
 
-const ICON_SUN_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="#ffffff" stroke-width="1.5" stroke-linecap="square" stroke-linejoin="miter">
-  <rect x="5" y="5" width="6" height="6"/>
-  <line x1="8" y1="1.5" x2="8" y2="3"/>
-  <line x1="8" y1="13" x2="8" y2="14.5"/>
-  <line x1="1.5" y1="8" x2="3" y2="8"/>
-  <line x1="13" y1="8" x2="14.5" y2="8"/>
-</svg>"##;
-
-const ICON_MOON_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="#ffffff" stroke-width="1.5" stroke-linecap="square" stroke-linejoin="miter">
-  <path d="M11.8 10.6 A4.6 4.6 0 1 1 6.4 3.2 A3.6 3.6 0 0 0 11.8 10.6 Z"/>
-</svg>"##;
-
 /// Live weather payload pushed by `helpers/weather_openmeteo.py` (`slot = "inbox.weather"`).
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
 pub struct WeatherData {
+    pub city: String,
     pub temp_c: f32,
     pub cond: String,
     pub low_c: f32,
@@ -68,6 +59,7 @@ pub struct WeatherData {
 impl Default for WeatherData {
     fn default() -> Self {
         Self {
+            city: "Local".into(),
             temp_c: 14.0,
             cond: "Clear".into(),
             low_c: 11.0,
@@ -829,6 +821,11 @@ impl InboxController {
         } else {
             (11.0 + temps[cur_bucket] * 7.0).round() as i32
         };
+        let wx_city = if wx_live.city.trim().is_empty() || wx_live.city == "Local" {
+            None
+        } else {
+            Some(truncate(&wx_live.city, 18))
+        };
         let wx_sub_label = format!(
             "{} · {}° / {}°",
             if is_day || self.weather.is_some() {
@@ -839,6 +836,22 @@ impl InboxController {
             wx_live.low_c.round() as i32,
             wx_live.high_c.round() as i32,
         );
+        let mut wx_col = col().align_center().gap(3.0);
+        wx_col = wx_col.child(
+            row().align_center().gap(8.0).children([
+                weather_icons::element(&wx_live.cond, is_day, 18.0, sun_col),
+                text(
+                    format!("{temp_val}°"),
+                    FontRole::SansLight,
+                    36.0,
+                    tokens.text_primary,
+                ),
+            ]),
+        );
+        if let Some(city) = wx_city {
+            wx_col = wx_col.child(text(city, FontRole::Mono, 8.5, tokens.text_muted));
+        }
+        wx_col = wx_col.child(text(wx_sub_label, FontRole::Mono, 10.0, sun_col));
         let sr_label = format!("{} ↑", wx_live.sunrise);
         let ss_label = format!("↓ {}", wx_live.sunset);
         let wx_bars = canvas(Arc::new(
@@ -904,23 +917,7 @@ impl InboxController {
                         text(time_str, FontRole::SansLight, 50.0, tokens.text_primary),
                         text(date_str, FontRole::SansRegular, 12.5, tokens.text_secondary),
                     ]),
-                    col().align_center().gap(5.0).children([
-                        row().align_center().gap(8.0).children([
-                            svg_icon(
-                                if is_day { "wx-sun" } else { "wx-moon" },
-                                if is_day { ICON_SUN_SVG } else { ICON_MOON_SVG },
-                                18.0,
-                                sun_col,
-                            ),
-                            text(
-                                format!("{temp_val}°"),
-                                FontRole::SansLight,
-                                36.0,
-                                tokens.text_primary,
-                            ),
-                        ]),
-                        text(wx_sub_label, FontRole::Mono, 10.0, sun_col),
-                    ]),
+                    wx_col,
                 ]),
                 col().full_w().gap(10.0).children([
                     wx_bars,

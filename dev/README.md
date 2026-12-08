@@ -1,6 +1,9 @@
 # SIGV Virtual Dev Harness & KDE Nested Niri Kit
 
-All scripts in `dev/` run inside an isolated `/tmp/sigv-dev-XXXXXX` sandbox with a private `dbus-run-session` so your host KDE Plasma session, `~/.config/`, and `xdg-desktop-portal-kde` are never modified.
+Automated harness scripts use an ephemeral `/tmp/sigv-dev-XXXXXX` sandbox; the interactive
+nested-Niri launcher uses a persistent `target/nested-niri-sandbox` so SIGV settings survive
+a session restart. Both isolate the host with a private `dbus-run-session`, so your KDE
+Plasma session, `~/.config/`, and `xdg-desktop-portal-kde` are never modified.
 
 ## Quick Commands
 
@@ -17,7 +20,19 @@ All scripts in `dev/` run inside an isolated `/tmp/sigv-dev-XXXXXX` sandbox with
 # Hybrid live-hardware passthrough (keeps KDE & XDG_CONFIG_HOME isolated)
 ./dev/run-nested-niri.sh --live-sys                  # audio,media,tray,power
 ./dev/run-nested-niri.sh --live=audio,media,tray     # custom allowlist
+
+# Persistent sandbox controls:
+./dev/run-nested-niri.sh --reset-sandbox             # reseed fixtures, keep logs/runtime fresh
+./dev/run-nested-niri.sh --sandbox-dir=target/alt    # second/parallel sandbox
 ```
+- SIGV TOMLs live in `target/nested-niri-sandbox/config/sigv/` and survive restarts.
+- `config/niri/config.kdl` is seeded from `dev/niri-dev.kdl` once, then preserved so
+  display/input KDL written by `sigv-settings` survives restarts. Use `--reset-sandbox`
+  after changing `dev/niri-dev.kdl` or the fixture TOMLs.
+- Battery stays mocked at `76%` unless `battery` (read-only) or `power` is included in
+  `--live=...` (for example `--live=audio,media,tray,battery`). `battery` never grants
+  power-profile/sleep writes. A real session without a battery shows `N/A` instead of a
+  fake percentage.
 - Inside the nested winit window, **`Mod` is automatically mapped to `Alt`** (no clash with KDE `Super`).
 - `Alt+1..9`: switch workspaces (test W4 5-slot Sliding Vernier Aperture)
 - `Alt+D`: Launcher v2 · `Alt+I`: Settings v2 · `Alt+A`: Dashboard · `Alt+C`: Control · `Alt+N`: Inbox · `Alt+M`: Media

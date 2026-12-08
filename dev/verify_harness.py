@@ -297,6 +297,7 @@ def main() -> int:
         agenda_file = Path(cfg_dir) / "agenda.json"
         assert wait_for(lambda: agenda_file.exists(), timeout=4.0), "agenda-local did not seed agenda.json"
         initial_events = json.loads(agenda_file.read_text(encoding="utf-8"))
+        assert initial_events == [], f"agenda helper seeded demo placeholders: {initial_events}"
         run_cli(sigv_bin, rt_dir, "helper", "action", "agenda-local", "add_quick", "2026-11-29")
         assert wait_for(
             lambda: len(json.loads(agenda_file.read_text(encoding="utf-8"))) == len(initial_events) + 1,
@@ -421,7 +422,7 @@ occluded_auto_sleep = true
         assert crash_daemon.wait(timeout=4.0) == 0, "crash test daemon non-zero exit"
         print("[PASS] 6/8 Supervisor crash exponential backoff & circuit breaker notification")
 
-        # 7. Granular HardwarePolicy isolation guard (hybrid live=[audio,media] keeps net/bt/power/backlight isolated)
+        # 7. Granular HardwarePolicy isolation guard (hybrid live=[audio,media] keeps net/bt/power/battery/backlight isolated)
         iso_cfg_dir = dev_root / "iso-config"
         iso_rt_dir = dev_root / "iso-runtime"
         iso_cfg_dir.mkdir(parents=True, exist_ok=True)
@@ -452,7 +453,7 @@ occluded_auto_sleep = true
         assert iso_daemon.wait(timeout=4.0) == 0, "iso test daemon non-zero exit"
         iso_stderr = iso_daemon.stderr.read() if iso_daemon.stderr else ""
         assert (
-            "mode=hybrid live=[audio,media] isolated=[backlight,tray,net,bt,power]" in iso_stderr
+            "mode=hybrid live=[audio,media] isolated=[backlight,tray,net,bt,power,battery]" in iso_stderr
         ), f"unexpected hardware policy log:\n{iso_stderr}"
         print("[PASS] 7/8 Granular HardwarePolicy isolation guard (hybrid allowlist)")
 
@@ -508,11 +509,15 @@ occluded_auto_sleep = true
         eww_tokens_path = s3_cfg_root / "eww" / "sigv-tokens.scss"
         wofi_css_path = s3_cfg_root / "wofi" / "sigv-style.css"
         qt6ct_conf_path = s3_cfg_root / "qt6ct" / "qt6ct.conf"
+        niri_theme_path = s3_cfg_root / "niri" / "sigv-theme.kdl"
+        kdeglobals_path = s3_cfg_root / "kdeglobals"
         palette_env_path = s3_cfg_dir / "palette.env"
         assert wait_for(
             lambda: eww_tokens_path.exists()
             and wofi_css_path.exists()
             and qt6ct_conf_path.exists()
+            and niri_theme_path.exists()
+            and kdeglobals_path.exists()
             and palette_env_path.exists(),
             timeout=4.0,
         ), "ecosystem bridge files not exported"
@@ -520,6 +525,10 @@ occluded_auto_sleep = true
         assert '$sigv-radius: 0px;' in dark_scss and '$sigv-polarity: "dark";' in dark_scss, dark_scss
         assert "border-radius: 0px;" in wofi_css_path.read_text(encoding="utf-8")
         assert "icon_theme=breeze-dark" in qt6ct_conf_path.read_text(encoding="utf-8")
+        niri_theme = niri_theme_path.read_text(encoding="utf-8")
+        assert "focus-ring {" in niri_theme and "active-color \"#" in niri_theme, niri_theme
+        kdeglobals = kdeglobals_path.read_text(encoding="utf-8")
+        assert "[Colors:Window]" in kdeglobals and "Theme=breeze-dark" in kdeglobals, kdeglobals[:400]
         run_cli(sigv_bin, str(s3_rt_dir), "theme", "polarity", "light")
         assert wait_for(
             lambda: '$sigv-polarity: "light";' in eww_tokens_path.read_text(encoding="utf-8")

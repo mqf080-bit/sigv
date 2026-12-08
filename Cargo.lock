@@ -1720,6 +1720,7 @@ dependencies = [
  "sigv-config",
  "sigv-ipc",
  "sigv-motion",
+ "wayland-client",
 ]
 
 [[package]]

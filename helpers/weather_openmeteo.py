@@ -15,12 +15,13 @@ import json
 import os
 import threading
 import time
+import tomllib
 import urllib.error
 import urllib.request
 from datetime import datetime
 from typing import Any
 
-from sigv_helper import SigvHelperClient, append_trace
+from sigv_helper import SigvHelperClient, append_trace, resolve_config_dir
 
 REFRESH_INTERVAL_SECS = 20 * 60
 
@@ -43,6 +44,21 @@ def wmo_condition_label(code: int) -> str:
     if code in (95, 96, 99):
         return "Storm"
     return "Clear"
+
+
+def load_location(default_city: str, default_lat: float, default_lon: float) -> tuple[str, float, float]:
+    """Read `widgets.toml` on every fetch so Settings changes apply without a helper restart."""
+    try:
+        path = resolve_config_dir() / "widgets.toml"
+        cfg = tomllib.loads(path.read_text(encoding="utf-8"))
+        city = str(cfg.get("weather_city", default_city)).strip() or default_city
+        lat = float(cfg.get("weather_lat", default_lat))
+        lon = float(cfg.get("weather_lon", default_lon))
+        if not (-90.0 <= lat <= 90.0 and -180.0 <= lon <= 180.0):
+            return default_city, default_lat, default_lon
+        return city, lat, lon
+    except (OSError, ValueError, TypeError, tomllib.TOMLDecodeError):
+        return default_city, default_lat, default_lon
 
 
 def hhmm_to_minutes(hhmm: str, default_min: int) -> int:
@@ -138,9 +154,9 @@ def fetch_open_meteo(lat: float, lon: float, city: str) -> dict[str, Any]:
 def main() -> int:
     helper_id = os.environ.get("SIGV_HELPER_ID", "weather-openmeteo")
     slot = os.environ.get("SIGV_HELPER_SLOT", "inbox.weather")
-    city = os.environ.get("SIGV_WEATHER_CITY", "Local")
-    lat = float(os.environ.get("SIGV_WEATHER_LAT", "52.5200"))
-    lon = float(os.environ.get("SIGV_WEATHER_LON", "13.4050"))
+    default_city = os.environ.get("SIGV_WEATHER_CITY", "Local")
+    default_lat = float(os.environ.get("SIGV_WEATHER_LAT", "52.5200"))
+    default_lon = float(os.environ.get("SIGV_WEATHER_LON", "13.4050"))
 
     client = SigvHelperClient(
         helper_id=helper_id,
@@ -154,6 +170,7 @@ def main() -> int:
 
     def push_weather(force_send: bool = False) -> None:
         nonlocal last_fetch_ts
+        city, lat, lon = load_location(default_city, default_lat, default_lon)
         payload = fetch_open_meteo(lat, lon, city)
         last_fetch_ts = time.monotonic()
         if client.send_data(payload, force=force_send):

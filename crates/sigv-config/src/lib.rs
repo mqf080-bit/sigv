@@ -9,6 +9,8 @@ use inotify::{Inotify, WatchMask};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+pub mod distro_icons;
+
 #[derive(Debug, Error)]
 pub enum ConfigError {
     #[error("I/O error at {path}: {source}")]
@@ -167,7 +169,7 @@ impl Default for BarConfig {
             height_px: 38,
             left_width_px: 48,
             vernier_slots: 5,
-            distro_mark: "arch".into(),
+            distro_mark: distro_icons::DEFAULT_MARK.into(),
             show_media_pill: true,
             pinned_tray_items: Vec::new(),
             hidden_tray_items: Vec::new(),
@@ -188,7 +190,7 @@ pub struct ControlsConfig {
     pub notify_max_visible: u32,
     pub inbox_default_month: bool,
     /// Ordered 4-unit architectural grid tiles in `sigv-control` (`"<id>:2"` for 2x1 Hero, `"<id>:1"` for 1x1 Toggle).
-    /// Supported IDs: `"wifi"`, `"bluetooth"`, `"dnd"`, `"theme"`, `"material"`, `"power_profile"`, `"mic_mute"`, `"caffeine"`.
+    /// Supported IDs: `"wifi"`, `"bluetooth"`, `"dnd"`, `"theme"`, `"material"`, `"power_profile"`, `"mic_mute"`, `"caffeine"`, `"night_light"`.
     pub tiles: Vec<String>,
     /// Ordered recessed meter faders in `sigv-control` (`"volume"`, `"mic"`, `"brightness"`).
     pub sliders: Vec<String>,
@@ -217,6 +219,7 @@ impl Default for ControlsConfig {
                 "theme:1".into(),
                 "material:1".into(),
                 "power_profile:1".into(),
+                "night_light:2".into(),
             ],
             sliders: vec!["volume".into(), "brightness".into()],
             launcher_pinned_apps: None,
@@ -459,6 +462,96 @@ impl Default for PowerConfig {
     }
 }
 
+/// Night Light automatic schedule (`nightlight.toml`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum NightLightSchedule {
+    /// Master switch only: warm immediately when enabled.
+    #[default]
+    #[serde(rename = "manual", alias = "off")]
+    Off,
+    /// Fixed local wall-clock window (`start` → `end`, wrapping midnight).
+    Time,
+    /// Civil sunrise → sunset window at the Widgets weather location.
+    Solar,
+}
+
+impl NightLightSchedule {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "manual",
+            Self::Time => "time",
+            Self::Solar => "solar",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "off" | "manual" => Some(Self::Off),
+            "time" | "clock" => Some(Self::Time),
+            "solar" | "sun" | "sunset" => Some(Self::Solar),
+            _ => None,
+        }
+    }
+}
+
+/// `nightlight.toml`: warm display whitepoint, schedule and ease-in-out fade.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NightLightConfig {
+    /// Master switch surfaced in `sigv-control` and Settings.
+    pub enabled: bool,
+    pub schedule: NightLightSchedule,
+    /// Local wall-clock start (`"HH:MM"`) for `schedule = "time"`; windows wrap midnight.
+    pub start: String,
+    /// Local wall-clock end (`"HH:MM"`) for `schedule = "time"`.
+    pub end: String,
+    /// Night warmth in Kelvin (`2000..=6500`; lower is warmer).
+    pub temperature: u16,
+    /// Ease-in-out duration in minutes for sunrise/sunset and timed boundaries (`0` = instant).
+    pub transition_minutes: u32,
+    /// Ease-in-out duration in milliseconds for an explicit control-panel toggle.
+    pub manual_fade_ms: u32,
+}
+
+impl Default for NightLightConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            schedule: NightLightSchedule::Off,
+            start: "21:00".into(),
+            end: "07:00".into(),
+            temperature: 3500,
+            transition_minutes: 30,
+            manual_fade_ms: 1600,
+        }
+    }
+}
+
+impl NightLightConfig {
+    pub fn temperature_kelvin(&self) -> u16 {
+        self.temperature.clamp(2000, 6500)
+    }
+
+    pub fn transition_ms(&self) -> u64 {
+        u64::from(self.transition_minutes) * 60_000
+    }
+}
+
+/// Parse a local `"HH:MM"` clock into minutes since midnight.
+pub fn parse_clock(raw: &str) -> Option<u32> {
+    let (h, m) = raw.trim().split_once(':')?;
+    let h: u32 = h.trim().parse().ok()?;
+    let m: u32 = m.trim().parse().ok()?;
+    (h < 24 && m < 60).then_some(h * 60 + m)
+}
+
+/// Format minutes since midnight as a zero-padded `"HH:MM"` clock.
+pub fn format_clock(minutes: u32) -> String {
+    let minutes = minutes % 1440;
+    format!("{:02}:{:02}", minutes / 60, minutes % 60)
+}
+
 /// Complete modular SIGV configuration split across modular TOML files under `$XDG_CONFIG_HOME/sigv/`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(default)]
@@ -469,6 +562,7 @@ pub struct SigvConfig {
     pub motion: MotionConfig,
     pub widgets: WidgetsConfig,
     pub power: PowerConfig,
+    pub nightlight: NightLightConfig,
     pub lock: LockConfig,
 }
 
@@ -482,13 +576,14 @@ pub struct ConfigDiffEntry {
 }
 
 impl SigvConfig {
-    pub const MODULES: [&'static str; 7] = [
+    pub const MODULES: [&'static str; 8] = [
         "theme.toml",
         "bar.toml",
         "controls.toml",
         "motion.toml",
         "widgets.toml",
         "power.toml",
+        "nightlight.toml",
         "lock.toml",
     ];
 
@@ -534,13 +629,28 @@ impl SigvConfig {
     /// Load all modular TOML files from a SIGV config directory (`$XDG_CONFIG_HOME/sigv`).
     /// Missing files and v1.0 files omitting v2 fields gracefully fall back to locked defaults.
     pub fn load_from_dir(dir: &Path) -> Result<Self, ConfigError> {
+        let mut controls: ControlsConfig = Self::load_file(dir, "controls.toml")?;
+        // One-time migration: give the control panel a Night Light toggle on the first run of
+        // the Night Light release. `nightlight.toml` is the marker, so a user who later removes
+        // the tile from Settings keeps it removed instead of having it silently re-added.
+        let has_night_tile = controls
+            .tiles
+            .iter()
+            .any(|raw| raw.trim().to_ascii_lowercase().starts_with("night_light"));
+        if !has_night_tile
+            && controls.tiles.len() < 16
+            && !dir.join("nightlight.toml").exists()
+        {
+            controls.tiles.push("night_light:2".into());
+        }
         Ok(Self {
             theme: Self::load_file(dir, "theme.toml")?,
             bar: Self::load_file(dir, "bar.toml")?,
-            controls: Self::load_file(dir, "controls.toml")?,
+            controls,
             motion: Self::load_file(dir, "motion.toml")?,
             widgets: Self::load_file(dir, "widgets.toml")?,
             power: Self::load_file(dir, "power.toml")?,
+            nightlight: Self::load_file(dir, "nightlight.toml")?,
             lock: Self::load_file(dir, "lock.toml")?,
         })
     }
@@ -553,6 +663,7 @@ impl SigvConfig {
         Self::save_file_atomic(dir, "motion.toml", &self.motion)?;
         Self::save_file_atomic(dir, "widgets.toml", &self.widgets)?;
         Self::save_file_atomic(dir, "power.toml", &self.power)?;
+        Self::save_file_atomic(dir, "nightlight.toml", &self.nightlight)?;
         Self::save_file_atomic(dir, "lock.toml", &self.lock)?;
         Ok(())
     }
@@ -571,6 +682,7 @@ impl SigvConfig {
         diff_section("motion.toml", &def.motion, &self.motion, &mut out);
         diff_section("widgets.toml", &def.widgets, &self.widgets, &mut out);
         diff_section("power.toml", &def.power, &self.power, &mut out);
+        diff_section("nightlight.toml", &def.nightlight, &self.nightlight, &mut out);
         diff_section("lock.toml", &def.lock, &self.lock, &mut out);
         out
     }
@@ -753,6 +865,124 @@ pub mod niri_kdl {
             out.push('\n');
         }
         out.push_str(&block);
+        out
+    }
+
+    /// Canonical SIGV theme include line (must be the last layout-affecting statement).
+    pub const SIGV_THEME_INCLUDE: &str = "include optional=true \"sigv-theme.kdl\"";
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum ThemeIncludeState {
+        Missing,
+        BeforeLayout,
+        Ok,
+        Duplicate,
+    }
+
+    /// Whether the generated theme include is present, unique, and after every top-level
+    /// user/GUI `layout {}` block. Managed `output`/`input` blocks may follow it.
+    pub fn theme_include_state(src: &str) -> ThemeIncludeState {
+        let includes = theme_include_ranges(src);
+        if includes.is_empty() {
+            return ThemeIncludeState::Missing;
+        }
+        if includes.len() > 1 {
+            return ThemeIncludeState::Duplicate;
+        }
+        let layout_end = last_top_level_layout_end(src).unwrap_or(0);
+        if includes[0].0 >= layout_end {
+            ThemeIncludeState::Ok
+        } else {
+            ThemeIncludeState::BeforeLayout
+        }
+    }
+
+    /// Idempotently move/add the SIGV theme include to the end of the file, leaving every
+    /// other line untouched. Returns `(new_text, changed)`.
+    pub fn ensure_theme_include(src: &str) -> (String, bool) {
+        let state = theme_include_state(src);
+        if state == ThemeIncludeState::Ok {
+            return (src.to_string(), false);
+        }
+        let ranges = theme_include_ranges(src);
+        let mut without = String::with_capacity(src.len() + 64);
+        let mut cursor = 0;
+        for (start, end) in ranges {
+            without.push_str(&src[cursor..start]);
+            cursor = end;
+        }
+        without.push_str(&src[cursor..]);
+        let mut out = without.trim_end_matches(['\n', '\r', ' ']).to_string();
+        if !out.is_empty() {
+            out.push_str("\n\n");
+        }
+        out.push_str(SIGV_THEME_INCLUDE);
+        out.push('\n');
+        (out, true)
+    }
+
+    fn theme_include_ranges(src: &str) -> Vec<(usize, usize)> {
+        let mut out = Vec::new();
+        let mut offset = 0;
+        for line in src.split_inclusive('\n') {
+            let code = line.split("//").next().unwrap_or("");
+            let t = code.trim();
+            if t.starts_with("include") && t.contains("sigv-theme.kdl") {
+                out.push((offset, offset + line.len()));
+            }
+            offset += line.len();
+        }
+        out
+    }
+
+    /// Byte offset just after the last top-level `layout { ... }` block.
+    fn last_top_level_layout_end(src: &str) -> Option<usize> {
+        let mut depth = 0i32;
+        let mut in_layout = false;
+        let mut last_end = None;
+        let mut offset = 0;
+        for line in src.split_inclusive('\n') {
+            let code = code_without_strings(line.split("//").next().unwrap_or(""));
+            let trimmed = code.trim_start();
+            if depth == 0 && trimmed.starts_with("layout") {
+                let after = &trimmed["layout".len()..];
+                if after.trim_start().starts_with('{') {
+                    in_layout = true;
+                }
+            }
+            depth += code.matches('{').count() as i32 - code.matches('}').count() as i32;
+            if in_layout && depth <= 0 {
+                last_end = Some(offset + line.len());
+                in_layout = false;
+                depth = 0;
+            }
+            offset += line.len();
+        }
+        last_end
+    }
+
+    /// Blank quoted strings so braces such as `format "{x}"` do not confuse block scanning.
+    fn code_without_strings(line: &str) -> String {
+        let mut out = String::with_capacity(line.len());
+        let mut quoted = false;
+        let mut escaped = false;
+        for ch in line.chars() {
+            if quoted {
+                if escaped {
+                    escaped = false;
+                } else if ch == '\\' {
+                    escaped = true;
+                } else if ch == '"' {
+                    quoted = false;
+                    out.push(ch);
+                }
+                continue;
+            }
+            if ch == '"' {
+                quoted = true;
+            }
+            out.push(ch);
+        }
         out
     }
 
@@ -974,6 +1204,117 @@ mod tests {
         assert!(changed.contains(&"theme.toml".to_string()));
         assert!(changed.contains(&"bar.toml".to_string()));
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn theme_include_moves_after_last_top_level_layout() {
+        use niri_kdl::{ThemeIncludeState, ensure_theme_include, theme_include_state};
+
+        let missing = r#"layout {
+    gaps 8
+}
+"#;
+        assert_eq!(theme_include_state(missing), ThemeIncludeState::Missing);
+        let (fixed, changed) = ensure_theme_include(missing);
+        assert!(changed);
+        assert!(fixed.trim_end().ends_with(niri_kdl::SIGV_THEME_INCLUDE));
+        assert!(fixed.find("gaps 8").unwrap() < fixed.find("sigv-theme.kdl").unwrap());
+
+        let before = r#"layout {
+    gaps 8
+}
+include optional=true "sigv-theme.kdl"
+layout {
+    gaps 12
+}
+"#;
+        assert_eq!(theme_include_state(before), ThemeIncludeState::BeforeLayout);
+        let (fixed, changed) = ensure_theme_include(before);
+        assert!(changed);
+        assert_eq!(theme_include_state(&fixed), ThemeIncludeState::Ok);
+        assert!(fixed.find("gaps 12").unwrap() < fixed.find("sigv-theme.kdl").unwrap());
+
+        let after = r#"layout {
+    gaps 12
+}
+
+include optional=true "sigv-theme.kdl"
+"#;
+        assert_eq!(theme_include_state(after), ThemeIncludeState::Ok);
+        assert_eq!(ensure_theme_include(after), (after.to_string(), false));
+
+        let nested = r#"layout {
+    gaps 8
+    window-rule {
+        match app-id="my{app}"
+        default-column-width { proportion 0.5; }
+    }
+}
+include optional=true "sigv-theme.kdl"
+"#;
+        assert_eq!(theme_include_state(nested), ThemeIncludeState::Ok);
+
+        let duplicate = r#"include optional=true "sigv-theme.kdl"
+layout {
+    gaps 4
+}
+include optional=true "sigv-theme.kdl"
+"#;
+        assert_eq!(theme_include_state(duplicate), ThemeIncludeState::Duplicate);
+        let (fixed, changed) = ensure_theme_include(duplicate);
+        assert!(changed);
+        assert_eq!(fixed.matches("sigv-theme.kdl").count(), 1);
+        assert_eq!(theme_include_state(&fixed), ThemeIncludeState::Ok);
+    }
+
+    #[test]
+    fn night_light_defaults_and_clock_parsing() {
+        let cfg = SigvConfig::default();
+        assert!(!cfg.nightlight.enabled);
+        assert_eq!(cfg.nightlight.schedule, NightLightSchedule::Off);
+        assert_eq!(cfg.nightlight.temperature_kelvin(), 3500);
+        assert_eq!(parse_clock("21:05"), Some(21 * 60 + 5));
+        assert_eq!(parse_clock("7:5"), Some(7 * 60 + 5));
+        assert_eq!(parse_clock("24:00"), None);
+        assert_eq!(parse_clock("noon"), None);
+        assert_eq!(format_clock(21 * 60 + 5), "21:05");
+        assert_eq!(format_clock(1440), "00:00");
+    }
+
+    #[test]
+    fn night_light_tile_migrates_once_and_respects_removal() {
+        let dir = PathBuf::from(format!("/tmp/sigv-cfg-nightlight-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+        fs::write(
+            dir.join("controls.toml"),
+            r#"tiles = ["wifi:2", "bluetooth:2", "dnd:1", "theme:1", "material:1", "power_profile:1"]
+"#,
+        )
+        .expect("write controls");
+        let loaded = SigvConfig::load_from_dir(&dir).expect("load v2.0 controls");
+        assert_eq!(loaded.controls.tiles.last().map(String::as_str), Some("night_light:2"));
+        loaded.save_to_dir(&dir).expect("save migrated config");
+        let reloaded = SigvConfig::load_from_dir(&dir).expect("reload migrated config");
+        assert_eq!(
+            reloaded.controls.tiles.iter().filter(|t| t.starts_with("night_light")).count(),
+            1,
+            "migration must be idempotent"
+        );
+        // Once nightlight.toml exists it is the migration marker: a user who removes the tile
+        // from Settings must keep it removed on the next load.
+        fs::write(
+            dir.join("controls.toml"),
+            r#"tiles = ["wifi:2", "bluetooth:2", "dnd:1", "theme:1", "material:1", "power_profile:1"]
+"#,
+        )
+        .expect("rewrite controls");
+        let removed = SigvConfig::load_from_dir(&dir).expect("load user-removed grid");
+        assert!(
+            removed.controls.tiles.iter().all(|t| !t.starts_with("night_light")),
+            "user removal must not be re-migrated"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
