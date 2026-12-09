@@ -3126,7 +3126,7 @@ fn build_input_domain(app: &SettingsApp, v2: &V2Tokens) -> Element {
         ),
         hairline_row(
             "Apply Managed Input Block to Niri",
-            Some("Upserts `// >>> sigv-input >>>` in config.kdl and triggers live Niri reload."),
+            Some("Writes `sigv-input.kdl`, ensures its include in config.kdl, and reloads Niri."),
             false,
             action_chip("APPLY TO NIRI KDL", true, "input:apply_kdl".into(), v2),
             v2,

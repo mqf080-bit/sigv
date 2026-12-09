@@ -9,6 +9,7 @@ input {
     touchpad {
         tap
         natural-scroll
+        scroll-factor 0.4
     }
 }
 
@@ -76,10 +77,12 @@ binds {
     Mod+N       { spawn-sh "$HOME/.local/bin/sigv toggle inbox"; }
     Mod+M       { spawn-sh "$HOME/.local/bin/sigv toggle media"; }
 
-    // Hardware media / volume keys
-    XF86AudioRaiseVolume allow-when-locked=true { spawn-sh "wpctl set-volume @DEFAULT_AUDIO_SINK@ 5%+ && $HOME/.local/bin/sigv osd volume"; }
-    XF86AudioLowerVolume allow-when-locked=true { spawn-sh "wpctl set-volume @DEFAULT_AUDIO_SINK@ 5%- && $HOME/.local/bin/sigv osd volume"; }
-    XF86AudioMute        allow-when-locked=true { spawn-sh "wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle && $HOME/.local/bin/sigv osd volume"; }
+    // Hardware media / volume keys -> SIGV OSD
+    XF86AudioRaiseVolume allow-when-locked=true { spawn-sh "$HOME/.local/bin/sigv osd vol-up"; }
+    XF86AudioLowerVolume allow-when-locked=true { spawn-sh "$HOME/.local/bin/sigv osd vol-down"; }
+    XF86AudioMute        allow-when-locked=true { spawn-sh "$HOME/.local/bin/sigv osd vol-mute"; }
+    XF86MonBrightnessUp   allow-when-locked=true { spawn-sh "$HOME/.local/bin/sigv osd bri-up"; }
+    XF86MonBrightnessDown allow-when-locked=true { spawn-sh "$HOME/.local/bin/sigv osd bri-down"; }
 
     Mod+Q repeat=false { close-window; }
     Mod+O repeat=false { toggle-overview; }

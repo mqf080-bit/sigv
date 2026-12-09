@@ -581,6 +581,8 @@ Super-only mapping is now:
 | `Super+I` | SIGV Settings |
 | `Super+Shift+L` | SIGV Lock |
 | `Super+T` | kitty |
+| Volume keys | SIGV OSD (`sigv osd vol-up/down/mute`) |
+| Brightness keys | SIGV OSD (`sigv osd bri-up/down`), 1% floor |
 
 `Super+D` is intentionally freed. Do not add a second `Super+V`, `Super+.`, or `Super+D`
 bind; Niri rejects duplicate keybinds and the whole config fails to load.
@@ -598,6 +600,8 @@ Host (not in git):
   - `environment { QT_QPA_PLATFORMTHEME "kde"; QT_STYLE_OVERRIDE "Breeze" }`
   - SIGV binds with absolute `$HOME/.local/bin/...` paths
   - `spawn-at-startup ... sigv-idle` for dim/lock
+  - `spawn-at-startup ... polkit-kde-authentication-agent-1` (GNOME agent fallback)
+    so `pkexec`, Discover, and privileged KDE actions show an auth dialog
 - `~/.config/environment.d/60-sigv-qt.conf`
 - `~/.config/kitty/kitty.conf` (`background_opacity 0.72`, `background_blur 0`)
 - `~/.config/environment.d/90-dms.conf` (`TERMINAL=kitty`)
@@ -837,6 +841,23 @@ cargo clippy -p sigv-sys -p sigv-daemon --all-targets -> clean
     blank VT. SIGV logout now sends Niri's `Quit` action
     (`{"Quit":{"skip_confirmation":true}}`), so `niri-session` and `sddm-helper` exit
     successfully and SDDM restarts the greeter normally.
+13. **Do not bind brightness keys directly to `brightnessctl`.** `brightnessctl set
+    10%-` can reach 0% and black the panel. Use `sigv osd bri-up` / `bri-down`; the
+    daemon clamps every brightness path to `1..=100` and shows the OSD.
+14. **Do not let `sigv-settings` tests spawn the live `niri` binary.** The Displays scale
+    test used to call `niri msg output eDP-1 scale 1.5`, changing the live monitor even
+    though the KDL was written to a temp directory. `SettingsApp` now has an injectable
+    `niri_bin`; `cfg!(test)` defaults it to `/bin/false`, and the scale test sets it
+    explicitly. Run the settings suite and verify `niri msg outputs` stays at the expected
+    scale.
+15. **Niri allows only one `input {}` node per file.** Do not append a second managed
+    `input { ... }` block to `config.kdl`; Niri rejects it with
+    `duplicate node 'input', single node expected`. SIGV now writes the pointer/touchpad
+    overrides to `~/.config/niri/sigv-input.kdl` and ensures
+    `include optional=true "sigv-input.kdl"`. Included `input` nodes are merged by Niri.
+    `input:apply_kdl` also removes the legacy in-file `// >>> sigv-input >>>` block.
+    Niri's pointing-device subsections are non-merging, so `sigv-input.kdl` itself must
+    repeat `scroll-factor 0.4`; otherwise its `touchpad {}` overrides the user's value.
 
 ---
 
@@ -901,3 +922,22 @@ Verified behaviour:
 - `desktop-file-validate` passes with only the upstream multi-main-category hint.
 - `contrib/niri/PKGBUILD` is an optional `sigv-nirimod` package asset; it depends on the
   upstream `nirimod` package and does not vendor or rebuild it.
+
+---
+
+## 11. S4 live acceptance (2026-12-09)
+
+Accepted on the live main Niri session:
+
+- low idle resource use and smooth interaction (user-observed);
+- Night Light and battery/telemetry;
+- scale `1.2` with `1600x900` logical size;
+- trackpad `scroll-factor 0.4` frozen for S4;
+- OSD volume/brightness and the `1%` backlight floor;
+- Polkit authentication agent;
+- launcher new-window/JUMP behavior;
+- logout → SDDM and Niri startup without the hotkey prompt.
+
+`niri validate` passes for the host, default, VM, and dev KDL; `sigv doctor` reports
+**34 OK · 0 warning · 0 error · READY**. A formal `powertop`/`intel_gpu_top` capture was not
+stored; Zero-Idle acceptance is based on the user's live observation.

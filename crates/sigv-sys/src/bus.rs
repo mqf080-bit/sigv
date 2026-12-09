@@ -856,7 +856,7 @@ async fn handle_command(
             if !routes.policy.is_live(LiveDomain::Backlight) {
                 return (false, mask);
             }
-            let clamped = pct.clamp(5, 100);
+            let clamped = pct.clamp(1, 100);
             let mut applied = false;
             if let Some((dev, _, max_raw)) = crate::audio::find_backlight_device()
                 && let Some(sys_bus) = &routes.real_system

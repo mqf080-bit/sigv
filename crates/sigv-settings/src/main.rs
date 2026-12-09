@@ -343,10 +343,39 @@ mod tests {
         std::fs::write(niri.join("config.kdl"), "layout {}\n").expect("seed kdl");
         let now = Instant::now();
         let mut app = SettingsApp::load(root.join("sigv"), Some(DomainId::Displays), None);
+        // The scale action spawns `niri msg output ...`; keep tests off the live compositor.
+        app.niri_bin = PathBuf::from("/bin/false");
         assert!(!app.displays.is_empty(), "Displays fallback must exist");
         assert!(app.on_click(WidgetId::Custom("disp:scale:1.5".into()), now));
         let kdl = std::fs::read_to_string(niri.join("config.kdl")).expect("read kdl");
         assert!(kdl.contains("scale 1.5"), "KDL missing scale: {kdl}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn input_apply_keeps_single_input_node_and_uses_include() {
+        let root = temp_config_dir("input-include");
+        let niri = root.join("niri");
+        std::fs::create_dir_all(&niri).expect("niri dir");
+        std::fs::write(
+            niri.join("config.kdl"),
+            "input {\n    touchpad {\n        tap\n    }\n}\n",
+        )
+        .expect("seed kdl");
+        let now = Instant::now();
+        let mut app = SettingsApp::load(root.join("sigv"), Some(DomainId::Input), None);
+        app.niri_bin = PathBuf::from("/bin/false");
+        app.input_sys.live = true;
+        assert!(app.on_click(WidgetId::Custom("input:apply_kdl".into()), now));
+
+        let main = std::fs::read_to_string(niri.join("config.kdl")).expect("read kdl");
+        assert_eq!(main.matches("input {").count(), 1, "duplicate input node: {main}");
+        assert!(main.contains(sigv_config::niri_kdl::SIGV_INPUT_INCLUDE));
+        let included = std::fs::read_to_string(niri.join("sigv-input.kdl"))
+            .expect("read included input file");
+        assert!(included.contains("accel-profile \"flat\""));
+        assert!(included.contains("scroll-factor 0.4"));
+        assert!(included.contains("touchpad {"));
         let _ = std::fs::remove_dir_all(&root);
     }
 

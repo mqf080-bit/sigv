@@ -176,6 +176,16 @@ enum OsdAction {
     },
     /// Show display brightness OSD (`0..=100`).
     Bri { value: u32 },
+    /// Raise the default sink by 10% and show the volume OSD.
+    VolUp,
+    /// Lower the default sink by 10% and show the volume OSD.
+    VolDown,
+    /// Toggle default sink mute and show the volume OSD.
+    VolMute,
+    /// Raise backlight by 10% and show the brightness OSD.
+    BriUp,
+    /// Lower backlight by 10% (never below 1%) and show the brightness OSD.
+    BriDown,
 }
 
 #[derive(Debug, Subcommand)]
@@ -458,6 +468,31 @@ fn main() {
                 kind: "brightness".into(),
                 value: value.min(100),
                 muted: false,
+            },
+            OsdAction::VolUp => CliRequest::AdjustOsd {
+                kind: "volume".into(),
+                delta: 10,
+                mute_toggle: false,
+            },
+            OsdAction::VolDown => CliRequest::AdjustOsd {
+                kind: "volume".into(),
+                delta: -10,
+                mute_toggle: false,
+            },
+            OsdAction::VolMute => CliRequest::AdjustOsd {
+                kind: "volume".into(),
+                delta: 0,
+                mute_toggle: true,
+            },
+            OsdAction::BriUp => CliRequest::AdjustOsd {
+                kind: "brightness".into(),
+                delta: 10,
+                mute_toggle: false,
+            },
+            OsdAction::BriDown => CliRequest::AdjustOsd {
+                kind: "brightness".into(),
+                delta: -10,
+                mute_toggle: false,
             },
         },
         Command::Notify { action } => match action {

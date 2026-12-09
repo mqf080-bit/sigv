@@ -570,6 +570,12 @@ pub enum CliRequest {
         #[serde(default)]
         muted: bool,
     },
+    AdjustOsd {
+        kind: String,
+        delta: i32,
+        #[serde(default)]
+        mute_toggle: bool,
+    },
     NotifySend {
         #[serde(default)]
         app: String,

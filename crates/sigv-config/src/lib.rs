@@ -897,7 +897,7 @@ pub mod niri_kdl {
             ""
         };
         format!(
-            "input {{\n    mouse {{\n        accel-profile \"{prof}\"\n        accel-speed {speed:.2}\n    }}\n    touchpad {{\n{tap_line}{nat_line}        accel-profile \"{prof}\"\n        accel-speed {speed:.2}\n    }}\n}}\n"
+            "input {{\n    mouse {{\n        accel-profile \"{prof}\"\n        accel-speed {speed:.2}\n    }}\n    touchpad {{\n{tap_line}{nat_line}        scroll-factor 0.4\n        accel-profile \"{prof}\"\n        accel-speed {speed:.2}\n    }}\n}}\n"
         )
     }
 
@@ -930,6 +930,47 @@ pub mod niri_kdl {
         out
     }
 
+    /// Canonical SIGV input include line. Niri permits only one `input {}` node per
+    /// file, but merges included nodes, so SIGV-owned input overrides live in their own
+    /// file instead of being appended to the user's main config.
+    pub const SIGV_INPUT_INCLUDE: &str = "include optional=true \"sigv-input.kdl\"";
+
+    /// Remove a `// >>> <marker> >>> ... // <<< <marker> <<<` block.
+    pub fn remove_managed_block(src: &str, marker: &str) -> String {
+        let begin = format!("// >>> {marker} >>>");
+        let end = format!("// <<< {marker} <<<");
+        let Some(start) = src.find(&begin) else {
+            return src.to_string();
+        };
+        let Some(rel_end) = src[start..].find(&end) else {
+            return src.to_string();
+        };
+        let mut after = start + rel_end + end.len();
+        if src[after..].starts_with('\n') {
+            after += 1;
+        }
+        let mut out = String::with_capacity(src.len());
+        out.push_str(&src[..start]);
+        out.push_str(&src[after..]);
+        out
+    }
+
+    /// Ensure the main Niri config includes `sigv-input.kdl`, and migrate away from the
+    /// old invalid in-file `sigv-input` block.
+    pub fn ensure_input_include(src: &str) -> String {
+        let src = remove_managed_block(src, "sigv-input");
+        if src.lines().any(|line| line.trim() == SIGV_INPUT_INCLUDE) {
+            return src;
+        }
+        let mut out = src.trim_end().to_string();
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str(SIGV_INPUT_INCLUDE);
+        out.push('\n');
+        out
+    }
+
     /// Canonical SIGV theme include line (must be the last layout-affecting statement).
     pub const SIGV_THEME_INCLUDE: &str = "include optional=true \"sigv-theme.kdl\"";
 
@@ -942,7 +983,8 @@ pub mod niri_kdl {
     }
 
     /// Whether the generated theme include is present, unique, and after every top-level
-    /// user/GUI `layout {}` block. Managed `output`/`input` blocks may follow it.
+    /// user/GUI `layout {}` block. Managed `output` blocks may follow it; SIGV input
+    /// overrides are included from `sigv-input.kdl`.
     pub fn theme_include_state(src: &str) -> ThemeIncludeState {
         let includes = theme_include_ranges(src);
         if includes.is_empty() {
@@ -1470,6 +1512,7 @@ layout {
         );
         assert!(kdl1.contains("accel-profile \"flat\""));
         assert!(kdl1.contains("natural-scroll"));
+        assert!(kdl1.contains("scroll-factor 0.4"));
         let kdl2 = niri_kdl::upsert_managed_block(
             &kdl1,
             "sigv-input",
@@ -1478,5 +1521,20 @@ layout {
         assert!(kdl2.contains("accel-profile \"adaptive\""));
         assert!(!kdl2.contains("accel-profile \"flat\""));
         assert_eq!(kdl2.matches("// >>> sigv-input >>>").count(), 1);
+
+        // Input overrides must live in a separate included file: Niri rejects a second
+        // `input {}` node in the main config.
+        let legacy = format!(
+            "input {{\n    touchpad {{\n        tap\n    }}\n}}\n{}",
+            niri_kdl::upsert_managed_block(
+                "",
+                "sigv-input",
+                &niri_kdl::format_input_block("flat", 0.0, true, true)
+            )
+        );
+        let migrated = niri_kdl::ensure_input_include(&legacy);
+        assert!(!migrated.contains("// >>> sigv-input >>>"));
+        assert_eq!(migrated.matches("input {").count(), 1);
+        assert!(migrated.contains(niri_kdl::SIGV_INPUT_INCLUDE));
     }
 }

@@ -1050,7 +1050,7 @@ impl DaemonState {
                         self.control.mic_muted = mic_muted;
                     }
                     if let Some(bri) = sigv_sys::audio::read_backlight_pct() {
-                        self.control.brightness_pct = bri.min(100);
+                        self.control.brightness_pct = bri.clamp(1, 100);
                     }
                     self.sys_bus.send(SysCommand::RefreshNetwork);
                     self.sys_bus.send(SysCommand::RefreshBluetooth);
@@ -2367,7 +2367,7 @@ impl ShellApp for DaemonShellApp {
                     changed
                 }
                 WidgetId::ControlSlider(1) => {
-                    let pct = (fraction_x * 100.0).round().clamp(5.0, 100.0) as u32;
+                    let pct = (fraction_x * 100.0).round().clamp(1.0, 100.0) as u32;
                     if guard.control.brightness_pct != pct {
                         guard.control.brightness_pct = pct;
                         guard.sys_bus.send(SysCommand::SetBacklightPct(pct));
@@ -2450,7 +2450,7 @@ impl ShellApp for DaemonShellApp {
                     sigv_sys::audio::set_mic_volume_pct(next);
                     true
                 } else {
-                    let next = (guard.control.brightness_pct as i32 + step).clamp(5, 100) as u32;
+                    let next = (guard.control.brightness_pct as i32 + step).clamp(1, 100) as u32;
                     guard.control.brightness_pct = next;
                     guard.sys_bus.send(SysCommand::SetBacklightPct(next));
                     true
@@ -3043,18 +3043,80 @@ fn handle_cli_connection(mut stream: UnixStream, state: Arc<Mutex<DaemonState>>)
                     };
                     let motion = guard.motion_spec();
                     let dismiss_ms = guard.config.controls.osd_auto_dismiss_ms;
-                    match osd_kind {
-                        OsdKind::Volume => {
-                            guard.control.volume_pct = value.min(100);
-                            guard.control.muted = muted;
-                        }
+                    let osd_value = match osd_kind {
+                        OsdKind::Volume => value,
                         OsdKind::Brightness => {
-                            guard.control.brightness_pct = value.clamp(5, 100);
+                            let clamped = value.clamp(1, 100);
+                            guard.control.brightness_pct = clamped;
+                            clamped
                         }
+                    };
+                    if osd_kind == OsdKind::Volume {
+                        guard.control.volume_pct = value.min(100);
+                        guard.control.muted = muted;
                     }
-                    guard
-                        .osd
-                        .show(osd_kind, value, muted, dismiss_ms, motion, Instant::now());
+                    guard.osd.show(
+                        osd_kind,
+                        osd_value,
+                        muted,
+                        dismiss_ms,
+                        motion,
+                        Instant::now(),
+                    );
+                    guard.sync_mapped_flags();
+                    guard.notify_ui(WakeSignal::Redraw);
+                    CliResponse::Ok {
+                        message: format!("osd {:?} {}% (muted={})", osd_kind, osd_value, muted),
+                        metrics: Some(guard.metrics()),
+                        compositor: None,
+                    }
+                }
+                CliRequest::AdjustOsd {
+                    kind,
+                    delta,
+                    mute_toggle,
+                } => {
+                    let motion = guard.motion_spec();
+                    let dismiss_ms = guard.config.controls.osd_auto_dismiss_ms;
+                    let is_brightness = kind.eq_ignore_ascii_case("brightness")
+                        || kind.eq_ignore_ascii_case("bri");
+                    let (osd_kind, value, muted) = if is_brightness {
+                        let current = sigv_sys::audio::read_backlight_pct()
+                            .unwrap_or(guard.control.brightness_pct);
+                        let target = (i64::from(current) + i64::from(delta)).clamp(1, 100) as u32;
+                        guard.control.brightness_pct = target;
+                        guard.sys_bus.send(SysCommand::SetBacklightPct(target));
+                        (OsdKind::Brightness, target, false)
+                    } else {
+                        let (current, was_muted) = sigv_sys::audio::read_audio_volume().unwrap_or((
+                            guard.control.volume_pct,
+                            guard.control.muted,
+                        ));
+                        let (target, muted) = if mute_toggle {
+                            let muted = !was_muted;
+                            sigv_sys::audio::set_audio_muted(muted);
+                            (current, muted)
+                        } else {
+                            let target =
+                                (i64::from(current) + i64::from(delta)).clamp(0, 120) as u32;
+                            sigv_sys::audio::set_audio_volume_pct(target);
+                            if was_muted {
+                                sigv_sys::audio::set_audio_muted(false);
+                            }
+                            (target, false)
+                        };
+                        guard.control.volume_pct = target.min(100);
+                        guard.control.muted = muted;
+                        (OsdKind::Volume, target, muted)
+                    };
+                    guard.osd.show(
+                        osd_kind,
+                        value,
+                        muted,
+                        dismiss_ms,
+                        motion,
+                        Instant::now(),
+                    );
                     guard.sync_mapped_flags();
                     guard.notify_ui(WakeSignal::Redraw);
                     CliResponse::Ok {

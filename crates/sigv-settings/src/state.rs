@@ -258,6 +258,7 @@ enum AsyncBackendMsg {
 /// Complete live state powering the native Wayland `sigv-settings` v2 window.
 pub struct SettingsApp {
     pub config_dir: PathBuf,
+    pub(crate) niri_bin: PathBuf,
     pub config: SigvConfig,
     pub extraction: Option<ExtractionResult>,
     cached_extract_key: Option<(PathBuf, ChromaTuning)>,
@@ -348,6 +349,10 @@ pub struct SettingsApp {
 }
 
 impl SettingsApp {
+    fn niri_command(&self) -> Command {
+        Command::new(&self.niri_bin)
+    }
+
     pub fn load(config_dir: PathBuf, initial_domain: Option<DomainId>, initial_inspector: Option<InspectorMode>) -> Self {
         let now = Instant::now();
         let config = SigvConfig::load_from_dir(&config_dir).unwrap_or_default();
@@ -365,13 +370,20 @@ impl SettingsApp {
         let inspector_open = initial_inspector.is_some();
         let inspector_mode = initial_inspector.unwrap_or(InspectorMode::LiveStage);
         let domain = initial_domain.unwrap_or(DomainId::Appearance);
-        let brightness_pct = sigv_sys::audio::read_backlight_pct().unwrap_or(72);
+        let brightness_pct = sigv_sys::audio::read_backlight_pct()
+            .unwrap_or(72)
+            .clamp(1, 100);
         let weather_city_input = config.widgets.weather_city.clone();
         let weather_lat_input = format!("{:.4}", config.widgets.weather_lat);
         let weather_lon_input = format!("{:.4}", config.widgets.weather_lon);
 
         let mut app = Self {
             config_dir,
+            niri_bin: if cfg!(test) {
+                PathBuf::from("/bin/false")
+            } else {
+                PathBuf::from("niri")
+            },
             config,
             extraction,
             cached_extract_key,
@@ -1252,7 +1264,7 @@ impl SettingsApp {
         std::fs::write(&kdl_path, updated)
             .map_err(|err| format!("write {}: {err}", kdl_path.display()))?;
         if reload {
-            let _ = Command::new("niri")
+            let _ = self.niri_command()
                 .args(["msg", "action", "load-config-file"])
                 .status();
         }
@@ -1968,7 +1980,7 @@ impl SettingsApp {
         {
             d.mode = mode_str.clone();
             let name = d.name.clone();
-            let _ = Command::new("niri")
+            let _ = self.niri_command()
                 .args(["msg", "output", &name, "mode", &mode_str])
                 .spawn();
             self.status_banner = Some(format!("Requested Niri output {name} mode {mode_str}"));
@@ -1984,7 +1996,7 @@ impl SettingsApp {
             };
             d.scale = clamped;
             let name = d.name.clone();
-            let _ = Command::new("niri")
+            let _ = self.niri_command()
                 .args(["msg", "output", &name, "scale", &format!("{clamped}")])
                 .spawn();
             match self.save_display_kdl(false) {
@@ -2012,7 +2024,7 @@ impl SettingsApp {
             let next = (((d.scale + delta).clamp(0.75, 3.0) * 20.0).round()) / 20.0;
             d.scale = next;
             let name = d.name.clone();
-            let _ = Command::new("niri")
+            let _ = self.niri_command()
                 .args(["msg", "output", &name, "scale", &format!("{next:.2}")])
                 .spawn();
             match self.save_display_kdl(false) {
@@ -2036,7 +2048,7 @@ impl SettingsApp {
         {
             d.transform = xform.to_string();
             let name = d.name.clone();
-            let _ = Command::new("niri")
+            let _ = self.niri_command()
                 .args(["msg", "output", &name, "transform", xform])
                 .spawn();
             self.status_banner = Some(format!("Requested Niri output {name} transform {xform}"));
@@ -2048,7 +2060,7 @@ impl SettingsApp {
         {
             d.vrr_mode = vrr.to_string();
             let name = d.name.clone();
-            let mut cmd = Command::new("niri");
+            let mut cmd = self.niri_command();
             match vrr {
                 "on-demand" => {
                     cmd.args(["msg", "output", &name, "vrr", "on", "--on-demand"]);
@@ -2085,7 +2097,7 @@ impl SettingsApp {
             d.pos_x = nx;
             d.pos_y = ny;
             let name = d.name.clone();
-            let _ = Command::new("niri")
+            let _ = self.niri_command()
                 .args([
                     "msg",
                     "output",
@@ -2723,29 +2735,41 @@ impl SettingsApp {
                     self.status_tag = "ISOLATED MOCK";
                     return true;
                 }
-                let kdl_path = resolve_niri_kdl_path();
-                let existing = std::fs::read_to_string(&kdl_path).unwrap_or_default();
-                let updated = niri_kdl::upsert_managed_block(&existing, "sigv-input", &block);
-                if let Some(parent) = kdl_path.parent() {
+                let kdl_path = self.niri_kdl_path();
+                let input_path = kdl_path
+                    .parent()
+                    .unwrap_or_else(|| Path::new("."))
+                    .join("sigv-input.kdl");
+                if let Some(parent) = input_path.parent() {
                     let _ = std::fs::create_dir_all(parent);
                 }
-                match std::fs::write(&kdl_path, updated) {
-                    Ok(()) => {
-                        let _ = Command::new("niri")
-                            .args(["msg", "action", "load-config-file"])
-                            .status();
-                        self.niri_kdl_health = inspect_local_niri_kdl();
-                        self.status_banner = Some(format!(
-                            "Applied managed input block to {} & reloaded Niri",
-                            kdl_path.display()
-                        ));
-                        self.status_tag = "NIRI KDL";
-                    }
-                    Err(err) => {
-                        self.status_banner = Some(format!("Failed to write Niri KDL: {err}"));
-                        self.status_tag = "ERROR";
-                    }
+                if let Err(err) = std::fs::write(&input_path, &block) {
+                    self.status_banner =
+                        Some(format!("Failed to write {}: {err}", input_path.display()));
+                    self.status_tag = "ERROR";
+                    return true;
                 }
+                // Niri accepts only one `input {}` node per file, but merges included
+                // nodes. Keep SIGV-owned input overrides in their own included file.
+                let existing = std::fs::read_to_string(&kdl_path).unwrap_or_default();
+                let updated = niri_kdl::ensure_input_include(&existing);
+                if updated != existing
+                    && let Err(err) = std::fs::write(&kdl_path, updated)
+                {
+                    self.status_banner =
+                        Some(format!("Failed to write {}: {err}", kdl_path.display()));
+                    self.status_tag = "ERROR";
+                    return true;
+                }
+                let _ = self.niri_command()
+                    .args(["msg", "action", "load-config-file"])
+                    .status();
+                self.niri_kdl_health = inspect_local_niri_kdl();
+                self.status_banner = Some(format!(
+                    "Applied managed input to {} & reloaded Niri",
+                    input_path.display()
+                ));
+                self.status_tag = "NIRI KDL";
                 true
             }
             "input:fcitx:toggle" => {
@@ -3070,7 +3094,7 @@ impl XdgWindowApp for SettingsApp {
                 false
             }
             "fader:brightness" => {
-                let val = (5.0 + f * 95.0).round() as u32;
+                let val = (1.0 + f * 99.0).round() as u32;
                 if self.brightness_pct != val {
                     self.brightness_pct = val;
                     sigv_sys::audio::set_backlight_pct(val);
@@ -3877,20 +3901,6 @@ fn discover_displays() -> Vec<DisplayOutputInfo> {
             primary: false,
         },
     ]
-}
-
-fn resolve_niri_kdl_path() -> PathBuf {
-    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME")
-        && !xdg.is_empty()
-    {
-        return PathBuf::from(xdg).join("niri/config.kdl");
-    }
-    if let Ok(home) = std::env::var("HOME")
-        && !home.is_empty()
-    {
-        return PathBuf::from(home).join(".config/niri/config.kdl");
-    }
-    PathBuf::from("dev/niri-dev.kdl")
 }
 
 fn inspect_local_niri_kdl() -> niri_kdl::NiriKdlHealth {

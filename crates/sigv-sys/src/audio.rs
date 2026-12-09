@@ -93,7 +93,7 @@ fn audio_worker() -> &'static AudioWorker {
 }
 
 fn apply_backlight_sync(pct: u32) {
-    let clamped = pct.clamp(5, 100);
+    let clamped = pct.clamp(1, 100);
     if let Some((dev, _, max_raw)) = find_backlight_device() {
         let raw_val = ((f64::from(max_raw) * f64::from(clamped)) / 100.0)
             .round()
@@ -247,7 +247,7 @@ pub fn set_backlight_pct(pct: u32) {
     }
     let w = audio_worker();
     if let Ok(mut guard) = w.state.lock() {
-        guard.backlight_pct = Some(pct.clamp(5, 100));
+        guard.backlight_pct = Some(pct.clamp(1, 100));
         w.cv.notify_one();
     }
 }

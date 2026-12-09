@@ -301,7 +301,7 @@ impl Default for ControlController {
             muted,
             mic_pct: mic.min(100),
             mic_muted,
-            brightness_pct: bri.min(100),
+            brightness_pct: bri.clamp(1, 100),
             slider_scroll_accum: 0.0,
         }
     }
