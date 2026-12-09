@@ -232,18 +232,35 @@ echo "$XCURSOR_THEME / $XCURSOR_SIZE"
 gsettings get org.gnome.desktop.interface cursor-theme
 ```
 
-To change Niri's cursor, set it in `~/.config/niri/config.kdl`:
+To change Niri's cursor, use the top-level `cursor` block in
+`~/.config/niri/config.kdl`:
 
 ```kdl
-environment {
-    XCURSOR_THEME "Breeze"
-    XCURSOR_SIZE "24"
+cursor {
+    xcursor-theme "breeze_cursors"
+    xcursor-size 24
 }
 ```
 
-Then log out and back in. Reloading the KDL is not enough for an already-running
-cursor theme. `nwg-look` cannot update `XCURSOR_THEME`; mirror its cursor choice
-manually if you want the compositor and GTK apps to match.
+The theme name is the cursor directory name, not the GTK theme name. For example,
+`breeze_cursors`, `Breeze_Light`, or `Adwaita`; `Breeze` is the icon theme and may
+not contain the cursor you expect.
+
+Validate and reload:
+
+```bash
+niri validate -c ~/.config/niri/config.kdl
+niri msg action load-config-file
+```
+
+Niri applies the cursor block on config reload. If the compositor cursor still does
+not change, log out and back in; already-running client applications may also keep
+their old cursor until restarted. The `cursor` block also exports
+`XCURSOR_THEME`/`XCURSOR_SIZE` to processes spawned by Niri, so it is preferable to
+the `environment {}` block for cursor settings.
+
+`nwg-look` cannot update Niri's cursor block; mirror its choice manually if you want
+the compositor and GTK apps to match.
 
 ```bash
 command -v grim slurp swappy wl-paste cliphist
