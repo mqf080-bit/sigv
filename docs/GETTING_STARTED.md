@@ -4,7 +4,7 @@ SIGV is a Wayland desktop shell for **Niri 26.04** on **Arch Linux**. This guide
 the first install, the default shortcuts, where configuration lives, and the first
 things to check when something does not work.
 
-The current formal release is **v0.1.0**.
+The current formal release is **v0.1.1**.
 
 ## 1. Requirements
 
@@ -22,12 +22,12 @@ helpers, and session assets. **No Rust toolchain is required on the target.**
 Download the release bundle and run the installer as your desktop user, not root:
 
 ```bash
-curl -fLO https://github.com/mqf080-bit/sigv/releases/latest/download/sigv-0.1.0-x86_64.tar.gz
+curl -fLO https://github.com/mqf080-bit/sigv/releases/latest/download/sigv-0.1.1-x86_64.tar.gz
 curl -fLO https://github.com/mqf080-bit/sigv/releases/latest/download/sha256sums.txt
 sha256sum -c sha256sums.txt
 
-tar -xzf sigv-0.1.0-x86_64.tar.gz
-cd sigv-0.1.0-x86_64
+tar -xzf sigv-0.1.1-x86_64.tar.gz
+cd sigv-0.1.1-x86_64
 
 ./install.sh --with-session --yes
 ```
@@ -45,7 +45,7 @@ Optional NiriMod 0.5.0 (pinned upstream commit, user-local GTK4/uv install):
 NiriMod is not in the official Arch repositories; this mode needs network access and
 installs into `~/.local/share/nirimod`.
 
-See [`contrib/install/README.md`](../contrib/install/README.md) for the VM bootstrap,
+See [installer documentation](https://github.com/mqf080-bit/sigv/blob/main/contrib/install/README.md) for the VM bootstrap,
 KDE-present handling, `--sync-binds`, and uninstall policy.
 
 ## 3. First login
@@ -56,10 +56,10 @@ Choose **Niri** in SDDM. SIGV starts automatically from the Niri config:
 - `sigv-idle` — dim and auto-lock policy.
 - Polkit authentication agent.
 - Clipboard history watcher.
-- `fcitx5` — input method framework. The existing v0.1.0 installer does not start
-  it automatically; see [INPUT_METHOD.md](INPUT_METHOD.md). Once its
-  `spawn-at-startup` line is in the Niri config, the input method survives reboots
-  and does not depend on `.bashrc`/`.profile`.
+- `fcitx5` — input method framework. The v0.1.1 installer installs the Rime engine
+  and starts Fcitx5; on v0.1.0 follow [INPUT_METHOD.md](INPUT_METHOD.md) manually.
+  Once the `spawn-at-startup` line is in the Niri config, the input method survives
+  reboots and does not depend on `.bashrc`/`.profile`.
 
 The first login may show the **Important Hotkeys** overlay; SIGV disables it by default.
 `Super+T` opens kitty, which starts **fish** with the starship prompt. The login shell

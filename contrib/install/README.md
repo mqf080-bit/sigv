@@ -25,7 +25,7 @@ portals, PipeWire, `swayidle`, clipboard/OSD tools, a terminal, and
 not changed**; `$SHELL` stays `/bin/bash`. It also installs Fcitx5 with the Rime
 engine and starts Fcitx5 in the Niri session. Rime schema data (for example
 雾凇拼音) is user-installed; see
-[`docs/INPUT_METHOD.md`](../../docs/INPUT_METHOD.md). It enables SDDM only when no
+[INPUT_METHOD.md](https://github.com/mqf080-bit/sigv/blob/main/docs/INPUT_METHOD.md). It enables SDDM only when no
 other display manager exists, then sets `graphical.target`. Reboot and choose Niri
 at SDDM.
 

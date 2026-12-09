@@ -71,7 +71,13 @@ tar -C "$REPO_ROOT/helpers" \
     -cf - . | tar -C "$OUT/share/sigv/helpers" -xf -
 
 cp -a "$REPO_ROOT/contrib/." "$OUT/share/sigv/contrib/"
-cp -a "$REPO_ROOT/docs/S3_5.md" "$REPO_ROOT/docs/S4.md" "$REPO_ROOT/docs/SESSION_INTEGRATION.md" "$OUT/share/sigv/docs/"
+cp -a "$REPO_ROOT/docs/S3_5.md" "$REPO_ROOT/docs/S4.md" "$REPO_ROOT/docs/SESSION_INTEGRATION.md" \
+    "$REPO_ROOT/docs/GETTING_STARTED.md" "$REPO_ROOT/docs/KEYBINDINGS.md" \
+    "$REPO_ROOT/docs/INPUT_METHOD.md" "$OUT/share/sigv/docs/"
+mkdir -p "$OUT/docs/images"
+cp -a "$REPO_ROOT/docs/GETTING_STARTED.md" "$REPO_ROOT/docs/KEYBINDINGS.md" \
+    "$REPO_ROOT/docs/INPUT_METHOD.md" "$OUT/docs/"
+cp -a "$REPO_ROOT/docs/images/sigv-desktop.png" "$OUT/docs/images/"
 cp -a "$REPO_ROOT/README.md" "$OUT/README.md"
 cp -a "$REPO_ROOT/CHANGELOG.md" "$OUT/CHANGELOG.md"
 cp -a "$REPO_ROOT/LICENSE" "$OUT/LICENSE"

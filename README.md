@@ -3,9 +3,9 @@
 > **Signal · Vector · Velocity** — A high-efficiency Wayland desktop shell for **Niri**, built in **Rust** with event-driven **Python** helpers.  
 > *前卫 · 硬朗 · 干净利落 · 简约风格背后的堆料主义 — Built in Rust, codenamed SIGV, never segfaults.*
 
-![SIGV desktop on Niri 26.04](docs/images/sigv-v0.1.0.png)
+![SIGV desktop on Niri 26.04](docs/images/sigv-desktop.png)
 
-*SIGV 0.1.0: clock, agenda, workspace bar, and the Niri overview backdrop.*
+*SIGV: clock, agenda, workspace bar, and the Niri overview backdrop.*
 
 ## Install
 
@@ -13,12 +13,12 @@ Download the latest release bundle from
 [GitHub Releases](https://github.com/mqf080-bit/sigv/releases/latest):
 
 ```bash
-curl -fLO https://github.com/mqf080-bit/sigv/releases/latest/download/sigv-0.1.0-x86_64.tar.gz
+curl -fLO https://github.com/mqf080-bit/sigv/releases/latest/download/sigv-0.1.1-x86_64.tar.gz
 curl -fLO https://github.com/mqf080-bit/sigv/releases/latest/download/sha256sums.txt
 sha256sum -c sha256sums.txt
 
-tar -xzf sigv-0.1.0-x86_64.tar.gz
-cd sigv-0.1.0-x86_64
+tar -xzf sigv-0.1.1-x86_64.tar.gz
+cd sigv-0.1.1-x86_64
 
 ./install.sh --with-session --yes   # fresh Arch/Niri session
 # ./install.sh --with-session --with-nirimod --yes  # optional NiriMod 0.5.0
@@ -31,9 +31,9 @@ After the first install, use the same release layout for updates and removal:
 ./uninstall.sh
 ```
 
-See [`contrib/install/README.md`](contrib/install/README.md) for the VM bootstrap,
+See [installer documentation](https://github.com/mqf080-bit/sigv/blob/main/contrib/install/README.md) for the VM bootstrap,
 KDE-present handling, `--sync-binds`, NiriMod, and uninstall policy.
-See [`CHANGELOG.md`](CHANGELOG.md) for the 0.1.0 release notes.
+See [`CHANGELOG.md`](CHANGELOG.md) for the release notes.
 
 ## Documentation
 
@@ -42,13 +42,14 @@ See [`CHANGELOG.md`](CHANGELOG.md) for the 0.1.0 release notes.
 - [`docs/KEYBINDINGS.md`](docs/KEYBINDINGS.md) — complete default Niri/SIGV keymap.
 - [`docs/INPUT_METHOD.md`](docs/INPUT_METHOD.md) — Fcitx5 + Rime + 雾凇拼音 setup.
 - [`docs/S4.md`](docs/S4.md) — S4 packaging, installer, and live acceptance record.
-- [`contrib/install/README.md`](contrib/install/README.md) — installer, update,
+- [installer documentation](https://github.com/mqf080-bit/sigv/blob/main/contrib/install/README.md) — installer, update,
   uninstall, VM bootstrap, and NiriMod.
 
-## Current Release: `v0.1.0`
+## Current Release: `v0.1.1`
 
-`v0.1.0` is the first formal Arch Linux + Niri release. The `design-v1.0` visual,
-motion, and surface baseline remains locked:
+`v0.1.1` is the current Arch Linux + Niri patch release; `v0.1.0` was the first
+formal release. The `design-v1.0` visual, motion, and surface baseline remains
+locked:
 
 - **Design Constitution (`design/`)**
   - [`design/LANGUAGE.md`](design/LANGUAGE.md) — Locked v1.0 visual grammar (`0px` absolute right angles, `2px` signal blade, `■` registration marks, `1px` polarity-matched `--outline`, OKLCH 6-color dynamic wallpaper chroma, `SIGV Expo` `200ms/155ms` zero-overshoot motion tokens, Zero-Idle iGPU laws)
