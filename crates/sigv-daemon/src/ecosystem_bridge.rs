@@ -99,21 +99,12 @@ pub fn sync_ecosystem_themes(config: &SigvConfig, config_dir: &Path, tokens: &Po
 /// portal values consumed by Flatpak Firefox/Zen. `SIGV_ISOLATED` never touches host
 /// `gsettings`; the sandbox only receives the CSS files.
 fn sync_gtk_theme(xdg_root: &Path, v2: &V2Tokens) {
-    let css = render_gtk_colors_css(v2);
     for dir_name in ["gtk-3.0", "gtk-4.0"] {
         let dir = xdg_root.join(dir_name);
         let _ = fs::create_dir_all(&dir);
+        let css = render_gtk_colors_css(v2, dir_name == "gtk-4.0");
         let _ = write_if_changed(&dir.join("sigv-colors.css"), &css);
-
-        let gtk_css = dir.join("gtk.css");
-        let mut existing = fs::read_to_string(&gtk_css).unwrap_or_default();
-        if !existing.contains("sigv-colors.css") {
-            if !existing.is_empty() && !existing.ends_with('\n') {
-                existing.push('\n');
-            }
-            existing.push_str("@import 'sigv-colors.css';\n");
-            let _ = write_if_changed(&gtk_css, &existing);
-        }
+        ensure_gtk_css_import(&dir.join("gtk.css"));
     }
 
     if std::env::var_os("SIGV_ISOLATED").is_none() {
@@ -124,6 +115,46 @@ fn sync_gtk_theme(xdg_root: &Path, v2: &V2Tokens) {
         set_gsetting("accent-color", gnome_accent_for(v2.sig_vivid));
         set_gsetting("gtk-theme", if v2.dark { "adw-gtk3-dark" } else { "adw-gtk3" });
     }
+}
+
+/// GTK4/libadwaita themes use CSS custom properties (`--accent-bg-color`) rather than
+/// only GTK3's `@define-color`. nwg-look may also replace the user `gtk.css` with a
+/// symlink to the selected theme, which would otherwise drop SIGV's import.
+fn ensure_gtk_css_import(gtk_css: &Path) {
+    let existing = fs::read_to_string(gtk_css).unwrap_or_default();
+    if existing.contains("sigv-colors.css") {
+        return;
+    }
+    let is_symlink = fs::symlink_metadata(gtk_css)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false);
+    let content = if is_symlink {
+        match fs::read_link(gtk_css) {
+            Ok(target) => {
+                let abs = if target.is_absolute() {
+                    target
+                } else {
+                    gtk_css
+                        .parent()
+                        .unwrap_or_else(|| Path::new("."))
+                        .join(target)
+                };
+                format!(
+                    "@import url(\"file://{}\");\n@import 'sigv-colors.css';\n",
+                    abs.display()
+                )
+            }
+            Err(_) => "@import 'sigv-colors.css';\n".to_string(),
+        }
+    } else {
+        let mut text = existing;
+        if !text.is_empty() && !text.ends_with('\n') {
+            text.push('\n');
+        }
+        text.push_str("@import 'sigv-colors.css';\n");
+        text
+    };
+    let _ = write_if_changed(gtk_css, &content);
 }
 
 fn set_gsetting(key: &str, value: &str) {
@@ -163,7 +194,7 @@ fn gnome_accent_for(c: Rgba8) -> &'static str {
 /// GTK3/GTK4 color definitions derived from SIGV's V2 tokens. The generated file is
 /// appended after the distro/theming `colors.css`, so SIGV wins without replacing the
 /// theme's structural CSS.
-fn render_gtk_colors_css(v2: &V2Tokens) -> String {
+fn render_gtk_colors_css(v2: &V2Tokens, gtk4: bool) -> String {
     let bg = rgba_hex(v2.surface_base_solid);
     let elev = rgba_hex(v2.surface_elevated_solid);
     let fg = rgba_hex(v2.text_primary);
@@ -173,6 +204,13 @@ fn render_gtk_colors_css(v2: &V2Tokens) -> String {
     let on_vivid = rgba_hex(v2.on_vivid);
     let hair = rgba_hex(v2.border_hairline);
     let outline = rgba_hex(v2.outline);
+    let gtk4_vars = if gtk4 {
+        format!(
+            "\n:root {{\n  --accent-blue: {vivid};\n  --accent-bg-color: {vivid};\n  --accent-fg-color: {on_vivid};\n  --accent-color: {vivid};\n}}\n"
+        )
+    } else {
+        String::new()
+    };
 
     format!(
         concat!(
@@ -229,6 +267,7 @@ fn render_gtk_colors_css(v2: &V2Tokens) -> String {
             "@define-color link_visited_color {muted};\n",
             "@define-color theme_text_secondary {fg_sec};\n",
             "@define-color theme_text_muted {muted};\n",
+            "{gtk4_vars}",
         ),
         bg = bg,
         elev = elev,
@@ -239,6 +278,7 @@ fn render_gtk_colors_css(v2: &V2Tokens) -> String {
         on_vivid = on_vivid,
         hair = hair,
         outline = outline,
+        gtk4_vars = gtk4_vars,
     )
 }
 
@@ -717,11 +757,47 @@ mod tests {
             assert!(!kdeglobals.contains("61,174,233"));
         }
 
-        let gtk = render_gtk_colors_css(&v2);
-        assert!(gtk.contains("@define-color theme_selected_bg_color"));
-        assert!(gtk.contains(&rgba_hex(v2.sig_vivid)));
-        assert!(gtk.contains("@define-color accent_bg_color"));
+        let gtk3 = render_gtk_colors_css(&v2, false);
+        assert!(gtk3.contains("@define-color theme_selected_bg_color"));
+        assert!(gtk3.contains(&rgba_hex(v2.sig_vivid)));
+        assert!(gtk3.contains("@define-color accent_bg_color"));
+        assert!(!gtk3.contains("--accent-bg-color"));
+
+        let gtk4 = render_gtk_colors_css(&v2, true);
+        assert!(gtk4.contains(&format!(
+            "--accent-bg-color: {};",
+            rgba_hex(v2.sig_vivid)
+        )));
+        assert!(gtk4.contains(&format!("--accent-color: {};", rgba_hex(v2.sig_vivid))));
         assert_eq!(gnome_accent_for(Rgba8::rgb(86, 151, 255)), "blue");
         assert_eq!(gnome_accent_for(Rgba8::rgb(33, 144, 164)), "teal");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn gtk4_theme_symlink_is_replaced_with_an_import_wrapper() {
+        use std::os::unix::fs::symlink;
+
+        let root = std::env::temp_dir().join(format!(
+            "sigv-gtk-css-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let theme = root.join("theme.css");
+        fs::write(&theme, "@import url('libadwaita.css');\n").unwrap();
+        let gtk_css = root.join("gtk.css");
+        symlink(&theme, &gtk_css).unwrap();
+
+        ensure_gtk_css_import(&gtk_css);
+
+        let text = fs::read_to_string(&gtk_css).unwrap();
+        assert!(text.contains("@import url(\"file://"));
+        assert!(text.contains("@import 'sigv-colors.css';"));
+        assert!(!fs::symlink_metadata(&gtk_css).unwrap().file_type().is_symlink());
+        let _ = fs::remove_dir_all(&root);
     }
 }

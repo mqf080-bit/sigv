@@ -190,6 +190,32 @@ If an include is missing, re-run the installer or `sigv doctor --fix`.
 See [INPUT_METHOD.md](INPUT_METHOD.md). The common causes are Fcitx5 not started in
 the Niri session, Rime not deployed, or Rime having no schema enabled.
 
+### GTK applications do not follow the SIGV accent
+
+SIGV writes two different GTK interfaces:
+
+- GTK3: `@define-color accent_bg_color` / `accent_color`
+- GTK4/libadwaita: `--accent-bg-color` / `--accent-color` custom properties
+
+The GTK4 user stylesheet is normally a symlink to the selected theme. If a tool
+such as `nwg-look` replaces it, SIGV wraps the theme with an import instead of
+copying it. Trigger a theme sync to restore the wrapper:
+
+```bash
+sigv theme polarity toggle
+cat ~/.config/gtk-4.0/gtk.css
+```
+
+Expected content includes:
+
+```css
+@import url("file:///usr/share/themes/<theme>/gtk-4.0/gtk.css");
+@import 'sigv-colors.css';
+```
+
+The exact SIGV accent is in `sigv-colors.css`; the GNOME portal/Flatpak accent is
+still limited to the nine built-in GNOME accent enums.
+
 ### Screenshot or clipboard shortcuts do nothing
 
 ```bash

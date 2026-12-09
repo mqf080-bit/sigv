@@ -830,6 +830,11 @@ cargo clippy -p sigv-sys -p sigv-daemon --all-targets -> clean
    GTK ownership assumes that page is not used.
 10. **GNOME accent is an enum, not a hex color.** SIGV's exact vivid color lives in
     `sigv-colors.css`; the portal gets the nearest enum (currently `blue` for `#5697ff`).
+    GTK3 consumes `@define-color accent_bg_color`; GTK4/libadwaita consumes the
+    `--accent-bg-color` / `--accent-color` custom properties. If `~/.config/gtk-4.0/gtk.css`
+    is a symlink to the selected theme, SIGV replaces it with a wrapper that imports the
+    theme and then `sigv-colors.css`; a later theme apply can recreate the symlink, so
+    trigger a SIGV theme sync after changing themes with an external tool.
 
 11. **`SlotPool` canvases are 64-byte aligned.** Do not copy an RGB image into the full
     canvas: at fractional scales the canvas can be a few bytes longer than the image
