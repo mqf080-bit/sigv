@@ -2905,7 +2905,7 @@ impl SettingsApp {
                 }
                 true
             }
-            "power:suspend:600" | "power:suspend:900" | "power:suspend:1800" | "power:suspend:0" => {
+            "power:suspend:30" | "power:suspend:60" | "power:suspend:180" | "power:suspend:0" => {
                 if let Ok(sec) = action.trim_start_matches("power:suspend:").parse::<u32>() {
                     self.config.power.idle_suspend_secs = sec;
                     self.persist_and_refresh("Updated power.toml suspend timeout");

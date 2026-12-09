@@ -422,6 +422,10 @@ fn classify_signal_mask(msg: &zbus::Message) -> RefreshMask {
 
     match member {
         "Seeked" => mask.media = true,
+        // logind emits this immediately before suspend and again after resume.
+        // Re-read every system domain on resume so stale UPower/lid/network state
+        // cannot survive a suspend-resume cycle.
+        "PrepareForSleep" => mask = RefreshMask::ALL,
         "StatusNotifierItemRegistered"
         | "StatusNotifierItemUnregistered"
         | "NewIcon"
@@ -496,6 +500,11 @@ async fn subscribe_system_signals(conn: &Connection) {
             "net.hadess.PowerProfiles",
             "org.freedesktop.DBus.Properties",
             "PropertiesChanged",
+        ),
+        (
+            "org.freedesktop.login1",
+            "org.freedesktop.login1.Manager",
+            "PrepareForSleep",
         ),
     ] {
         let _ = add_sender_signal_match(conn, sender, iface, member).await;
@@ -1545,6 +1554,21 @@ async fn read_network_manager(hw_bus: &Connection) -> Option<NetworkSnapshot> {
         None
     };
 
+    let connectivity = get_prop(hw_bus, dest, path, iface, "Connectivity")
+        .await
+        .and_then(|v| u32::try_from(v).ok())
+        .unwrap_or(4);
+    let portal = connectivity == 2;
+    let portal_uri = if portal {
+        get_prop(hw_bus, dest, path, iface, "ConnectivityCheckUri")
+            .await
+            .and_then(|v| String::try_from(v).ok())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    } else {
+        None
+    };
+
     let connected = state >= 50;
     // Never show a stale Wi-Fi SSID when the wireless radio is disabled.
     let label = if !wifi_enabled {
@@ -1568,6 +1592,8 @@ async fn read_network_manager(hw_bus: &Connection) -> Option<NetworkSnapshot> {
         connected: connected && (wifi_enabled || primary_type.contains("ethernet")),
         primary_type,
         label,
+        portal,
+        portal_uri,
     })
 }
 

@@ -15,13 +15,19 @@
 set -euo pipefail
 
 REPO_SLUG="${SIGV_REPO_SLUG:-mqf080-bit/sigv}"
+NIRIMOD_REPO="${SIGV_NIRIMOD_REPO:-https://github.com/srinivasr/nirimod}"
+# NiriMod 0.5.0 (2026-12-08). Keep the installer pinned; upstream main can move.
+NIRIMOD_COMMIT="${SIGV_NIRIMOD_COMMIT:-cacb543eabeb09f5a43a48cc764001294e3903b6}"
 PREFIX="${PREFIX:-$HOME/.local}"
 WITH_SESSION=0
+WITH_NIRIMOD=0
 NO_DEPS=0
 ASSUME_YES=0
 DRY_RUN=0
 IS_UPDATE=0
 RESTART=0
+FRESH_SESSION=0
+SYNC_BINDS=0
 BUNDLE_DIR=""
 RELEASE_URL=""
 EXPECTED_SHA256=""
@@ -32,13 +38,19 @@ Usage: install.sh [OPTIONS]
 
 Options:
   --with-session       Install Niri/SDDM + Dolphin/Polkit/Breeze/fonts/portals and
-                       write the default user session configuration.
+                       write the default user session configuration (fish + starship).
+  --with-nirimod       Also install NiriMod 0.5.0 user-local (GTK4/uv, pinned upstream
+                       commit) plus the SIGV staging wrapper and desktop entry.
   --no-deps            Do not invoke pacman; install only SIGV files.
   --bundle PATH        Extracted release directory or .tar.gz.
   --release-url URL    Release tarball to download (default: latest GitHub release).
   --sha256 HEX         Expected tarball SHA-256.
   --prefix PATH        User prefix (default: ~/.local).
   --update             Update SIGV files; keep existing configuration.
+  --fresh-session-config
+                       Back up and replace an existing Niri config with the SIGV default.
+  --sync-binds         Replace only the existing Niri `binds {}` block with the full
+                       SIGV/host-reference keymap; keep outputs, input, layout, and rules.
   --restart            Restart sigv-daemon after an update when it is running.
   --yes                Pass --noconfirm to pacman.
   --dry-run            Print the plan without changing anything.
@@ -53,6 +65,7 @@ die()  { printf '[install] ERROR: %s\n' "$*" >&2; exit 1; }
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --with-session) WITH_SESSION=1 ;;
+        --with-nirimod) WITH_NIRIMOD=1 ;;
         --no-deps) NO_DEPS=1 ;;
         --bundle) BUNDLE_DIR="${2:?--bundle needs a path}"; shift ;;
         --bundle=*) BUNDLE_DIR="${1#--bundle=}" ;;
@@ -63,6 +76,8 @@ while [[ $# -gt 0 ]]; do
         --prefix) PREFIX="${2:?--prefix needs a path}"; shift ;;
         --prefix=*) PREFIX="${1#--prefix=}" ;;
         --update) IS_UPDATE=1 ;;
+        --fresh-session-config) FRESH_SESSION=1 ;;
+        --sync-binds) SYNC_BINDS=1 ;;
         --restart) RESTART=1 ;;
         --yes) ASSUME_YES=1 ;;
         --dry-run) DRY_RUN=1 ;;
@@ -294,13 +309,29 @@ PACKAGES=(
     swappy
     hyprpicker
     rofimoji
+    playerctl
     fcitx5
     fcitx5-chinese-addons
     fcitx5-configtool
     kitty
+    fish
+    starship
+    firefox
     python
     curl
     tar
+)
+
+# Optional NiriMod runtime. NiriMod is not in the official repos; the installer
+# clones the pinned upstream commit and creates a user-local uv environment.
+NIRIMOD_PACKAGES=(
+    niri
+    gtk4
+    libadwaita
+    python-gobject
+    python-cairo
+    uv
+    git
 )
 
 detect_kde() {
@@ -324,19 +355,28 @@ detect_dm() {
 }
 
 package_install() {
-    [[ "$WITH_SESSION" -eq 1 && "$NO_DEPS" -eq 0 ]] || return 0
+    [[ "$NO_DEPS" -eq 0 ]] || return 0
+    local packages=()
+    if [[ "$WITH_SESSION" -eq 1 ]]; then
+        packages+=("${PACKAGES[@]}")
+        # plasma-integration and xdg-desktop-portal-kde pull plasma-workspace on a
+        # non-KDE host. Reuse them only when KDE is already present.
+        if detect_kde; then
+            packages+=(xdg-desktop-portal-kde plasma-integration)
+        fi
+    fi
+    if [[ "$WITH_NIRIMOD" -eq 1 ]]; then
+        packages+=("${NIRIMOD_PACKAGES[@]}")
+    fi
+    [[ "${#packages[@]}" -gt 0 ]] || return 0
+    # niri appears in both lists when --with-session and --with-nirimod are combined.
+    mapfile -t packages < <(printf '%s\n' "${packages[@]}" | awk '!seen[$0]++')
     need_cmd pacman
     pacman -Qq | sort > "$PACMAN_BEFORE"
 
-    log "installing session dependencies with pacman --needed"
+    log "installing dependencies with pacman --needed"
     local args=(-S --needed)
     [[ "$ASSUME_YES" -eq 1 ]] && args+=(--noconfirm)
-    local packages=("${PACKAGES[@]}")
-    # plasma-integration and xdg-desktop-portal-kde pull plasma-workspace on a
-    # non-KDE host. Reuse them only when KDE is already present.
-    if detect_kde; then
-        packages+=(xdg-desktop-portal-kde plasma-integration)
-    fi
     run_root pacman "${args[@]}" "${packages[@]}"
 
     local after="$TMP_DIR/pacman.after"
@@ -371,6 +411,60 @@ install_payload() {
     record_dir "$data_dir/helpers"
     record_dir "$data_dir/contrib"
     record_dir "$data_dir/docs"
+}
+
+install_nirimod() {
+    [[ "$WITH_NIRIMOD" -eq 1 ]] || return 0
+    need_cmd git
+    need_cmd uv
+
+    local data_home="${XDG_DATA_HOME:-$HOME/.local/share}"
+    local src="$data_home/nirimod"
+    local bin_dir="$PREFIX/bin"
+    log "installing NiriMod 0.5.0 from pinned upstream commit (user-local)"
+    log "source: $src"
+
+    if [[ -e "$src" && ! -d "$src/.git" ]]; then
+        die "refusing to replace non-git NiriMod path: $src"
+    fi
+    if [[ ! -d "$src/.git" ]]; then
+        mkdir -p "$src"
+        git -C "$src" init -q
+        git -C "$src" remote add origin "$NIRIMOD_REPO"
+    else
+        git -C "$src" remote set-url origin "$NIRIMOD_REPO"
+    fi
+    if ! git -C "$src" cat-file -e "$NIRIMOD_COMMIT^{commit}" 2>/dev/null; then
+        log "fetching NiriMod commit $NIRIMOD_COMMIT"
+        git -C "$src" fetch --depth 1 origin "$NIRIMOD_COMMIT" \
+            || die "cannot fetch NiriMod commit $NIRIMOD_COMMIT (network required)"
+    fi
+    git -C "$src" reset --hard --quiet "$NIRIMOD_COMMIT"
+
+    log "creating NiriMod uv environment (system GTK/PyGObject)"
+    rm -rf "$src/.venv"
+    (cd "$src" && uv venv --system-site-packages --python python3 && uv sync --no-dev) \
+        || die "NiriMod uv environment failed; check gtk4/libadwaita/python-gobject"
+    (cd "$src" && uv run python3 -c 'import gi' >/dev/null 2>&1) \
+        || die "NiriMod cannot import PyGObject (install python-gobject and retry)"
+
+    mkdir -p "$bin_dir"
+    cat > "$bin_dir/nirimod" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+INSTALL_DIR="$src"
+export PYTHONPATH="\$INSTALL_DIR"
+cd "\$INSTALL_DIR"
+exec uv run python3 -m nirimod "\$@"
+EOF
+    chmod 755 "$bin_dir/nirimod"
+
+    PATH="$bin_dir:$PATH" PREFIX="$PREFIX" \
+        "$BUNDLE_DIR/share/sigv/contrib/niri/install-nirimod.sh" \
+        || die "NiriMod SIGV wrapper installation failed"
+    record_file "$bin_dir/sigv-nirimod"
+    record_file "$PREFIX/share/applications/io.github.nirimod.SIGV.desktop"
+    log "NiriMod installed: NiriMod (SIGV) in the launcher"
 }
 
 write_input_kdl() {
@@ -432,12 +526,175 @@ widgetStyle=Breeze
 EOF
 }
 
+write_fish_config() {
+    local dir="$CONFIG_HOME/fish"
+    local path="$dir/config.fish"
+    if [[ -f "$path" ]]; then
+        log "existing fish config kept: $path"
+        return 0
+    fi
+    mkdir -p "$dir"
+    cat > "$path" <<'EOF'
+# SIGV: fish + starship for kitty; the login shell is intentionally unchanged.
+if status is-interactive
+    set fish_greeting
+    if command -q starship
+        starship init fish | source
+    end
+end
+EOF
+    record_file "$path"
+    log "wrote fish config: $path (starship enabled)"
+}
+
+ensure_kitty_shell() {
+    local dir="$CONFIG_HOME/kitty"
+    local path="$dir/kitty.conf"
+    if [[ ! -f "$path" ]]; then
+        mkdir -p "$dir"
+        cat > "$path" <<'EOF'
+# SIGV default kitty profile (fish for interactive terminals).
+font_family JetBrains Mono Nerd Font
+font_size 11.0
+shell fish
+background_opacity 0.72
+background_blur 0
+EOF
+        record_file "$path"
+        log "wrote kitty config: $path (shell fish)"
+        return 0
+    fi
+    if grep -Eq '^[[:space:]]*shell([[:space:]]|$)' "$path"; then
+        log "existing kitty shell kept: $path"
+        return 0
+    fi
+    local before backup
+    before="$(sha256sum "$path" | awk '{print $1}')"
+    backup_file "$path"
+    backup="$BACKUP_DIR/${path#/}"
+    printf '\n# SIGV: kitty uses fish; the login shell is unchanged.\nshell fish\n' >> "$path"
+    record_modified_path "$path" "$backup" "$before"
+    log "added 'shell fish' to existing kitty config: $path"
+}
+
+extract_binds_block() {
+    local src="$1" dst="$2"
+    awk '
+        function brace_delta(s,   t, o, c) {
+            t = s
+            gsub(/"[^"]*"/, "", t)
+            o = gsub(/\{/, "{", t)
+            c = gsub(/\}/, "}", t)
+            return o - c
+        }
+        BEGIN { inside = 0; depth = 0 }
+        {
+            line = $0
+            code = line
+            sub(/\/\/.*/, "", code)
+            if (!inside) {
+                if (code ~ /^[[:space:]]*binds[[:space:]]*\{/) {
+                    inside = 1
+                    print line
+                    depth += brace_delta(code)
+                    if (depth <= 0) exit
+                }
+                next
+            }
+            print line
+            depth += brace_delta(code)
+            if (depth <= 0) exit
+        }
+    ' "$src" > "$dst"
+    [[ -s "$dst" ]] || die "could not find a binds {} block in $src"
+}
+
+replace_binds_block() {
+    local kdl="$1" block="$2"
+    local tmp="$TMP_DIR/niri-binds.$$.kdl"
+    awk -v blockfile="$block" '
+        function brace_delta(s,   t, o, c) {
+            t = s
+            gsub(/"[^"]*"/, "", t)
+            o = gsub(/\{/, "{", t)
+            c = gsub(/\}/, "}", t)
+            return o - c
+        }
+        function emit(   line) {
+            while ((getline line < blockfile) > 0) print line
+            close(blockfile)
+            inserted = 1
+        }
+        BEGIN { inside = 0; depth = 0; inserted = 0 }
+        {
+            line = $0
+            code = line
+            sub(/\/\/.*/, "", code)
+            if (!inside && code ~ /^[[:space:]]*binds[[:space:]]*\{/) {
+                if (inserted) {
+                    inside = 1
+                    depth = brace_delta(code)
+                    if (depth <= 0) inside = 0
+                    next
+                }
+                emit()
+                inside = 1
+                depth = brace_delta(code)
+                if (depth <= 0) inside = 0
+                next
+            }
+            if (inside) {
+                depth += brace_delta(code)
+                if (depth <= 0) inside = 0
+                next
+            }
+            print line
+        }
+        END { if (!inserted) emit() }
+    ' "$kdl" > "$tmp"
+    cat "$tmp" > "$kdl"
+    rm -f "$tmp"
+}
+
+sync_existing_niri_binds() {
+    local kdl="$CONFIG_HOME/niri/config.kdl"
+    local default_kdl="$BUNDLE_DIR/share/sigv/contrib/niri/sigv-session.kdl"
+    if [[ ! -f "$kdl" ]]; then
+        log "no existing Niri config at $kdl; --sync-binds skipped"
+        return 0
+    fi
+    [[ -f "$default_kdl" ]] || die "release bundle missing default sigv-session.kdl"
+
+    local before backup
+    before="$(sha256sum "$kdl" | awk '{print $1}')"
+    backup_file "$kdl"
+    backup="$BACKUP_DIR/${kdl#/}"
+
+    extract_binds_block "$default_kdl" "$TMP_DIR/sigv-binds.kdl"
+    replace_binds_block "$kdl" "$TMP_DIR/sigv-binds.kdl"
+
+    if command -v niri >/dev/null 2>&1 && ! niri validate -c "$kdl" >/dev/null 2>&1; then
+        cp -a "$backup" "$kdl"
+        die "synchronized Niri binds failed validation; restored $kdl"
+    fi
+    record_modified_path "$kdl" "$backup" "$before"
+    log "synchronized Niri binds from SIGV host reference (outputs/input/layout kept)"
+}
+
 write_session_config() {
     local niri_dir="$CONFIG_HOME/niri"
     local kdl="$niri_dir/config.kdl"
     local config_before="" config_backup="" fresh=0
     local default_kdl="$BUNDLE_DIR/share/sigv/contrib/niri/sigv-session.kdl"
     mkdir -p "$niri_dir"
+
+    if [[ "$FRESH_SESSION" -eq 1 && -f "$kdl" ]]; then
+        config_before="$(sha256sum "$kdl" | awk '{print $1}')"
+        backup_file "$kdl"
+        config_backup="$BACKUP_DIR/${kdl#/}"
+        log "backing up and replacing existing Niri config: $kdl"
+        rm -f "$kdl"
+    fi
 
     if [[ ! -f "$kdl" ]]; then
         [[ -f "$default_kdl" ]] || die "release bundle missing default sigv-session.kdl"
@@ -450,6 +707,14 @@ write_session_config() {
         config_before="$(sha256sum "$kdl" | awk '{print $1}')"
         backup_file "$kdl"
         config_backup="$BACKUP_DIR/${kdl#/}"
+        if [[ "$SYNC_BINDS" -eq 1 ]]; then
+            [[ -f "$default_kdl" ]] || die "release bundle missing default sigv-session.kdl"
+            extract_binds_block "$default_kdl" "$TMP_DIR/sigv-binds.kdl"
+            replace_binds_block "$kdl" "$TMP_DIR/sigv-binds.kdl"
+            log "synchronized Niri binds from SIGV host reference (outputs/input/layout kept)"
+        elif ! grep -q 'prefer-no-csd' "$kdl" || ! grep -q 'namespace=\"\^sigv-' "$kdl"; then
+            warn "existing config lacks SIGV session defaults; rerun with --sync-binds or --fresh-session-config"
+        fi
     fi
     ensure_niri_include "$kdl" "sigv-theme.kdl"
     ensure_niri_include "$kdl" "sigv-input.kdl"
@@ -461,11 +726,16 @@ write_session_config() {
     write_portal_conf
     write_qt_env
     write_kdeglobals
+    write_fish_config
+    ensure_kitty_shell
     record_generated "$niri_dir/sigv-theme.kdl"
 
     if command -v niri >/dev/null 2>&1; then
         if niri validate -c "$kdl" >/dev/null 2>&1; then
             log "niri validate: ok"
+        elif [[ "$SYNC_BINDS" -eq 1 && -n "$config_backup" && -f "$config_backup" ]]; then
+            cp -a "$config_backup" "$kdl"
+            die "synchronized Niri binds failed validation; restored $kdl"
         elif [[ "$fresh" -eq 1 ]]; then
             die "fresh Niri config failed validation: $kdl"
         else
@@ -540,6 +810,8 @@ main() {
         log "bundle: $BUNDLE_DIR"
         log "prefix: $PREFIX"
         [[ "$WITH_SESSION" -eq 1 ]] && log "session packages: ${PACKAGES[*]}"
+        [[ "$WITH_NIRIMOD" -eq 1 ]] && log "NiriMod: pinned $NIRIMOD_COMMIT + user-local uv environment"
+        [[ "$SYNC_BINDS" -eq 1 ]] && log "Niri binds: replace only the binds block from the SIGV reference"
         log "dry-run: no files or packages changed"
         return 0
     fi
@@ -552,7 +824,10 @@ main() {
     if [[ "$WITH_SESSION" -eq 1 ]]; then
         write_session_config
         setup_display_manager
+    elif [[ "$SYNC_BINDS" -eq 1 ]]; then
+        sync_existing_niri_binds
     fi
+    install_nirimod
     restart_if_requested
     write_manifest
 

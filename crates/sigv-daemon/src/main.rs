@@ -36,7 +36,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use calloop::channel::{self, Sender};
 use chrono::{Local, Timelike};
@@ -173,6 +173,8 @@ struct DaemonState {
     last_notified_bt: Option<BluetoothSnapshot>,
     last_lid_closed: Option<bool>,
     pending_media_suspend: bool,
+    /// Deadline for the lock-screen suspend timeout; armed when the lock surface appears.
+    lock_suspend_at: Option<Instant>,
     next_cli_notify_id: AtomicU32,
     helpers: BTreeMap<String, ConnectedHelper>,
     shutdown: Arc<AtomicBool>,
@@ -279,6 +281,42 @@ fn is_real_wifi_ssid(label: &str) -> bool {
             t,
             "Off" | "Disconnected" | "Connecting…" | "Connected" | "Wi-Fi" | "Wired LAN"
         )
+}
+
+/// A captive Wi-Fi portal is announced only when NetworkManager transitions into
+/// `NM_CONNECTIVITY_PORTAL`, so repeated PropertiesChanged signals do not open a tab
+/// storm. An initial portal (daemon started while already behind a portal) opens once.
+fn portal_login_needed(prev: Option<&NetworkSnapshot>, cur: &NetworkSnapshot) -> bool {
+    cur.portal && prev.is_none_or(|p| !p.portal)
+}
+
+fn portal_login_uri(net: &NetworkSnapshot) -> &str {
+    net.portal_uri
+        .as_deref()
+        .filter(|uri| !uri.trim().is_empty())
+        .unwrap_or("http://ping.archlinux.org/nm-check.txt")
+}
+
+/// Open the NetworkManager connectivity-check URI with the desktop browser. Captive
+/// portals normally intercept this HTTP request and serve the login page.
+fn open_captive_portal(uri: &str) -> bool {
+    if std::env::var_os("SIGV_ISOLATED").is_some() {
+        return false;
+    }
+    for (bin, arg) in [("xdg-open", None), ("gio", Some("open"))] {
+        let mut cmd = std::process::Command::new(bin);
+        if let Some(arg) = arg {
+            cmd.arg(arg);
+        }
+        cmd.arg(uri)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        if cmd.spawn().is_ok() {
+            return true;
+        }
+    }
+    false
 }
 
 /// Diff two consecutive hydrated network/Bluetooth snapshots into user-facing toast notifications.
@@ -418,6 +456,9 @@ fn evaluate_lid_sleep_policy(
         };
         match action {
             "ignore" => {
+                // Ignore means "do not lock or suspend", but closing the lid must still
+                // blank the panel (also in the non-locked case).
+                dec.monitors_off = true;
                 dec.next_pending_media_suspend = false;
             }
             "lock-screen-off" => {
@@ -490,6 +531,7 @@ impl DaemonState {
         if !sys.hydrated {
             return;
         }
+        let portal_transition = portal_login_needed(self.last_notified_net.as_ref(), &sys.network);
         let events = diff_connectivity_events(
             self.last_notified_net.as_ref(),
             &sys.network,
@@ -500,6 +542,16 @@ impl DaemonState {
         self.last_notified_bt = Some(sys.bluetooth.clone());
         for (app_name, summary, body) in events {
             self.push_system_toast(app_name, summary, body, now);
+        }
+        if portal_transition {
+            let uri = portal_login_uri(&sys.network).to_string();
+            let opened = open_captive_portal(&uri);
+            let body = if opened {
+                format!("Opened captive portal login: {uri}")
+            } else {
+                format!("Open this URL to sign in: {uri}")
+            };
+            self.push_system_toast("SIGV · NETWORK", "Wi-Fi Login Required", body, now);
         }
 
         // Evaluate AC/Battery lid-switch & media-deferred sleep state machine.
@@ -577,6 +629,9 @@ impl DaemonState {
         let motion = self.motion_spec();
         self.close_other_panels(None, motion, now);
         self.lock.lock(now);
+        self.lock_suspend_at = (self.config.power.idle_suspend_secs > 0).then(|| {
+            now + Duration::from_secs(u64::from(self.config.power.idle_suspend_secs))
+        });
         self.sync_mapped_flags();
         self.sync_helper_visibility();
     }
@@ -1495,6 +1550,25 @@ impl ShellApp for DaemonShellApp {
         changed |= guard.widgets.tick(motion, now);
         let cfg_clone = guard.config.clone();
         changed |= guard.lock.tick(&cfg_clone, motion, now);
+        if guard.lock.is_active() {
+            if sys.battery.lid_closed || guard.config.power.inhibit_idle_lock {
+                guard.lock_suspend_at = None;
+            } else if guard.lock_suspend_at.is_none() {
+                let secs = guard.config.power.idle_suspend_secs;
+                guard.lock_suspend_at = (secs > 0)
+                    .then(|| now + Duration::from_secs(u64::from(secs)));
+            }
+            if guard
+                .lock_suspend_at
+                .is_some_and(|deadline| now >= deadline)
+            {
+                guard.lock_suspend_at = None;
+                guard.sys_bus.send(SysCommand::SystemSuspend);
+                changed = true;
+            }
+        } else {
+            guard.lock_suspend_at = None;
+        }
         guard.sync_mapped_flags();
         guard.sync_helper_visibility();
         guard.sync_night_light(false);
@@ -1718,6 +1792,9 @@ impl ShellApp for DaemonShellApp {
                 .needs_live_telemetry()
                 .then(|| guard.control.telemetry_deadline_ms(now)),
             guard.lock.next_deadline_ms(&guard.config, motion, now),
+            guard
+                .lock_suspend_at
+                .map(|deadline| deadline.saturating_duration_since(now).as_millis() as u64),
         ];
         candidates.into_iter().flatten().min()
     }
@@ -3397,6 +3474,7 @@ fn main() {
         last_notified_bt: None,
         last_lid_closed: None,
         pending_media_suspend: false,
+        lock_suspend_at: None,
         next_cli_notify_id: AtomicU32::new(1),
         helpers: BTreeMap::new(),
         shutdown: Arc::clone(&shutdown),
@@ -5044,6 +5122,28 @@ mod v2_phase3_snapshots {
     }
 
     #[test]
+    fn captive_portal_transition_opens_once_and_uses_fallback_uri() {
+        use super::{NetworkSnapshot, portal_login_needed, portal_login_uri};
+
+        let mut portal = NetworkSnapshot {
+            wifi_enabled: true,
+            connected: true,
+            primary_type: "802-11-wireless".into(),
+            label: "Hotel Wi-Fi".into(),
+            portal: true,
+            portal_uri: None,
+        };
+        assert!(portal_login_needed(None, &portal));
+        assert_eq!(portal_login_uri(&portal), "http://ping.archlinux.org/nm-check.txt");
+        assert!(!portal_login_needed(Some(&portal), &portal));
+
+        portal.portal_uri = Some("http://portal.example/login".into());
+        assert_eq!(portal_login_uri(&portal), "http://portal.example/login");
+        portal.portal = false;
+        assert!(!portal_login_needed(Some(&portal), &portal));
+    }
+
+    #[test]
     fn connectivity_notifications_cover_wifi_and_bluetooth_transitions() {
         use super::{BluetoothSnapshot, NetworkSnapshot, diff_connectivity_events};
 
@@ -5052,6 +5152,8 @@ mod v2_phase3_snapshots {
             connected: true,
             primary_type: "802-11-wireless".into(),
             label: "Studio-5G".into(),
+            portal: false,
+            portal_uri: None,
         };
         let bt_on = BluetoothSnapshot {
             powered: true,
@@ -5068,6 +5170,8 @@ mod v2_phase3_snapshots {
             connected: false,
             primary_type: String::new(),
             label: "Off".into(),
+            portal: false,
+            portal_uri: None,
         };
         let ev = diff_connectivity_events(Some(&net_on), &net_off, Some(&bt_on), &bt_on);
         assert_eq!(ev.len(), 1);
@@ -5078,6 +5182,8 @@ mod v2_phase3_snapshots {
             connected: false,
             primary_type: String::new(),
             label: "Connecting…".into(),
+            portal: false,
+            portal_uri: None,
         };
         let ev = diff_connectivity_events(Some(&net_off), &net_enabling, Some(&bt_on), &bt_on);
         assert_eq!(ev[0].1, "Wi-Fi On");
@@ -5091,6 +5197,8 @@ mod v2_phase3_snapshots {
             connected: false,
             primary_type: String::new(),
             label: "Disconnected".into(),
+            portal: false,
+            portal_uri: None,
         };
         let ev = diff_connectivity_events(Some(&net_on), &net_disc, Some(&bt_on), &bt_on);
         assert_eq!(ev[0].1, "Wi-Fi Disconnected");
@@ -5169,5 +5277,12 @@ mod v2_phase3_snapshots {
         cfg_awake.inhibit_idle_lock = true;
         let d_awake = evaluate_lid_sleep_policy(Some(false), true, true, false, false, &cfg_awake);
         assert!(!d_awake.suspend_now && !d_awake.next_pending_media_suspend);
+
+        // 7) Ignore means no lock and no suspend, but the panel still blanks on lid close.
+        let mut cfg_ignore = cfg.clone();
+        cfg_ignore.lid_action_battery = "ignore".into();
+        let d_ignore = evaluate_lid_sleep_policy(Some(false), true, true, false, false, &cfg_ignore);
+        assert!(d_ignore.monitors_off);
+        assert!(!d_ignore.lock_screen && !d_ignore.suspend_now);
     }
 }

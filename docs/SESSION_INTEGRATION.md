@@ -520,7 +520,7 @@ Do not make that cleanup while the browser is already correct without re-testing
 ```toml
 idle_dim_secs = 180
 idle_lock_secs = 300
-idle_suspend_secs = 900   # 0 disables; 15m here, i.e. 10m after the 5m lock
+idle_suspend_secs = 180   # 0 disables; 3m after the lock screen appears
 lock_on_sleep = true
 inhibit_idle_lock = false
 ```
@@ -534,16 +534,17 @@ dead configuration.
 Use **Niri's `ext-idle-notify-v1` through `swayidle`**, kept in a small SIGV-owned helper
 `contrib/niri/sigv-idle`:
 
-- read `idle_dim_secs`, `idle_lock_secs`, `idle_suspend_secs`, and `lock_on_sleep`
-  from `power.toml`
+- read `idle_dim_secs`, `idle_lock_secs`, and `lock_on_sleep` from `power.toml`
 - dim to **30% of the current backlight** at `idle_dim_secs`, after
   `brightnessctl --save`; restore with `brightnessctl --restore` on resume. The old
   absolute `set 15%` was a no-op when the panel was already below 15%
 - run `$HOME/.local/bin/sigv lock` at `idle_lock_secs`
-- lock (when `lock_on_sleep`) and run `systemctl suspend` at `idle_suspend_secs`
-- suppress idle suspend while the lid is closed: `sigv-daemon` owns the lid state
-  machine (AC `lock-screen-off`, battery `suspend`, media-deferred battery sleep), so the
-  idle timer must not race a lid-triggered suspend or wake-on-AC policy
+- `sigv-daemon`, not swayidle, owns `idle_suspend_secs`: once the lock screen is active
+  and the lid is open, it suspends after that many seconds. This makes the setting
+  relative to lock entry rather than to the original idle timestamp
+- suppress the lock-screen suspend timer while the lid is closed, Keep Awake is active,
+  or the lid policy owns the action; `sigv-daemon` still owns AC `lock-screen-off`,
+  battery `suspend`, media-deferred battery sleep, and `ignore` screen-off
 - run `sigv lock` before sleep when `lock_on_sleep = true`
 - skip dim/lock/suspend while `inhibit_idle_lock = true` (Keep Awake); the check is re-evaluated
   each time the timeout fires, so toggling Keep Awake later is honored on the next idle
@@ -859,6 +860,11 @@ cargo clippy -p sigv-sys -p sigv-daemon --all-targets -> clean
     Niri's pointing-device subsections are non-merging, so `sigv-input.kdl` itself must
     repeat `scroll-factor 0.4`; otherwise its `touchpad {}` overrides the user's value.
 
+16. **Suspend/resume can leave the first D-Bus snapshot stale.** `sigv-sys` now
+    rehydrates all system domains on logind `PrepareForSleep`; if the battery pill or
+    lid policy disappears after resume, restart `sigv-daemon` and inspect the daemon
+    log rather than adding a battery-polling loop.
+
 ---
 
 ## 10. NiriMod installation (verified)
@@ -925,7 +931,19 @@ Verified behaviour:
 
 ---
 
-## 11. S4 live acceptance (2026-12-09)
+## 11. Captive Wi-Fi portals
+
+`NetworkManager.Connectivity == 2` (`NM_CONNECTIVITY_PORTAL`) is mirrored into
+`NetworkSnapshot.portal`. When the daemon sees a transition into portal state it:
+
+1. opens `ConnectivityCheckUri` (normally `http://ping.archlinux.org/nm-check.txt`)
+   through `xdg-open`, falling back to `gio open`;
+2. posts a `SIGV · NETWORK / Wi-Fi Login Required` toast with the URI if opening fails.
+
+The transition is edge-triggered, so repeated NetworkManager `PropertiesChanged`
+signals do not open a tab storm. No extra polling loop is added (Zero-Idle).
+
+## 12. S4 live acceptance (2026-12-09)
 
 Accepted on the live main Niri session:
 

@@ -130,6 +130,12 @@ pub struct NetworkSnapshot {
     pub connected: bool,
     pub primary_type: String,
     pub label: String,
+    /// NetworkManager `Connectivity == 2` (NM_CONNECTIVITY_PORTAL).
+    #[serde(default)]
+    pub portal: bool,
+    /// NetworkManager `ConnectivityCheckUri`; opening it normally reaches the login page.
+    #[serde(default)]
+    pub portal_uri: Option<String>,
 }
 
 impl Default for NetworkSnapshot {
@@ -139,6 +145,8 @@ impl Default for NetworkSnapshot {
             connected: true,
             primary_type: "802-11-wireless".into(),
             label: "Wi-Fi".into(),
+            portal: false,
+            portal_uri: None,
         }
     }
 }

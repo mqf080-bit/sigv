@@ -3265,14 +3265,14 @@ fn build_power_domain(app: &SettingsApp, v2: &V2Tokens) -> Element {
             v2,
         ),
         hairline_row(
-            "Suspend Inactivity Timeout",
-            Some("Suspends after this idle period; locks first when Lock Before Suspend is on."),
+            "Suspend After Lock Screen",
+            Some("Suspends this long after entering the lock screen while the lid is open; lid-close actions take precedence."),
             app.is_key_modified("power.toml", "idle_suspend_secs"),
             seg_rail(
                 &[
-                    ("10m", susp == 600, cid("power:suspend:600")),
-                    ("15m", susp == 900, cid("power:suspend:900")),
-                    ("30m", susp == 1800, cid("power:suspend:1800")),
+                    ("30s", susp == 30, cid("power:suspend:30")),
+                    ("1m", susp == 60, cid("power:suspend:60")),
+                    ("3m", susp == 180, cid("power:suspend:180")),
                     ("Off", susp == 0, cid("power:suspend:0")),
                 ],
                 v2,
