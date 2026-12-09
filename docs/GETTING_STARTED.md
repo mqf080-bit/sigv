@@ -56,9 +56,10 @@ Choose **Niri** in SDDM. SIGV starts automatically from the Niri config:
 - `sigv-idle` — dim and auto-lock policy.
 - Polkit authentication agent.
 - Clipboard history watcher.
-- `fcitx5` — input method framework. The current v0.1.0 installer does not start
-  it automatically; see [INPUT_METHOD.md](INPUT_METHOD.md), or use a newer
-  installer that writes the startup line.
+- `fcitx5` — input method framework. The existing v0.1.0 installer does not start
+  it automatically; see [INPUT_METHOD.md](INPUT_METHOD.md). Once its
+  `spawn-at-startup` line is in the Niri config, the input method survives reboots
+  and does not depend on `.bashrc`/`.profile`.
 
 The first login may show the **Important Hotkeys** overlay; SIGV disables it by default.
 `Super+T` opens kitty, which starts **fish** with the starship prompt. The login shell

@@ -180,7 +180,73 @@ fcitx5-remote -r          # reload Fcitx config/Rime
 
 `fcitx5-remote -n` should eventually report `rime`.
 
-## 7. Troubleshooting
+## 7. Reboot persistence
+
+The setup is persistent only if Fcitx5 is started by **Niri**, not by a shell rc file.
+Niri reads `~/.config/niri/config.kdl` on every login and runs the startup line there.
+
+Check the line:
+
+```bash
+grep -n 'fcitx5' ~/.config/niri/config.kdl
+```
+
+Expected:
+
+```kdl
+spawn-at-startup "sh" "-c" "command -v fcitx5 >/dev/null && exec fcitx5 -d"
+```
+
+Validate the config after editing:
+
+```bash
+niri validate -c ~/.config/niri/config.kdl
+niri msg action load-config-file
+```
+
+Then reboot and verify:
+
+```bash
+systemctl reboot
+```
+
+After the next login:
+
+```bash
+pgrep -a fcitx5
+fcitx5-remote          # 1 = inactive, 2 = active; 0 means not running
+fcitx5-remote -n       # rime
+```
+
+`fcitx5-remote` may report `1` immediately after login until you focus a text field
+and press `Ctrl+Space`; `pgrep` must show a process either way.
+
+What persists across reboot:
+
+```text
+~/.config/niri/config.kdl                 Fcitx5 startup line
+~/.config/fcitx5/profile                  input-method order and default
+~/.local/share/fcitx5/rime/               Rime data and default.custom.yaml
+~/.local/share/fcitx5/rime/*.userdb/      learned words and user dictionary
+```
+
+Do not delete `rime_ice.userdb/` unless you intend to reset learned words. Installing
+a new `full.zip` over the existing directory keeps the userdb directories; replacing
+the whole directory requires backing them up first.
+
+If Fcitx5 does not start after reboot:
+
+1. Confirm the `spawn-at-startup` line is not commented out or inside a disabled
+   `/-` node.
+2. Run `niri validate -c ~/.config/niri/config.kdl`.
+3. Reload Niri with `niri msg action load-config-file`.
+4. For an immediate workaround, run `fcitx5 -d --replace` and then fix the config.
+
+The SIGV v0.1.0 installer did not add this line. Newer installer code adds it to fresh
+`config.kdl` files and appends it to existing configs during `--with-session`; if you
+use `--fresh-session-config`, the shipped default already contains it.
+
+## 8. Troubleshooting
 
 ### Fcitx5 is not running after login
 
