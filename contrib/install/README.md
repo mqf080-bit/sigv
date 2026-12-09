@@ -22,9 +22,12 @@ The bootstrap:
 `--with-session` installs Niri, SDDM, Dolphin, Polkit, Breeze, fonts/icons,
 portals, PipeWire, `swayidle`, clipboard/OSD tools, a terminal, and
 `fish` + `starship`. Kitty is configured to start fish, but the **login shell is
-not changed**; `$SHELL` stays `/bin/bash`. It enables SDDM only when no other
-display manager exists, then sets `graphical.target`. Reboot and choose Niri at
-SDDM.
+not changed**; `$SHELL` stays `/bin/bash`. It also installs Fcitx5 with the Rime
+engine and starts Fcitx5 in the Niri session. Rime schema data (for example
+雾凇拼音) is user-installed; see
+[`docs/INPUT_METHOD.md`](../../docs/INPUT_METHOD.md). It enables SDDM only when no
+other display manager exists, then sets `graphical.target`. Reboot and choose Niri
+at SDDM.
 
 For a pinned release:
 

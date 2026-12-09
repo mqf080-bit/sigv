@@ -3,6 +3,10 @@
 > **Signal · Vector · Velocity** — A high-efficiency Wayland desktop shell for **Niri**, built in **Rust** with event-driven **Python** helpers.  
 > *前卫 · 硬朗 · 干净利落 · 简约风格背后的堆料主义 — Built in Rust, codenamed SIGV, never segfaults.*
 
+![SIGV desktop on Niri 26.04](docs/images/sigv-v0.1.0.png)
+
+*SIGV 0.1.0: clock, agenda, workspace bar, and the Niri overview backdrop.*
+
 ## Install
 
 Download the latest release bundle from
@@ -30,6 +34,16 @@ After the first install, use the same release layout for updates and removal:
 See [`contrib/install/README.md`](contrib/install/README.md) for the VM bootstrap,
 KDE-present handling, `--sync-binds`, NiriMod, and uninstall policy.
 See [`CHANGELOG.md`](CHANGELOG.md) for the 0.1.0 release notes.
+
+## Documentation
+
+- [`docs/GETTING_STARTED.md`](docs/GETTING_STARTED.md) — install, first login,
+  configuration, updates, troubleshooting.
+- [`docs/KEYBINDINGS.md`](docs/KEYBINDINGS.md) — complete default Niri/SIGV keymap.
+- [`docs/INPUT_METHOD.md`](docs/INPUT_METHOD.md) — Fcitx5 + Rime + 雾凇拼音 setup.
+- [`docs/S4.md`](docs/S4.md) — S4 packaging, installer, and live acceptance record.
+- [`contrib/install/README.md`](contrib/install/README.md) — installer, update,
+  uninstall, VM bootstrap, and NiriMod.
 
 ## Current Release: `v0.1.0`
 

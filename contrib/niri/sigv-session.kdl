@@ -69,6 +69,10 @@ spawn-at-startup "sh" "-c" "XDG_MENU_PREFIX=plasma- kbuildsycoca6 >/dev/null 2>&
 // Polkit authentication agent for pkexec / privileged KDE & SIGV actions.
 spawn-at-startup "sh" "-c" "for a in /usr/lib/polkit-kde-authentication-agent-1 /usr/lib/polkit-gnome/polkit-gnome-authentication-agent-1 /usr/lib/lxpolkit; do if [ -x \"$a\" ]; then exec \"$a\"; fi; done"
 
+// Fcitx5 input method (Rime/雾凇拼音 is optional; see docs/INPUT_METHOD.md).
+// Niri does not run XDG autostart entries, so launch the daemon explicitly.
+spawn-at-startup "sh" "-c" "command -v fcitx5 >/dev/null && exec fcitx5 -d"
+
 binds {
     // Keys consist of modifiers separated by + signs, followed by an XKB key name
     // in the end. To find an XKB name for a particular key, you may use a program

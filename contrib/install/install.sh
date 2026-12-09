@@ -195,6 +195,15 @@ ensure_niri_include() {
     fi
 }
 
+ensure_fcitx_startup() {
+    local file="$1"
+    if grep -Eq '^[[:space:]]*spawn-at-startup.*fcitx5' "$file"; then
+        return 0
+    fi
+    printf '\n// SIGV: start Fcitx5 in Niri (Niri does not run XDG autostart).\nspawn-at-startup "sh" "-c" "command -v fcitx5 >/dev/null && exec fcitx5 -d"\n' >> "$file"
+    log "added Fcitx5 startup to existing Niri config: $file"
+}
+
 download_release() {
     need_cmd curl
     need_cmd tar
@@ -313,6 +322,9 @@ PACKAGES=(
     fcitx5
     fcitx5-chinese-addons
     fcitx5-configtool
+    fcitx5-gtk
+    fcitx5-qt
+    fcitx5-rime
     kitty
     fish
     starship
@@ -712,12 +724,13 @@ write_session_config() {
             extract_binds_block "$default_kdl" "$TMP_DIR/sigv-binds.kdl"
             replace_binds_block "$kdl" "$TMP_DIR/sigv-binds.kdl"
             log "synchronized Niri binds from SIGV host reference (outputs/input/layout kept)"
-        elif ! grep -q 'prefer-no-csd' "$kdl" || ! grep -q 'namespace=\"\^sigv-' "$kdl"; then
+        elif ! grep -q 'prefer-no-csd' "$kdl" || ! grep -q 'namespace="\^sigv-' "$kdl"; then
             warn "existing config lacks SIGV session defaults; rerun with --sync-binds or --fresh-session-config"
         fi
     fi
     ensure_niri_include "$kdl" "sigv-theme.kdl"
     ensure_niri_include "$kdl" "sigv-input.kdl"
+    ensure_fcitx_startup "$kdl"
     if [[ -n "$config_backup" ]]; then
         record_modified_path "$kdl" "$config_backup" "$config_before"
     fi
