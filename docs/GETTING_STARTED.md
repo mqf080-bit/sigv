@@ -216,7 +216,34 @@ Expected content includes:
 The exact SIGV accent is in `sigv-colors.css`; the GNOME portal/Flatpak accent is
 still limited to the nine built-in GNOME accent enums.
 
-### Screenshot or clipboard shortcuts do nothing
+### nwg-look changes icons/fonts but not the Niri cursor
+
+`nwg-look` is a GTK settings editor:
+
+- **Icons and fonts** apply to GTK applications, not to SIGV's custom wgpu surfaces,
+  kitty, or Qt/Dolphin. Close and reopen the GTK app after applying.
+- **Cursor theme** is written to GTK/GNOME settings, but Niri reads the
+  `XCURSOR_THEME` and `XCURSOR_SIZE` environment variables instead.
+
+Check what Niri is using:
+
+```bash
+echo "$XCURSOR_THEME / $XCURSOR_SIZE"
+gsettings get org.gnome.desktop.interface cursor-theme
+```
+
+To change Niri's cursor, set it in `~/.config/niri/config.kdl`:
+
+```kdl
+environment {
+    XCURSOR_THEME "Breeze"
+    XCURSOR_SIZE "24"
+}
+```
+
+Then log out and back in. Reloading the KDL is not enough for an already-running
+cursor theme. `nwg-look` cannot update `XCURSOR_THEME`; mirror its cursor choice
+manually if you want the compositor and GTK apps to match.
 
 ```bash
 command -v grim slurp swappy wl-paste cliphist
