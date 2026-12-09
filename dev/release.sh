@@ -73,6 +73,7 @@ tar -C "$REPO_ROOT/helpers" \
 cp -a "$REPO_ROOT/contrib/." "$OUT/share/sigv/contrib/"
 cp -a "$REPO_ROOT/docs/S3_5.md" "$REPO_ROOT/docs/S4.md" "$REPO_ROOT/docs/SESSION_INTEGRATION.md" "$OUT/share/sigv/docs/"
 cp -a "$REPO_ROOT/README.md" "$OUT/README.md"
+cp -a "$REPO_ROOT/contrib/install/README.md" "$OUT/INSTALL.md"
 
 cat > "$OUT/BUILD-INFO" <<INFO
 sigv_version=$VERSION
@@ -83,37 +84,10 @@ profile=release
 built_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 INFO
 
-cat > "$OUT/install.sh" <<'INSTALL'
-#!/usr/bin/env bash
-# Install this SIGV release bundle to a user prefix (default: ~/.local).
-# Usage: ./install.sh [--prefix PATH] [--dry-run]
-set -euo pipefail
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-PREFIX="${PREFIX:-$HOME/.local}"
-DRY_RUN=0
-while [[ $# -gt 0 ]]; do
-    case "$1" in
-        --prefix=*) PREFIX="${1#--prefix=}"; shift ;;
-        --prefix) PREFIX="${2:?--prefix requires a path}"; shift 2 ;;
-        --dry-run) DRY_RUN=1; shift ;;
-        -h|--help) echo "Usage: ./install.sh [--prefix=PATH] [--dry-run]"; exit 0 ;;
-        *) echo "unknown option: $1" >&2; exit 2 ;;
-    esac
-done
-PREFIX="${PREFIX/#\~/$HOME}"
-DATA_DIR="$PREFIX/share/sigv"
-BIN_DIR="$PREFIX/bin"
-echo "[install] prefix=$PREFIX"
-[[ "$DRY_RUN" == "1" ]] && { echo "[install] dry-run: no files changed"; exit 0; }
-install -d "$BIN_DIR" "$DATA_DIR"
-install -m755 "$SCRIPT_DIR/bin/sigv-daemon" "$SCRIPT_DIR/bin/sigv" "$SCRIPT_DIR/bin/sigv-settings" "$SCRIPT_DIR/bin/sigv-bt-keyboard" "$SCRIPT_DIR/bin/sigv-idle" "$BIN_DIR/"
-rm -rf "$DATA_DIR/helpers" "$DATA_DIR/contrib" "$DATA_DIR/docs"
-cp -a "$SCRIPT_DIR/share/sigv/helpers" "$SCRIPT_DIR/share/sigv/contrib" "$SCRIPT_DIR/share/sigv/docs" "$DATA_DIR/"
-echo "[install] binaries -> $BIN_DIR"
-echo "[install] helpers/contrib -> $DATA_DIR"
-echo "[install] next: $BIN_DIR/sigv doctor"
-INSTALL
-chmod 755 "$OUT/install.sh"
+install -m755 "$REPO_ROOT/contrib/install/install.sh" "$OUT/install.sh"
+install -m755 "$REPO_ROOT/contrib/install/uninstall.sh" "$OUT/uninstall.sh"
+install -m755 "$REPO_ROOT/contrib/install/update.sh" "$OUT/update.sh"
+install -m755 "$REPO_ROOT/contrib/install/bootstrap-arch-vm.sh" "$OUT/bootstrap-arch-vm.sh"
 
 # Reproducible-ish archive; checksum covers the archive, not the extracted tree.
 tar -C "$OUT_ROOT" -czf "$OUT.tar.gz" "$BUNDLE_NAME"
@@ -123,4 +97,4 @@ echo
 echo "[release] bundle:  $OUT"
 echo "[release] archive: $OUT.tar.gz"
 echo "[release] sha256:  $(cut -d' ' -f1 "$OUT_ROOT/sha256sums.txt")"
-echo "[release] install: tar -xzf $OUT.tar.gz -C $OUT_ROOT && $OUT/install.sh --prefix=~/.local"
+echo "[release] install: tar -xzf $OUT.tar.gz -C $OUT_ROOT && $OUT/install.sh --with-session --yes"

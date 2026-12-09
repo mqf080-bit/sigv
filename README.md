@@ -3,6 +3,19 @@
 > **Signal · Vector · Velocity** — A high-efficiency Wayland desktop shell for **Niri**, built in **Rust** with event-driven **Python** helpers.  
 > *前卫 · 硬朗 · 干净利落 · 简约风格背后的堆料主义 — Built in Rust, codenamed SIGV, never segfaults.*
 
+## Install
+
+Release bundles install downloaded binaries without a Rust toolchain:
+
+```bash
+./install.sh --with-session --yes   # fresh Arch/Niri session
+./update.sh --restart               # update payload
+./uninstall.sh                      # conservative removal
+```
+
+See [`contrib/install/README.md`](contrib/install/README.md) for the VM bootstrap,
+KDE-present handling, and uninstall policy.
+
 ## Current Milestone: `design-v1.0` (Design Phase Locked)
 
 All three design stages are complete and locked as the **v1.0 visual, motion, and surface baseline**:
