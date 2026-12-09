@@ -5,20 +5,36 @@
 
 ## Install
 
-Release bundles install downloaded binaries without a Rust toolchain:
+Download the latest release bundle from
+[GitHub Releases](https://github.com/mqf080-bit/sigv/releases/latest):
 
 ```bash
+curl -fLO https://github.com/mqf080-bit/sigv/releases/latest/download/sigv-0.1.0-x86_64.tar.gz
+curl -fLO https://github.com/mqf080-bit/sigv/releases/latest/download/sha256sums.txt
+sha256sum -c sha256sums.txt
+
+tar -xzf sigv-0.1.0-x86_64.tar.gz
+cd sigv-0.1.0-x86_64
+
 ./install.sh --with-session --yes   # fresh Arch/Niri session
-./update.sh --restart               # update payload
-./uninstall.sh                      # conservative removal
+# ./install.sh --with-session --with-nirimod --yes  # optional NiriMod 0.5.0
+```
+
+After the first install, use the same release layout for updates and removal:
+
+```bash
+./update.sh --restart
+./uninstall.sh
 ```
 
 See [`contrib/install/README.md`](contrib/install/README.md) for the VM bootstrap,
-KDE-present handling, and uninstall policy.
+KDE-present handling, `--sync-binds`, NiriMod, and uninstall policy.
+See [`CHANGELOG.md`](CHANGELOG.md) for the 0.1.0 release notes.
 
-## Current Milestone: `design-v1.0` (Design Phase Locked)
+## Current Release: `v0.1.0`
 
-All three design stages are complete and locked as the **v1.0 visual, motion, and surface baseline**:
+`v0.1.0` is the first formal Arch Linux + Niri release. The `design-v1.0` visual,
+motion, and surface baseline remains locked:
 
 - **Design Constitution (`design/`)**
   - [`design/LANGUAGE.md`](design/LANGUAGE.md) — Locked v1.0 visual grammar (`0px` absolute right angles, `2px` signal blade, `■` registration marks, `1px` polarity-matched `--outline`, OKLCH 6-color dynamic wallpaper chroma, `SIGV Expo` `200ms/155ms` zero-overshoot motion tokens, Zero-Idle iGPU laws)

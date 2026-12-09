@@ -17,7 +17,7 @@ version = "0.1.0"
 edition = "2024"
 license = "MIT"
 authors = ["SIGV Contributors"]
-repository = "https://github.com/sigv/sigv"
+repository = "https://github.com/mqf080-bit/sigv"
 
 [workspace.dependencies]
 # Internal crates

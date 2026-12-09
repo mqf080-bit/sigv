@@ -73,6 +73,8 @@ tar -C "$REPO_ROOT/helpers" \
 cp -a "$REPO_ROOT/contrib/." "$OUT/share/sigv/contrib/"
 cp -a "$REPO_ROOT/docs/S3_5.md" "$REPO_ROOT/docs/S4.md" "$REPO_ROOT/docs/SESSION_INTEGRATION.md" "$OUT/share/sigv/docs/"
 cp -a "$REPO_ROOT/README.md" "$OUT/README.md"
+cp -a "$REPO_ROOT/CHANGELOG.md" "$OUT/CHANGELOG.md"
+cp -a "$REPO_ROOT/LICENSE" "$OUT/LICENSE"
 cp -a "$REPO_ROOT/contrib/install/README.md" "$OUT/INSTALL.md"
 
 cat > "$OUT/BUILD-INFO" <<INFO
