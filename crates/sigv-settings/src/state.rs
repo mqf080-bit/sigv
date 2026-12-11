@@ -304,6 +304,9 @@ pub struct SettingsApp {
     pub bt_state: BluetoothState,
     bt_loaded: bool,
     pub bt_scan_busy: bool,
+    /// Set when an async Bluetooth load is kicked off so the first successful read can
+    /// follow up with the usual 5-second discovery burst (without re-arming on every scan).
+    bt_autoscan_after_load: bool,
 
     pub power_sys: PowerSysState,
     power_loaded: bool,
@@ -417,6 +420,7 @@ impl SettingsApp {
             bt_state: BluetoothState::default(),
             bt_loaded: false,
             bt_scan_busy: false,
+            bt_autoscan_after_load: false,
             power_sys: PowerSysState::default(),
             power_loaded: false,
             input_sys: InputSysState::default(),
@@ -452,7 +456,11 @@ impl SettingsApp {
             status_tag: "HOT-RELOAD SYNCED",
             should_close: false,
         };
-        app.ensure_domain_hydrated(domain);
+        // Bluetooth hydration runs from `set_wakeup_sender` so the first probe can be
+        // dispatched to a worker thread instead of blocking window creation.
+        if domain != DomainId::Bluetooth {
+            app.ensure_domain_hydrated(domain);
+        }
         app
     }
 
@@ -460,6 +468,7 @@ impl SettingsApp {
     /// `bluetoothctl --timeout 5 scan on`, etc.) run on worker threads without freezing the UI.
     pub fn set_wakeup_sender(&mut self, tx: XdgSender<String>) {
         self.wakeup_tx = Some(tx);
+        self.ensure_domain_hydrated(self.domain);
         self.maybe_auto_scan_domain(self.domain);
     }
 
@@ -501,7 +510,12 @@ impl SettingsApp {
         match domain {
             DomainId::Audio if !self.audio_loaded => self.refresh_audio(),
             DomainId::Network if !self.net_loaded => self.refresh_network(false),
-            DomainId::Bluetooth if !self.bt_loaded => self.refresh_bluetooth(),
+            DomainId::Bluetooth if !self.bt_loaded && !self.bt_scan_busy => {
+                if self.wakeup_tx.is_some() {
+                    self.bt_autoscan_after_load = true;
+                }
+                self.refresh_bluetooth();
+            }
             DomainId::Power if !self.power_loaded => self.refresh_power(),
             DomainId::Input if !self.input_loaded => self.refresh_input(),
             DomainId::System if !self.default_apps_loaded => self.refresh_default_apps(),
@@ -541,9 +555,21 @@ impl SettingsApp {
     }
 
     pub fn refresh_bluetooth(&mut self) {
-        self.bt_state = query_bluetooth_state();
-        self.bt_loaded = true;
-        self.bt_scan_busy = false;
+        if self.wakeup_tx.is_some() {
+            self.spawn_async_bluetooth("Reading Bluetooth adapter state...", || {
+                let state = query_bluetooth_state();
+                let count = state.devices.len();
+                (
+                    state,
+                    Some(format!("Bluetooth state loaded · {count} device(s)")),
+                    "LIVE HARDWARE",
+                )
+            });
+        } else {
+            self.bt_state = query_bluetooth_state();
+            self.bt_loaded = true;
+            self.bt_scan_busy = false;
+        }
     }
 
     pub fn refresh_power(&mut self) {
@@ -749,6 +775,12 @@ impl SettingsApp {
                     if let Some(b) = banner {
                         self.status_banner = Some(b);
                         self.status_tag = tag;
+                    }
+                    if self.bt_autoscan_after_load {
+                        self.bt_autoscan_after_load = false;
+                        if self.domain == DomainId::Bluetooth {
+                            self.maybe_auto_scan_domain(DomainId::Bluetooth);
+                        }
                     }
                 }
                 AsyncBackendMsg::Power { state, banner, tag } => {
@@ -2382,14 +2414,20 @@ impl SettingsApp {
             && let Some(prof) = self.bt_state.codec_profiles.get(idx).cloned()
         {
             if self.bt_state.live {
-                let ok = set_bt_card_profile(&prof.card_name, &prof.profile_id);
-                self.refresh_bluetooth();
-                self.status_banner = Some(if ok {
-                    format!("Switched Bluetooth A2DP codec to {}", prof.label)
-                } else {
-                    format!("Failed to switch Bluetooth codec to {}", prof.label)
-                });
-                self.status_tag = "LIVE HARDWARE";
+                let label = prof.label.clone();
+                self.spawn_async_bluetooth(
+                    &format!("Switching A2DP codec to {label}..."),
+                    move || {
+                        let ok = set_bt_card_profile(&prof.card_name, &prof.profile_id);
+                        let state = query_bluetooth_state();
+                        let msg = if ok {
+                            format!("Switched Bluetooth A2DP codec to {label}")
+                        } else {
+                            format!("Failed to switch Bluetooth codec to {label}")
+                        };
+                        (state, Some(msg), "LIVE HARDWARE")
+                    },
+                );
             } else {
                 for (i, p) in self.bt_state.codec_profiles.iter_mut().enumerate() {
                     p.active = i == idx;
@@ -2579,14 +2617,26 @@ impl SettingsApp {
             "bt:discoverable" => {
                 let next = !self.bt_state.discoverable;
                 if self.bt_state.live {
-                    let ok = set_bt_discoverable(next);
-                    self.refresh_bluetooth();
-                    self.status_banner = Some(if ok {
-                        format!("Bluetooth discoverable {}", if next { "enabled" } else { "disabled" })
-                    } else {
-                        "Failed to toggle Bluetooth discoverable".into()
-                    });
-                    self.status_tag = "LIVE HARDWARE";
+                    self.spawn_async_bluetooth(
+                        if next {
+                            "Enabling Bluetooth discoverable..."
+                        } else {
+                            "Disabling Bluetooth discoverable..."
+                        },
+                        move || {
+                            let ok = set_bt_discoverable(next);
+                            let state = query_bluetooth_state();
+                            let msg = if ok {
+                                format!(
+                                    "Bluetooth discoverable {}",
+                                    if next { "enabled" } else { "disabled" }
+                                )
+                            } else {
+                                "Failed to toggle Bluetooth discoverable".into()
+                            };
+                            (state, Some(msg), "LIVE HARDWARE")
+                        },
+                    );
                 } else {
                     self.bt_state.discoverable = next;
                     self.status_banner = Some(format!(
@@ -2611,12 +2661,15 @@ impl SettingsApp {
                 true
             }
             "bt:refresh" => {
+                let async_refresh = self.wakeup_tx.is_some();
                 self.refresh_bluetooth();
-                self.status_banner = Some(format!(
-                    "Refreshed Bluetooth state ({} device(s))",
-                    self.bt_state.devices.len()
-                ));
-                self.status_tag = if self.bt_state.live { "LIVE HARDWARE" } else { "ISOLATED MOCK" };
+                if !async_refresh {
+                    self.status_banner = Some(format!(
+                        "Refreshed Bluetooth state ({} device(s))",
+                        self.bt_state.devices.len()
+                    ));
+                    self.status_tag = if self.bt_state.live { "LIVE HARDWARE" } else { "ISOLATED MOCK" };
+                }
                 true
             }
             "audio:refresh" => {
@@ -3033,6 +3086,9 @@ impl XdgWindowApp for SettingsApp {
                     self.maybe_auto_scan_domain(domain);
                 }
                 DomainId::Bluetooth => {
+                    if self.wakeup_tx.is_some() {
+                        self.bt_autoscan_after_load = true;
+                    }
                     self.refresh_bluetooth();
                     self.maybe_auto_scan_domain(domain);
                 }

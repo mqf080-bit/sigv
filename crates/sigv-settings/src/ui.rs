@@ -2453,10 +2453,12 @@ fn build_network_domain(app: &SettingsApp, v2: &V2Tokens) -> Element {
 }
 
 fn build_bluetooth_domain(app: &SettingsApp, v2: &V2Tokens) -> Element {
-    let mode_tag = if app.bt_state.live {
+    let mode_tag = if !app.bt_state.live {
+        "BLUEZ · ISOLATED MOCK"
+    } else if app.bt_state.daemon_reachable {
         "BLUEZ · LIVE"
     } else {
-        "BLUEZ · ISOLATED MOCK"
+        "BLUEZ · DAEMON DOWN"
     };
 
     let adapter_sec = col().full_w().children([
@@ -2495,17 +2497,19 @@ fn build_bluetooth_domain(app: &SettingsApp, v2: &V2Tokens) -> Element {
     ));
 
     if !app.bt_state.powered {
+        let message = if app.bt_state.live && !app.bt_state.daemon_reachable {
+            "BlueZ daemon (bluetoothd) is not running. Start it with: sudo systemctl enable --now bluetooth"
+        } else if app.bt_scan_busy {
+            "Querying the Bluetooth adapter via BlueZ…"
+        } else {
+            "Bluetooth adapter is powered off."
+        };
         dev_sec = dev_sec.child(
             row()
                 .full_w()
                 .py(14.0)
                 .border_bottom(1.0, v2.hair_soft)
-                .child(text(
-                    "Bluetooth adapter is powered off.",
-                    FontRole::Mono,
-                    10.0,
-                    v2.text_muted,
-                )),
+                .child(text(message, FontRole::Mono, 10.0, v2.text_muted)),
         );
     } else if app.bt_state.devices.is_empty() {
         dev_sec = dev_sec.child(

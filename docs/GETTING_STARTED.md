@@ -177,6 +177,22 @@ If `sigv ping` fails, start the daemon from a Niri terminal:
 sigv-daemon >> ~/.cache/sigv-daemon.log 2>&1 &
 ```
 
+### The Settings Bluetooth page hangs or shows "BLUEZ · DAEMON DOWN"
+
+Arch ships `bluetooth.service` disabled. When the daemon is stopped and the unit was
+never enabled, `org.bluez` cannot be D-Bus activated, and a single-shot `bluetoothctl`
+command waits forever instead of returning an error. SIGV bounds those probes and the
+page reports `BLUEZ · DAEMON DOWN`, but live adapter/device state needs the daemon:
+
+```bash
+sudo systemctl enable --now bluetooth
+systemctl is-active bluetooth
+```
+
+Enabling the unit also installs the `dbus-org.bluez.service` alias, so later on-demand
+D-Bus activation succeeds even after the daemon was stopped. `sigv doctor` lists
+`system org.bluez` under "D-Bus services" when the backend is reachable.
+
 ### Niri rejects the config
 
 ```bash

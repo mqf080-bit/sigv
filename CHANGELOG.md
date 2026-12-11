@@ -3,6 +3,20 @@
 All notable changes to SIGV are documented here. This project follows
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Fixed
+
+- The Settings Bluetooth page no longer freezes when `org.bluez` cannot be reached.
+  `bluetoothctl`/`pactl` probes now run with a hard deadline (4 s for BlueZ queries,
+  15 s for generic CLI queries) and Bluetooth hydration/scan/actions run on worker
+  threads instead of the Wayland UI thread.
+- The Bluetooth page shows `BLUEZ · DAEMON DOWN` with the
+  `sudo systemctl enable --now bluetooth` hint when `bluetoothctl` cannot reach the
+  daemon, instead of silently pretending the adapter is powered off.
+- `sigv-bt-keyboard` bounds every `bluetoothctl` call, so session startup cannot stall
+  when the BlueZ daemon is stopped or its D-Bus activation alias is missing.
+
 ## [0.1.1] - 2026-12-10
 
 Patch release for GTK4 accents, Fcitx5/Rime setup, and documentation.

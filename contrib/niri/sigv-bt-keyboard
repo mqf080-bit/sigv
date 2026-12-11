@@ -14,16 +14,27 @@ DRY_RUN=0
 
 command -v bluetoothctl >/dev/null 2>&1 || exit 0
 
+# Bound every BlueZ CLI call. When `org.bluez` cannot be activated (daemon stopped and
+# `bluetooth.service` never enabled) single-shot `bluetoothctl` blocks indefinitely instead
+# of failing; without this guard the rescue script would hang the session startup path.
+bt() {
+    if command -v timeout >/dev/null 2>&1; then
+        timeout 12 bluetoothctl "$@" 2>/dev/null
+    else
+        bluetoothctl "$@" 2>/dev/null
+    fi
+}
+
 if [ "$DRY_RUN" = 0 ]; then
     # BlueZ may have AutoEnable off; the rescue path must at least power the radio on.
-    bluetoothctl power on >/dev/null 2>&1 || true
+    bt power on >/dev/null 2>&1 || true
 fi
 
-devices="$(bluetoothctl devices 2>/dev/null | awk '{print $2}' || true)"
+devices="$(bt devices | awk '{print $2}' || true)"
 [ -n "$devices" ] || exit 0
 
 for mac in $devices; do
-    info="$(bluetoothctl info "$mac" 2>/dev/null || true)"
+    info="$(bt info "$mac" || true)"
     case "$info" in
         *"Icon: input-keyboard"*|*"Icon: input-mouse"*) ;;
         *) continue ;;
@@ -41,7 +52,7 @@ for mac in $devices; do
     fi
     # A keyboard that is physically off/out of range may need a few attempts.
     for _attempt in 1 2 3; do
-        bluetoothctl connect "$mac" >/dev/null 2>&1 && break
+        bt connect "$mac" >/dev/null 2>&1 && break
         sleep 1
     done
 done

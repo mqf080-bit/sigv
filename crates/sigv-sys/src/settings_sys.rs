@@ -8,13 +8,25 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 
 use crate::isolation::{HardwarePolicy, LiveDomain};
+
+/// Upper bound for a generic host query (`nmcli`, `pactl`, ...); rescan calls get the full
+/// budget while still guaranteeing the caller eventually regains control.
+const CMD_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// BlueZ CLI probes are expected to answer in well under a second. A short budget keeps a
+/// wedged single-shot `bluetoothctl` (e.g. `org.bluez` activation failure) from freezing the
+/// settings UI for the full generic timeout.
+const BT_CMD_TIMEOUT: Duration = Duration::from_secs(4);
 
 /* ---------------------------------------------------------------- Audio (PipeWire / pactl) */
 
@@ -34,12 +46,68 @@ pub struct AudioTopology {
     pub live: bool,
 }
 
-fn run_cmd_stdout(bin: &str, args: &[&str]) -> Option<String> {
-    let out = Command::new(bin).args(args).output().ok()?;
-    if !out.status.success() {
+/// Wait for `child`, killing it once `timeout` elapses. `None` means the deadline was hit (or
+/// the child could not be reaped) so callers never block on a stuck hardware CLI.
+fn wait_with_deadline(child: &mut Child, timeout: Duration) -> Option<ExitStatus> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Some(status),
+            Ok(None) => {}
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn run_cmd_stdout_timeout(bin: &str, args: &[&str], timeout: Duration) -> Option<String> {
+    let mut child = Command::new(bin)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    // Drain the pipe on a worker so a chatty command cannot deadlock on a full stdout buffer
+    // while the main thread is watching the deadline.
+    let mut stdout = child.stdout.take()?;
+    let reader = thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stdout.read_to_end(&mut buf);
+        buf
+    });
+    let status = wait_with_deadline(&mut child, timeout)?;
+    let bytes = reader.join().ok()?;
+    if !status.success() {
         return None;
     }
-    Some(String::from_utf8_lossy(&out.stdout).into_owned())
+    Some(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+fn run_cmd_stdout(bin: &str, args: &[&str]) -> Option<String> {
+    run_cmd_stdout_timeout(bin, args, CMD_TIMEOUT)
+}
+
+fn run_status_timeout(bin: &str, args: &[&str], timeout: Duration) -> bool {
+    let Ok(mut child) = Command::new(bin)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return false;
+    };
+    wait_with_deadline(&mut child, timeout).is_some_and(|status| status.success())
 }
 
 /// Deterministic mock PipeWire topology for isolated dev sandboxes and tests.
@@ -536,6 +604,9 @@ pub struct BluetoothState {
     pub devices: Vec<BtDevice>,
     pub codec_profiles: Vec<BtCodecProfile>,
     pub live: bool,
+    /// `false` when `bluetoothctl` could not reach `org.bluez` (daemon down / activation
+    /// broken). The UI uses this to explain the failure instead of pretending the radio is off.
+    pub daemon_reachable: bool,
 }
 
 /// Deterministic mock BlueZ & PipeWire codec state for isolated dev sandboxes and tests.
@@ -597,6 +668,7 @@ pub fn mock_bluetooth_state() -> BluetoothState {
             },
         ],
         live: false,
+        daemon_reachable: true,
     }
 }
 
@@ -606,12 +678,15 @@ pub fn query_bluetooth_state() -> BluetoothState {
         return mock_bluetooth_state();
     }
 
-    let show_raw = run_cmd_stdout("bluetoothctl", &["show"]).unwrap_or_default();
+    let show = run_cmd_stdout_timeout("bluetoothctl", &["show"], BT_CMD_TIMEOUT);
+    let daemon_reachable = show.is_some();
+    let show_raw = show.unwrap_or_default();
     let powered = parse_bt_bool_field(&show_raw, "Powered:").unwrap_or(false);
     let discoverable = parse_bt_bool_field(&show_raw, "Discoverable:").unwrap_or(false);
     let scanning = parse_bt_bool_field(&show_raw, "Discovering:").unwrap_or(false);
 
-    let devs_raw = run_cmd_stdout("bluetoothctl", &["devices"]).unwrap_or_default();
+    let devs_raw =
+        run_cmd_stdout_timeout("bluetoothctl", &["devices"], BT_CMD_TIMEOUT).unwrap_or_default();
     let mut devices = Vec::new();
     for line in devs_raw.lines() {
         let Some(rest) = line.trim().strip_prefix("Device ") else {
@@ -620,7 +695,8 @@ pub fn query_bluetooth_state() -> BluetoothState {
         let Some((mac, name)) = rest.split_once(' ') else {
             continue;
         };
-        let info = run_cmd_stdout("bluetoothctl", &["info", mac]).unwrap_or_default();
+        let info = run_cmd_stdout_timeout("bluetoothctl", &["info", mac], BT_CMD_TIMEOUT)
+            .unwrap_or_default();
         devices.push(parse_bt_device_info(mac, name.trim(), &info));
     }
     devices.sort_by(|a, b| {
@@ -631,7 +707,7 @@ pub fn query_bluetooth_state() -> BluetoothState {
     });
 
     let codec_profiles = if HardwarePolicy::from_env().is_live(LiveDomain::Audio) {
-        run_cmd_stdout("pactl", &["-f", "json", "list", "cards"])
+        run_cmd_stdout_timeout("pactl", &["-f", "json", "list", "cards"], BT_CMD_TIMEOUT)
             .map(|raw| parse_pactl_bt_codecs_json(&raw))
             .unwrap_or_default()
     } else {
@@ -645,6 +721,7 @@ pub fn query_bluetooth_state() -> BluetoothState {
         devices,
         codec_profiles,
         live: true,
+        daemon_reachable,
     }
 }
 
@@ -652,31 +729,36 @@ pub fn set_bt_powered(on: bool) -> bool {
     if !HardwarePolicy::from_env().is_live(LiveDomain::Bt) {
         return false;
     }
-    Command::new("bluetoothctl")
-        .args(["power", if on { "on" } else { "off" }])
-        .status()
-        .is_ok_and(|s| s.success())
+    run_status_timeout(
+        "bluetoothctl",
+        &["power", if on { "on" } else { "off" }],
+        Duration::from_secs(12),
+    )
 }
 
 pub fn set_bt_discoverable(on: bool) -> bool {
     if !HardwarePolicy::from_env().is_live(LiveDomain::Bt) {
         return false;
     }
-    Command::new("bluetoothctl")
-        .args(["discoverable", if on { "on" } else { "off" }])
-        .status()
-        .is_ok_and(|s| s.success())
+    run_status_timeout(
+        "bluetoothctl",
+        &["discoverable", if on { "on" } else { "off" }],
+        Duration::from_secs(6),
+    )
 }
 
 pub fn bt_scan_burst_secs(secs: u32) -> bool {
     if !HardwarePolicy::from_env().is_live(LiveDomain::Bt) {
         return false;
     }
-    let dur = secs.clamp(2, 10).to_string();
-    Command::new("bluetoothctl")
-        .args(["--timeout", &dur, "scan", "on"])
-        .status()
-        .is_ok_and(|s| s.success())
+    let clamped = secs.clamp(2, 10);
+    let dur = clamped.to_string();
+    // Give the requested scan window time to finish, then enforce a hard ceiling.
+    run_status_timeout(
+        "bluetoothctl",
+        &["--timeout", &dur, "scan", "on"],
+        Duration::from_secs(u64::from(clamped) + 8),
+    )
 }
 
 pub fn bt_device_action(mac: &str, action: &str) -> bool {
@@ -689,10 +771,7 @@ pub fn bt_device_action(mac: &str, action: &str) -> bool {
     ) {
         return false;
     }
-    Command::new("bluetoothctl")
-        .args([action, mac])
-        .status()
-        .is_ok_and(|s| s.success())
+    run_status_timeout("bluetoothctl", &[action, mac], Duration::from_secs(25))
 }
 
 pub fn set_bt_card_profile(card_name: &str, profile_id: &str) -> bool {
@@ -702,10 +781,11 @@ pub fn set_bt_card_profile(card_name: &str, profile_id: &str) -> bool {
     {
         return false;
     }
-    Command::new("pactl")
-        .args(["set-card-profile", card_name, profile_id])
-        .status()
-        .is_ok_and(|s| s.success())
+    run_status_timeout(
+        "pactl",
+        &["set-card-profile", card_name, profile_id],
+        Duration::from_secs(8),
+    )
 }
 
 fn parse_bt_bool_field(text: &str, prefix: &str) -> Option<bool> {
@@ -1689,5 +1769,20 @@ mod tests {
 
         let hidden = "[Desktop Entry]\nName=Internal\nNoDisplay=true\nMimeType=image/png;\n";
         assert!(parse_desktop_entry_info(hidden).is_none());
+    }
+
+    #[test]
+    fn command_helpers_time_out_instead_of_hanging() {
+        let start = Instant::now();
+        let out = run_cmd_stdout_timeout("sh", &["-c", "sleep 5"], Duration::from_millis(150));
+        assert!(out.is_none(), "hung child must be killed at the deadline");
+        assert!(
+            start.elapsed() < Duration::from_secs(3),
+            "helper returned only after {:?}",
+            start.elapsed()
+        );
+
+        let ok = run_cmd_stdout_timeout("sh", &["-c", "printf hello"], Duration::from_secs(2));
+        assert_eq!(ok.as_deref(), Some("hello"));
     }
 }
