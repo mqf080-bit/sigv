@@ -4,7 +4,7 @@ This guide targets an **Arch Linux VM running Niri 26.04**. It installs Fcitx5, 
 Rime engine, and the **雾凇拼音 (rime-ice)** schema, then starts Fcitx5 in the Niri
 session and verifies that Chinese input works.
 
-The SIGV v0.1.1 installer installs `fcitx5-im`, `fcitx5-rime`, and the Niri
+The SIGV v0.1.2 installer installs `fcitx5-im`, `fcitx5-rime`, and the Niri
 `spawn-at-startup` line. On **v0.1.0 or older** it installs only the Fcitx5 base
 and does not start it automatically; follow the manual steps below.
 
@@ -42,7 +42,7 @@ Then reload Niri:
 niri msg action load-config-file
 ```
 
-For an existing SIGV v0.1.0 install, add the line manually. v0.1.1 includes it
+For an existing SIGV v0.1.0 install, add the line manually. v0.1.1 and later include it
 in the default `sigv-session.kdl` and appends it during `--with-session`.
 
 Start it once without logging out:
@@ -242,7 +242,7 @@ If Fcitx5 does not start after reboot:
 3. Reload Niri with `niri msg action load-config-file`.
 4. For an immediate workaround, run `fcitx5 -d --replace` and then fix the config.
 
-The SIGV v0.1.1 installer adds this line to fresh `config.kdl` files and
+The SIGV v0.1.2 installer adds this line to fresh `config.kdl` files and
 appends it to existing configs during `--with-session`; if you use
 `--fresh-session-config`, the shipped default already contains it. v0.1.0 did not.
 

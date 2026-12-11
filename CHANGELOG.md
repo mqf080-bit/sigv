@@ -3,7 +3,9 @@
 All notable changes to SIGV are documented here. This project follows
 [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [0.1.2] - 2026-12-11
+
+Hotfix release for the Settings Bluetooth freeze when BlueZ is unreachable.
 
 ### Fixed
 

@@ -13,12 +13,12 @@ Download the latest release bundle from
 [GitHub Releases](https://github.com/mqf080-bit/sigv/releases/latest):
 
 ```bash
-curl -fLO https://github.com/mqf080-bit/sigv/releases/latest/download/sigv-0.1.1-x86_64.tar.gz
+curl -fLO https://github.com/mqf080-bit/sigv/releases/latest/download/sigv-0.1.2-x86_64.tar.gz
 curl -fLO https://github.com/mqf080-bit/sigv/releases/latest/download/sha256sums.txt
 sha256sum -c sha256sums.txt
 
-tar -xzf sigv-0.1.1-x86_64.tar.gz
-cd sigv-0.1.1-x86_64
+tar -xzf sigv-0.1.2-x86_64.tar.gz
+cd sigv-0.1.2-x86_64
 
 ./install.sh --with-session --yes   # fresh Arch/Niri session
 # ./install.sh --with-session --with-nirimod --yes  # optional NiriMod 0.5.0
@@ -45,10 +45,10 @@ See [`CHANGELOG.md`](CHANGELOG.md) for the release notes.
 - [installer documentation](https://github.com/mqf080-bit/sigv/blob/main/contrib/install/README.md) — installer, update,
   uninstall, VM bootstrap, and NiriMod.
 
-## Current Release: `v0.1.1`
+## Current Release: `v0.1.2`
 
-`v0.1.1` is the current Arch Linux + Niri patch release; `v0.1.0` was the first
-formal release. The `design-v1.0` visual, motion, and surface baseline remains
+`v0.1.2` is the current Arch Linux + Niri hotfix release; `v0.1.1` and `v0.1.0`
+precede it. The `design-v1.0` visual, motion, and surface baseline remains
 locked:
 
 - **Design Constitution (`design/`)**
