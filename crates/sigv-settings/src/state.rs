@@ -10,6 +10,7 @@ use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Instant, UNIX_EPOCH};
@@ -28,6 +29,7 @@ use sigv_render::layout::{Element, WidgetId};
 use sigv_render::wallpaper::{decode_wallpaper_image, rasterize_dynamic_image_rgba8};
 use sigv_render::wayland::{Keysym, ShellKeyEvent};
 use sigv_render::xdg_window::{Sender as XdgSender, XdgWindowApp};
+use crate::btpair::{BtPairPrompt, run_session};
 use sigv_sys::settings_sys::{
     AudioTopology, BtDevice, BluetoothState, DefaultAppsState, InputSysState, NetworkState,
     PowerSysState, bt_device_action, bt_device_is_unnamed, bt_scan_burst_secs,
@@ -254,6 +256,23 @@ enum AsyncBackendMsg {
     WallpaperDirPicked(PathBuf),
     WeatherLocation(Result<(String, f64, f64), String>),
     WeatherGeocode(Result<(String, f64, f64), String>),
+    BluetoothPairPrompt {
+        session: u64,
+        prompt: BtPairPrompt,
+    },
+    BluetoothPairFinished {
+        session: u64,
+        state: BluetoothState,
+        message: String,
+        ok: bool,
+    },
+}
+
+/// In-flight Bluetooth pairing prompt shown inline in the Bluetooth domain.
+#[derive(Debug, Clone)]
+pub struct BtPairUi {
+    pub name: String,
+    pub prompt: BtPairPrompt,
 }
 
 /// Complete live state powering the native Wayland `sigv-settings` v2 window.
@@ -312,6 +331,11 @@ pub struct SettingsApp {
     pub bt_show_unnamed: bool,
     /// Lift the default `TOP 10` cap on the Bluetooth device list.
     pub bt_show_all_devices: bool,
+    /// Active passkey/PIN pairing session (keyboard pairing), if any.
+    pub bt_pair: Option<BtPairUi>,
+    pub bt_pair_input: String,
+    bt_pair_tx: Option<Sender<String>>,
+    bt_pair_seq: u64,
 
     pub power_sys: PowerSysState,
     power_loaded: bool,
@@ -428,6 +452,10 @@ impl SettingsApp {
             bt_autoscan_after_load: false,
             bt_show_unnamed: false,
             bt_show_all_devices: false,
+            bt_pair: None,
+            bt_pair_input: String::new(),
+            bt_pair_tx: None,
+            bt_pair_seq: 0,
             power_sys: PowerSysState::default(),
             power_loaded: false,
             input_sys: InputSysState::default(),
@@ -591,6 +619,67 @@ impl SettingsApp {
     /// Devices in display order: connected, then paired, then named, then unnamed. Unnamed
     /// entries are hidden unless the user opts in. Indices stay tied to `bt_state.devices` so
     /// the `bt:dev:*` actions always target the row the user sees.
+    fn start_bt_pairing(&mut self, mac: String, name: String) {
+        let Some(wake) = self.wakeup_tx.clone() else {
+            return;
+        };
+        self.cancel_bt_pairing_quietly();
+        let session = self.bt_pair_seq;
+        let (input_tx, input_rx) = mpsc::channel();
+        self.bt_pair = Some(BtPairUi {
+            name: name.clone(),
+            prompt: BtPairPrompt::Waiting,
+        });
+        self.bt_pair_input.clear();
+        self.bt_pair_tx = Some(input_tx);
+        self.status_banner = Some(format!("Pairing {name}..."));
+        self.status_tag = "PAIRING";
+        let inbox = Arc::clone(&self.async_inbox);
+        thread::spawn(move || {
+            let notify = |prompt: BtPairPrompt| {
+                if let Ok(mut q) = inbox.lock() {
+                    q.push(AsyncBackendMsg::BluetoothPairPrompt { session, prompt });
+                }
+                let _ = wake.send("__async_inbox".to_string());
+            };
+            // Unbuffered stdout: bluetoothctl's agent prompts do not end with a newline,
+            // and a pipe would otherwise hold them until the (blocked) process exits.
+            let (program, args): (&str, &[&str]) = if binary_in_path("stdbuf") {
+                ("stdbuf", &["-o0", "-e0", "bluetoothctl"])
+            } else {
+                ("bluetoothctl", &[])
+            };
+            let outcome = run_session(program, args, &mac, &name, input_rx, notify);
+            let state = query_bluetooth_state();
+            if let Ok(mut q) = inbox.lock() {
+                q.push(AsyncBackendMsg::BluetoothPairFinished {
+                    session,
+                    state,
+                    message: outcome.message,
+                    ok: outcome.ok,
+                });
+            }
+            let _ = wake.send("__async_inbox".to_string());
+        });
+    }
+
+    fn cancel_bt_pairing_quietly(&mut self) {
+        if let Some(tx) = self.bt_pair_tx.take() {
+            let _ = tx.send("__cancel__".into());
+        }
+        self.bt_pair_seq = self.bt_pair_seq.wrapping_add(1);
+        self.bt_pair = None;
+        self.bt_pair_input.clear();
+    }
+
+    pub fn cancel_bt_pairing(&mut self) {
+        if self.bt_pair.is_some() {
+            self.cancel_bt_pairing_quietly();
+            self.status_banner = Some("Cancelling Bluetooth pairing...".into());
+            self.status_tag = "PAIRING";
+        }
+    }
+
     pub fn bt_visible_devices(&self) -> Vec<(usize, &BtDevice)> {
         let mut items: Vec<(usize, &BtDevice)> = self
             .bt_state
@@ -804,6 +893,32 @@ impl SettingsApp {
                         self.status_banner = Some(b);
                         self.status_tag = tag;
                     }
+                }
+                AsyncBackendMsg::BluetoothPairPrompt { session, prompt } => {
+                    if session != self.bt_pair_seq {
+                        continue;
+                    }
+                    let name = self.bt_pair.as_mut().map(|pair| {
+                        pair.prompt = prompt;
+                        pair.name.clone()
+                    });
+                    if let Some(name) = name {
+                        self.status_banner = Some(format!("Pairing {name} — confirm the pairing code"));
+                        self.status_tag = "PAIRING";
+                    }
+                }
+                AsyncBackendMsg::BluetoothPairFinished { session, state, message, ok } => {
+                    if session != self.bt_pair_seq {
+                        continue;
+                    }
+                    self.bt_state = state;
+                    self.bt_loaded = true;
+                    self.bt_scan_busy = false;
+                    self.bt_pair = None;
+                    self.bt_pair_input.clear();
+                    self.bt_pair_tx = None;
+                    self.status_banner = Some(message);
+                    self.status_tag = if ok { "LIVE HARDWARE" } else { "PAIRING FAILED" };
                 }
                 AsyncBackendMsg::Bluetooth { state, banner, tag } => {
                     self.bt_state = state;
@@ -1141,6 +1256,7 @@ impl SettingsApp {
             }
             DomainId::Bluetooth => {
                 let visible = self.bt_visible_devices().len();
+                let pair_h = if self.bt_pair.is_some() { 132.0 } else { 0.0 };
                 let shown = if self.bt_show_all_devices {
                     visible
                 } else {
@@ -1151,7 +1267,7 @@ impl SettingsApp {
                 } else {
                     40.0
                 };
-                320.0 + filter_h + (shown as f32) * 56.0
+                320.0 + pair_h + filter_h + (shown as f32) * 56.0
             }
             DomainId::Audio => {
                 let sinks_h = (self.audio_topo.sinks.len().max(1) as f32) * 56.0;
@@ -2399,6 +2515,47 @@ impl SettingsApp {
             return true;
         }
 
+        // Bluetooth pairing-code prompt actions
+        if action == "bt:pair:cancel" {
+            self.cancel_bt_pairing();
+            return true;
+        }
+        if action == "bt:pair:submit" {
+            let Some(tx) = self.bt_pair_tx.clone() else {
+                return false;
+            };
+            let code = std::mem::take(&mut self.bt_pair_input);
+            if code.trim().is_empty() {
+                self.status_banner = Some("Enter the pairing code before submitting".into());
+                self.status_tag = "PAIRING";
+                return true;
+            }
+            if let Some(pair) = self.bt_pair.as_mut() {
+                pair.prompt = BtPairPrompt::Waiting;
+            }
+            let _ = tx.send(code.trim().to_string());
+            self.status_banner = Some("Pairing code sent; waiting for the keyboard...".into());
+            self.status_tag = "PAIRING";
+            return true;
+        }
+        if action == "bt:pair:confirm" || action == "bt:pair:deny" {
+            let Some(tx) = self.bt_pair_tx.clone() else {
+                return false;
+            };
+            let answer = if action == "bt:pair:confirm" { "yes" } else { "no" };
+            if let Some(pair) = self.bt_pair.as_mut() {
+                pair.prompt = BtPairPrompt::Waiting;
+            }
+            let _ = tx.send(answer.to_string());
+            self.status_banner = Some(if action == "bt:pair:confirm" {
+                "Passkey confirmed; finishing pairing...".into()
+            } else {
+                "Passkey rejected".into()
+            });
+            self.status_tag = "PAIRING";
+            return true;
+        }
+
         // Bluetooth discovery-list filters (named/unnamed, top-10 cap)
         if action == "bt:filter:unnamed" {
             self.bt_show_unnamed = !self.bt_show_unnamed;
@@ -2416,6 +2573,17 @@ impl SettingsApp {
             && let Some(dev) = self.bt_state.devices.get(idx).cloned()
         {
             if self.bt_state.live {
+                if verb == "pair" {
+                    if !self.bt_state.daemon_reachable {
+                        self.status_banner = Some(
+                            "BlueZ daemon is not reachable. Start bluetooth.service first.".into(),
+                        );
+                        self.status_tag = "PAIRING FAILED";
+                        return true;
+                    }
+                    self.start_bt_pairing(dev.mac.clone(), dev.name.clone());
+                    return true;
+                }
                 let verb_s = verb.to_string();
                 let mac = dev.mac.clone();
                 let name = dev.name.clone();
@@ -3398,6 +3566,77 @@ impl XdgWindowApp for SettingsApp {
             }
             return false;
         }
+        if let Some(prompt) = self.bt_pair.as_ref().map(|pair| pair.prompt.clone()) {
+            let numeric_only = matches!(prompt, BtPairPrompt::Passkey);
+            match prompt {
+                BtPairPrompt::Waiting => {
+                    if event.keysym == Keysym::Escape {
+                        self.cancel_bt_pairing();
+                        return true;
+                    }
+                    return false;
+                }
+                BtPairPrompt::Pin | BtPairPrompt::Passkey => {
+                    match event.keysym {
+                        Keysym::Escape => {
+                            self.cancel_bt_pairing();
+                            return true;
+                        }
+                        Keysym::BackSpace => {
+                            self.bt_pair_input.pop();
+                            return true;
+                        }
+                        Keysym::Return | Keysym::KP_Enter => {
+                            return self.handle_custom_action("bt:pair:submit", now);
+                        }
+                        _ => {
+                            if !event.ctrl
+                                && !event.alt
+                                && let Some(txt) = event.utf8.as_deref()
+                            {
+                                let clean: String = txt
+                                    .chars()
+                                    .filter(|ch| {
+                                        ch.is_ascii_digit()
+                                            || (!numeric_only && ch.is_ascii_alphabetic())
+                                    })
+                                    .collect();
+                                if !clean.is_empty()
+                                    && self.bt_pair_input.chars().count() < 16
+                                {
+                                    self.bt_pair_input.push_str(&clean);
+                                }
+                                return true;
+                            }
+                        }
+                    }
+                    return true;
+                }
+                BtPairPrompt::Confirm(_) | BtPairPrompt::Authorize(_) => {
+                    match event.keysym {
+                        Keysym::Escape => {
+                            let _ = self.handle_custom_action("bt:pair:deny", now);
+                            return true;
+                        }
+                        Keysym::Return | Keysym::KP_Enter => {
+                            let _ = self.handle_custom_action("bt:pair:confirm", now);
+                            return true;
+                        }
+                        _ => {
+                            if let Some(txt) = event.utf8.as_deref() {
+                                if txt.eq_ignore_ascii_case("y") {
+                                    let _ = self.handle_custom_action("bt:pair:confirm", now);
+                                } else if txt.eq_ignore_ascii_case("n") {
+                                    let _ = self.handle_custom_action("bt:pair:deny", now);
+                                }
+                            }
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+
         if self.wifi_pass_ssid.is_some() {
             match event.keysym {
                 Keysym::BackSpace => {

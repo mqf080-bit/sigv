@@ -9,6 +9,7 @@
 //!   mineral film grain, crisp `1.2x`/`1.25x` fractional scaling, and atomic TOML persistence
 //!   that triggers `sigv-daemon`'s `inotify` hot-reload.
 
+mod btpair;
 mod state;
 mod ui;
 
@@ -762,6 +763,59 @@ mod tests {
         assert!(app.audio_topo.sources[1].is_default);
         assert!(app.on_click(WidgetId::Custom("audio:mic_mute".into()), now));
         assert!(app.mic_muted);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bluetooth_pairing_prompt_renders() {
+        let mut renderer = match OffscreenRenderer::new() {
+            Ok(r) => r,
+            Err(SnapshotError::Gpu(_)) => {
+                eprintln!("skipping bluetooth_pairing_prompt_renders: no GPU adapter");
+                return;
+            }
+            Err(err) => panic!("unexpected OffscreenRenderer init error: {err}"),
+        };
+        let dir = temp_config_dir("bt-pair-prompt");
+        let mut app = SettingsApp::load(dir.clone(), Some(DomainId::Bluetooth), None);
+        app.inject_mock_backends();
+        app.bt_pair = Some(crate::state::BtPairUi {
+            name: "Keychron K3".into(),
+            prompt: crate::btpair::BtPairPrompt::Confirm("123456".into()),
+        });
+        let out = PathBuf::from("/tmp/sigv-bt-pair-confirm.png");
+        renderer
+            .render_element_to_png(
+                app.build(1280.0, 800.0, 1.25, Instant::now()),
+                1280,
+                800,
+                1.25,
+                Rgba8::rgb(12, 13, 15),
+                SceneInteraction::default(),
+                &out,
+            )
+            .expect("render pairing confirm png");
+        assert!(out.exists());
+
+        app.bt_pair = Some(crate::state::BtPairUi {
+            name: "Keychron K3".into(),
+            prompt: crate::btpair::BtPairPrompt::Pin,
+        });
+        app.bt_pair_input = "4821".into();
+        let out = PathBuf::from("/tmp/sigv-bt-pair-pin.png");
+        renderer
+            .render_element_to_png(
+                app.build(1280.0, 800.0, 1.25, Instant::now()),
+                1280,
+                800,
+                1.25,
+                Rgba8::rgb(12, 13, 15),
+                SceneInteraction::default(),
+                &out,
+            )
+            .expect("render pairing pin png");
+        assert!(out.exists());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

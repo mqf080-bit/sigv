@@ -28,7 +28,8 @@ use sigv_render::{PhysicalRect, snap_hairline_px};
 
 use sigv_sys::settings_sys::{BtDevice, bt_device_is_unnamed};
 
-use crate::state::{DomainId, InspectorMode, NAV_GROUPS, SettingsApp, WeatherField};
+use crate::btpair::BtPairPrompt;
+use crate::state::{BtPairUi, DomainId, InspectorMode, NAV_GROUPS, SettingsApp, WeatherField};
 
 fn cid(s: impl Into<String>) -> WidgetId {
     WidgetId::Custom(s.into())
@@ -2496,10 +2497,10 @@ fn bt_kind_label(dev: &BtDevice) -> &'static str {
             0x02 => return "PHONE",
             0x04 => return "AUDIO",
             0x05 => {
-                return match (class >> 4) & 0x03 {
-                    0x01 => "KEYBOARD",
-                    0x02 => "MOUSE",
-                    0x03 => "KEYBOARD",
+                return match (class >> 2) & 0x3f {
+                    0x10 => "KEYBOARD",
+                    0x20 => "MOUSE",
+                    0x30 => "KEYBOARD",
                     _ => "PERIPHERAL",
                 };
             }
@@ -2508,6 +2509,104 @@ fn bt_kind_label(dev: &BtDevice) -> &'static str {
         }
     }
     "DEVICE"
+}
+
+fn build_bt_pair_box(app: &SettingsApp, v2: &V2Tokens, pair: &BtPairUi) -> Element {
+    let name = pair.name.clone();
+    let (headline, hint) = match &pair.prompt {
+        BtPairPrompt::Waiting => (
+            format!("PAIRING · {name}"),
+            "Waiting for the keyboard to request a passkey…".to_string(),
+        ),
+        BtPairPrompt::Pin => (
+            format!("PAIR WITH {name} · ENTER PIN"),
+            "Type the PIN requested by the keyboard, then press Enter.".to_string(),
+        ),
+        BtPairPrompt::Passkey => (
+            format!("PAIR WITH {name} · ENTER PASSKEY"),
+            "Type the six-digit passkey requested by the keyboard.".to_string(),
+        ),
+        BtPairPrompt::Confirm(_) => (
+            format!("PAIR WITH {name} · CONFIRM PASSKEY"),
+            "Enter this code on the keyboard, then confirm pairing.".to_string(),
+        ),
+        BtPairPrompt::Authorize(service) => (
+            format!("PAIR WITH {name} · AUTHORIZE"),
+            format!("Allow the keyboard to use service {service}?"),
+        ),
+    };
+
+    let mut panel = col()
+        .full_w()
+        .p(14.0)
+        .gap(10.0)
+        .bg(v2.zone_deep)
+        .border_all(1.0, v2.sig_vivid)
+        .child(
+            row().full_w().align_center().children([
+                text(headline, FontRole::Mono, 9.5, v2.sig_vivid),
+                spacer(),
+                text("ESC CANCEL", FontRole::Mono, 8.5, v2.text_muted),
+            ]),
+        )
+        .child(text(hint, FontRole::Mono, 10.0, v2.text_secondary));
+
+    match &pair.prompt {
+        BtPairPrompt::Waiting => {
+            panel = panel.child(
+                row()
+                    .full_w()
+                    .align_center()
+                    .gap(8.0)
+                    .children([action_chip("CANCEL", false, "bt:pair:cancel".into(), v2)]),
+            );
+        }
+        BtPairPrompt::Pin | BtPairPrompt::Passkey => {
+            let placeholder = if app.bt_pair_input.is_empty() {
+                "Type pairing code and press Enter..."
+            } else {
+                app.bt_pair_input.as_str()
+            };
+            let input_color = if app.bt_pair_input.is_empty() {
+                v2.text_muted
+            } else {
+                v2.text_primary
+            };
+            panel = panel.child(row().full_w().align_center().gap(8.0).children([
+                row()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .h(30.0)
+                    .px(10.0)
+                    .align_center()
+                    .gap(4.0)
+                    .bg(v2.surface_base_solid)
+                    .border_all(1.0, v2.sig_vivid)
+                    .children([
+                        text(placeholder, FontRole::Mono, 11.0, input_color),
+                        row().w(2.0).h(13.0).bg(v2.sig_vivid),
+                    ]),
+                action_chip("SUBMIT", true, "bt:pair:submit".into(), v2),
+                action_chip("CANCEL", false, "bt:pair:cancel".into(), v2),
+            ]));
+        }
+        BtPairPrompt::Confirm(code) => {
+            panel = panel.child(row().full_w().align_center().gap(10.0).children([
+                text(code, FontRole::Mono, 24.0, v2.sig_vivid),
+                spacer(),
+                action_chip("CONFIRM", true, "bt:pair:confirm".into(), v2),
+                action_chip("REJECT", false, "bt:pair:deny".into(), v2),
+            ]));
+        }
+        BtPairPrompt::Authorize(_) => {
+            panel = panel.child(row().full_w().align_center().gap(8.0).children([
+                spacer(),
+                action_chip("ALLOW", true, "bt:pair:confirm".into(), v2),
+                action_chip("DENY", false, "bt:pair:deny".into(), v2),
+            ]));
+        }
+    }
+    panel
 }
 
 fn build_bluetooth_domain(app: &SettingsApp, v2: &V2Tokens) -> Element {
@@ -2795,10 +2894,11 @@ fn build_bluetooth_domain(app: &SettingsApp, v2: &V2Tokens) -> Element {
         ));
     }
 
-    col()
-        .full_w()
-        .gap(18.0)
-        .children([adapter_sec, dev_sec, codec_sec])
+    let mut root = col().full_w().gap(18.0).child(adapter_sec);
+    if let Some(pair) = &app.bt_pair {
+        root = root.child(build_bt_pair_box(app, v2, pair));
+    }
+    root.child(dev_sec).child(codec_sec)
 }
 
 fn build_audio_domain(app: &SettingsApp, v2: &V2Tokens) -> Element {
