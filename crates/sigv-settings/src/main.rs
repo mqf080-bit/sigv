@@ -767,6 +767,43 @@ mod tests {
     }
 
     #[test]
+    fn bluetooth_discovery_hides_unnamed_and_orders_paired_first() {
+        let dir = temp_config_dir("bt-discovery-filter");
+        let mut app = SettingsApp::load(dir.clone(), Some(DomainId::Appearance), None);
+        app.inject_mock_backends();
+        app.domain = DomainId::Bluetooth;
+
+        // Mock order: connected headset, paired mouse, unpaired AirPods.
+        let visible = app.bt_visible_devices();
+        assert_eq!(visible.len(), 3);
+        assert_eq!(visible[0].0, 0);
+        assert_eq!(visible[1].0, 1);
+        assert_eq!(visible[2].0, 2);
+
+        app.bt_state
+            .devices
+            .push(sigv_sys::settings_sys::BtDevice {
+                mac: "4D:46:6C:E3:0D:E4".into(),
+                name: "4D-46-6C-E3-0D-E4".into(),
+                paired: false,
+                trusted: false,
+                connected: false,
+                battery_pct: None,
+                class: None,
+            });
+        assert_eq!(app.bt_unnamed_count(), 1);
+        assert_eq!(app.bt_visible_devices().len(), 3);
+
+        let now = Instant::now();
+        assert!(app.on_click(WidgetId::Custom("bt:filter:unnamed".into()), now));
+        assert_eq!(app.bt_visible_devices().len(), 4);
+        assert!(app.on_click(WidgetId::Custom("bt:filter:unnamed".into()), now));
+        assert_eq!(app.bt_visible_devices().len(), 3);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn s2_part1_visual_snapshots() {
         let mut renderer = match OffscreenRenderer::new() {
             Ok(r) => r,

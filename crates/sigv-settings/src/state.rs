@@ -29,13 +29,14 @@ use sigv_render::wallpaper::{decode_wallpaper_image, rasterize_dynamic_image_rgb
 use sigv_render::wayland::{Keysym, ShellKeyEvent};
 use sigv_render::xdg_window::{Sender as XdgSender, XdgWindowApp};
 use sigv_sys::settings_sys::{
-    AudioTopology, BluetoothState, DefaultAppsState, InputSysState, NetworkState, PowerSysState,
-    bt_device_action, bt_scan_burst_secs, connect_wifi_network, disconnect_wifi_network,
-    forget_wifi_network, launch_fcitx5_configtool, query_audio_topology, query_bluetooth_state,
-    query_default_apps, query_input_state, query_network_state, query_power_state,
-    set_battery_charge_threshold, set_bt_card_profile, set_bt_discoverable, set_bt_powered,
-    set_default_app_slot, set_default_audio_sink, set_default_audio_source, set_power_profile_sys,
-    set_wifi_radio, toggle_fcitx5_im, toggle_vpn_connection,
+    AudioTopology, BtDevice, BluetoothState, DefaultAppsState, InputSysState, NetworkState,
+    PowerSysState, bt_device_action, bt_device_is_unnamed, bt_scan_burst_secs,
+    connect_wifi_network, disconnect_wifi_network, forget_wifi_network, launch_fcitx5_configtool,
+    query_audio_topology, query_bluetooth_state, query_default_apps, query_input_state,
+    query_network_state, query_power_state, set_battery_charge_threshold, set_bt_card_profile,
+    set_bt_discoverable, set_bt_powered, set_default_app_slot, set_default_audio_sink,
+    set_default_audio_source, set_power_profile_sys, set_wifi_radio, toggle_fcitx5_im,
+    toggle_vpn_connection,
 };
 
 use crate::ui::build_settings_window;
@@ -307,6 +308,10 @@ pub struct SettingsApp {
     /// Set when an async Bluetooth load is kicked off so the first successful read can
     /// follow up with the usual 5-second discovery burst (without re-arming on every scan).
     bt_autoscan_after_load: bool,
+    /// Reveal nearby BLE devices that advertise no name (BlueZ aliases them to their MAC).
+    pub bt_show_unnamed: bool,
+    /// Lift the default `TOP 10` cap on the Bluetooth device list.
+    pub bt_show_all_devices: bool,
 
     pub power_sys: PowerSysState,
     power_loaded: bool,
@@ -421,6 +426,8 @@ impl SettingsApp {
             bt_loaded: false,
             bt_scan_busy: false,
             bt_autoscan_after_load: false,
+            bt_show_unnamed: false,
+            bt_show_all_devices: false,
             power_sys: PowerSysState::default(),
             power_loaded: false,
             input_sys: InputSysState::default(),
@@ -570,6 +577,36 @@ impl SettingsApp {
             self.bt_loaded = true;
             self.bt_scan_busy = false;
         }
+    }
+
+    /// Number of discovered devices whose BlueZ name is just their address (unusable as a label).
+    pub fn bt_unnamed_count(&self) -> usize {
+        self.bt_state
+            .devices
+            .iter()
+            .filter(|dev| bt_device_is_unnamed(dev))
+            .count()
+    }
+
+    /// Devices in display order: connected, then paired, then named, then unnamed. Unnamed
+    /// entries are hidden unless the user opts in. Indices stay tied to `bt_state.devices` so
+    /// the `bt:dev:*` actions always target the row the user sees.
+    pub fn bt_visible_devices(&self) -> Vec<(usize, &BtDevice)> {
+        let mut items: Vec<(usize, &BtDevice)> = self
+            .bt_state
+            .devices
+            .iter()
+            .enumerate()
+            .filter(|(_, dev)| self.bt_show_unnamed || !bt_device_is_unnamed(dev))
+            .collect();
+        items.sort_by(|(_, a), (_, b)| {
+            b.connected
+                .cmp(&a.connected)
+                .then_with(|| b.paired.cmp(&a.paired))
+                .then_with(|| bt_device_is_unnamed(a).cmp(&bt_device_is_unnamed(b)))
+                .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
+        });
+        items
     }
 
     pub fn refresh_power(&mut self) {
@@ -1103,8 +1140,18 @@ impl SettingsApp {
                 300.0 + pass_h + aps_h + vpns_h
             }
             DomainId::Bluetooth => {
-                let devs_h = (self.bt_state.devices.len().min(10) as f32) * 56.0;
-                320.0 + devs_h
+                let visible = self.bt_visible_devices().len();
+                let shown = if self.bt_show_all_devices {
+                    visible
+                } else {
+                    visible.min(10)
+                };
+                let filter_h = if self.bt_state.devices.is_empty() {
+                    0.0
+                } else {
+                    40.0
+                };
+                320.0 + filter_h + (shown as f32) * 56.0
             }
             DomainId::Audio => {
                 let sinks_h = (self.audio_topo.sinks.len().max(1) as f32) * 56.0;
@@ -2349,6 +2396,16 @@ impl SettingsApp {
                 ));
                 self.status_tag = "ISOLATED MOCK";
             }
+            return true;
+        }
+
+        // Bluetooth discovery-list filters (named/unnamed, top-10 cap)
+        if action == "bt:filter:unnamed" {
+            self.bt_show_unnamed = !self.bt_show_unnamed;
+            return true;
+        }
+        if action == "bt:filter:all" {
+            self.bt_show_all_devices = !self.bt_show_all_devices;
             return true;
         }
 

@@ -26,6 +26,8 @@ use sigv_render::layout::{
 use sigv_render::tokens::{V2Metrics, V2Tokens};
 use sigv_render::{PhysicalRect, snap_hairline_px};
 
+use sigv_sys::settings_sys::{BtDevice, bt_device_is_unnamed};
+
 use crate::state::{DomainId, InspectorMode, NAV_GROUPS, SettingsApp, WeatherField};
 
 fn cid(s: impl Into<String>) -> WidgetId {
@@ -2452,6 +2454,62 @@ fn build_network_domain(app: &SettingsApp, v2: &V2Tokens) -> Element {
     col().full_w().gap(18.0).children(sections)
 }
 
+/// Coarse device class for the discovery list, so a wall of MAC addresses becomes
+/// recognizable rows (`WATCH`, `TV`, `MOUSE`, ...). Name keywords win over Class of Device
+/// because BlueZ often reports class 0 for BLE-only peripherals.
+fn bt_kind_label(dev: &BtDevice) -> &'static str {
+    if bt_device_is_unnamed(dev) {
+        return "UNKNOWN";
+    }
+    let name = dev.name.to_ascii_lowercase();
+    let has = |needle: &str| name.contains(needle);
+    if has("keyboard") || has("kbd") {
+        return "KEYBOARD";
+    }
+    if has("mouse") || has("trackball") || has("touchpad") {
+        return "MOUSE";
+    }
+    if has("watch") || has("band") {
+        return "WATCH";
+    }
+    if has("scale") {
+        return "SCALE";
+    }
+    if has("buds") || has("airpods") || has("headphone") || has("headset") || has("earbud") {
+        return "HEADSET";
+    }
+    if has("speaker") || has("soundbar") || has("sonos") {
+        return "SPEAKER";
+    }
+    if has("tv") || has("bravia") {
+        return "TV";
+    }
+    if has("phone") {
+        return "PHONE";
+    }
+    if has("laptop") || has("notebook") || has("computer") || has("pc") {
+        return "COMPUTER";
+    }
+    if let Some(class) = dev.class {
+        match (class >> 8) & 0x1f {
+            0x01 => return "COMPUTER",
+            0x02 => return "PHONE",
+            0x04 => return "AUDIO",
+            0x05 => {
+                return match (class >> 4) & 0x03 {
+                    0x01 => "KEYBOARD",
+                    0x02 => "MOUSE",
+                    0x03 => "KEYBOARD",
+                    _ => "PERIPHERAL",
+                };
+            }
+            0x07 => return "WEARABLE",
+            _ => {}
+        }
+    }
+    "DEVICE"
+}
+
 fn build_bluetooth_domain(app: &SettingsApp, v2: &V2Tokens) -> Element {
     let mode_tag = if !app.bt_state.live {
         "BLUEZ · ISOLATED MOCK"
@@ -2488,13 +2546,61 @@ fn build_bluetooth_domain(app: &SettingsApp, v2: &V2Tokens) -> Element {
         ),
     ]);
 
-    let dev_tag = format!("{} DEVICES", app.bt_state.devices.len());
+    let total = app.bt_state.devices.len();
+    let unnamed = app.bt_unnamed_count();
+    let named = total.saturating_sub(unnamed);
+    let dev_tag = if unnamed > 0 {
+        format!("{total} DEVICES · {named} NAMED")
+    } else {
+        format!("{total} DEVICES")
+    };
     let mut dev_sec = col().full_w().child(section_kicker(
         "02",
         "PAIRED & DISCOVERED PERIPHERALS",
         Some(&dev_tag),
         v2,
     ));
+
+    let visible = app.bt_visible_devices();
+    if total > 0 {
+        let mut filters = row()
+            .full_w()
+            .px(12.0)
+            .py(8.0)
+            .align_center()
+            .gap(6.0)
+            .border_bottom(1.0, v2.hair_soft);
+        let mut has_filter = false;
+        if unnamed > 0 {
+            let label = if app.bt_show_unnamed {
+                format!("HIDE UNNAMED ({unnamed})")
+            } else {
+                format!("SHOW UNNAMED ({unnamed})")
+            };
+            filters = filters.child(action_chip(&label, false, "bt:filter:unnamed".into(), v2));
+            has_filter = true;
+        }
+        if visible.len() > 10 || app.bt_show_all_devices {
+            let label = if app.bt_show_all_devices {
+                "TOP 10".to_string()
+            } else {
+                format!("SHOW ALL ({})", visible.len())
+            };
+            filters = filters.child(action_chip(&label, false, "bt:filter:all".into(), v2));
+            has_filter = true;
+        }
+        if has_filter {
+            filters = filters
+                .child(spacer())
+                .child(text(
+                    "Pair only devices you recognize.",
+                    FontRole::Mono,
+                    9.0,
+                    v2.text_muted,
+                ));
+            dev_sec = dev_sec.child(filters);
+        }
+    }
 
     if !app.bt_state.powered {
         let message = if app.bt_state.live && !app.bt_state.daemon_reachable {
@@ -2511,7 +2617,7 @@ fn build_bluetooth_domain(app: &SettingsApp, v2: &V2Tokens) -> Element {
                 .border_bottom(1.0, v2.hair_soft)
                 .child(text(message, FontRole::Mono, 10.0, v2.text_muted)),
         );
-    } else if app.bt_state.devices.is_empty() {
+    } else if total == 0 {
         dev_sec = dev_sec.child(
             row()
                 .full_w()
@@ -2524,8 +2630,24 @@ fn build_bluetooth_domain(app: &SettingsApp, v2: &V2Tokens) -> Element {
                     v2.text_muted,
                 )),
         );
+    } else if visible.is_empty() {
+        let message = format!(
+            "No named devices nearby. {unnamed} unnamed device(s) are hidden — use SHOW UNNAMED."
+        );
+        dev_sec = dev_sec.child(
+            row()
+                .full_w()
+                .py(14.0)
+                .border_bottom(1.0, v2.hair_soft)
+                .child(text(&message, FontRole::Mono, 10.0, v2.text_muted)),
+        );
     } else {
-        for (idx, dev) in app.bt_state.devices.iter().take(10).enumerate() {
+        let shown = if app.bt_show_all_devices {
+            visible.len()
+        } else {
+            visible.len().min(10)
+        };
+        for &(idx, dev) in visible.iter().take(shown) {
             let state_label = if dev.connected {
                 "CONNECTED"
             } else if dev.paired {
@@ -2533,9 +2655,15 @@ fn build_bluetooth_domain(app: &SettingsApp, v2: &V2Tokens) -> Element {
             } else {
                 "DISCOVERED"
             };
+            let kind = bt_kind_label(dev);
             let meta_line = match dev.battery_pct {
-                Some(pct) => format!("{} · {} · BAT {}%", dev.mac, state_label, pct),
-                None => format!("{} · {}", dev.mac, state_label),
+                Some(pct) => format!("{kind} · {} · {} · BAT {}%", dev.mac, state_label, pct),
+                None => format!("{kind} · {} · {}", dev.mac, state_label),
+            };
+            let title = if bt_device_is_unnamed(dev) {
+                "UNNAMED DEVICE"
+            } else {
+                dev.name.as_str()
             };
 
             let mut actions = row().align_center().gap(6.0).shrink(0.0);
@@ -2598,7 +2726,7 @@ fn build_bluetooth_domain(app: &SettingsApp, v2: &V2Tokens) -> Element {
                         ),
                         col().grow(1.0).min_w(0.0).gap(2.0).children([
                             text(
-                                &dev.name,
+                                title,
                                 if dev.connected {
                                     FontRole::SansMedium
                                 } else {

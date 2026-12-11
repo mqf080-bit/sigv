@@ -586,6 +586,9 @@ pub struct BtDevice {
     pub trusted: bool,
     pub connected: bool,
     pub battery_pct: Option<u8>,
+    /// Bluetooth Class of Device (`Class:` in `bluetoothctl info`), used by the settings
+    /// UI to label headphones/keyboards/wearables instead of showing bare MAC addresses.
+    pub class: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -623,6 +626,7 @@ pub fn mock_bluetooth_state() -> BluetoothState {
                 trusted: true,
                 connected: true,
                 battery_pct: Some(86),
+                class: Some(0x0024_0404),
             },
             BtDevice {
                 mac: "E4:5F:01:AA:BB:CC".into(),
@@ -631,6 +635,7 @@ pub fn mock_bluetooth_state() -> BluetoothState {
                 trusted: true,
                 connected: false,
                 battery_pct: None,
+                class: Some(0x0000_0580),
             },
             BtDevice {
                 mac: "3C:22:FB:99:88:77".into(),
@@ -639,6 +644,7 @@ pub fn mock_bluetooth_state() -> BluetoothState {
                 trusted: false,
                 connected: false,
                 battery_pct: None,
+                class: Some(0x0024_0404),
             },
         ],
         codec_profiles: vec![
@@ -803,6 +809,7 @@ fn parse_bt_device_info(mac: &str, fallback_name: &str, info: &str) -> BtDevice 
     let mut trusted = false;
     let mut connected = false;
     let mut battery_pct = None;
+    let mut class = None;
 
     for line in info.lines() {
         let t = line.trim();
@@ -817,6 +824,9 @@ fn parse_bt_device_info(mac: &str, fallback_name: &str, info: &str) -> BtDevice 
             trusted = rest.trim().eq_ignore_ascii_case("yes");
         } else if let Some(rest) = t.strip_prefix("Connected:") {
             connected = rest.trim().eq_ignore_ascii_case("yes");
+        } else if let Some(rest) = t.strip_prefix("Class:") {
+            let raw = rest.split_whitespace().next().unwrap_or_default();
+            class = u32::from_str_radix(raw.trim_start_matches("0x"), 16).ok();
         } else if let Some(rest) = t.strip_prefix("Battery Percentage:")
             && let Some(start) = rest.find('(')
             && let Some(end) = rest[start + 1..].find(')')
@@ -833,7 +843,26 @@ fn parse_bt_device_info(mac: &str, fallback_name: &str, info: &str) -> BtDevice 
         trusted,
         connected,
         battery_pct,
+        class,
     }
+}
+
+/// BlueZ falls back to the address (or a dashed variant) when a device advertises no name,
+/// which turns a room full of BLE beacons into a wall of MAC addresses. The settings UI
+/// hides these by default and labels them explicitly when revealed.
+pub fn bt_device_is_unnamed(dev: &BtDevice) -> bool {
+    let name = dev.name.trim();
+    if name.is_empty() {
+        return true;
+    }
+    let norm = |raw: &str| -> String {
+        raw.chars()
+            .filter(|c| c.is_ascii_hexdigit())
+            .map(|c| c.to_ascii_lowercase())
+            .collect()
+    };
+    let name_key = norm(name);
+    !name_key.is_empty() && name_key == norm(&dev.mac)
 }
 
 fn parse_pactl_bt_codecs_json(raw: &str) -> Vec<BtCodecProfile> {
@@ -1739,6 +1768,7 @@ mod tests {
     fn parses_bluetoothctl_device_info_with_battery() {
         let info = "Device AC:80:0A:11:22:33\n\
                     \tAlias: WH-1000XM5\n\
+                    \tClass: 0x00240404 (2360324)\n\
                     \tPaired: yes\n\
                     \tTrusted: yes\n\
                     \tConnected: yes\n\
@@ -1747,6 +1777,34 @@ mod tests {
         assert_eq!(dev.name, "WH-1000XM5");
         assert!(dev.paired && dev.trusted && dev.connected);
         assert_eq!(dev.battery_pct, Some(86));
+        assert_eq!(dev.class, Some(0x0024_0404));
+        assert!(!bt_device_is_unnamed(&dev));
+    }
+
+    #[test]
+    fn treats_mac_aliases_as_unnamed_but_keeps_real_names() {
+        let dashed = BtDevice {
+            mac: "4D:46:6C:E3:0D:E4".into(),
+            name: "4D-46-6C-E3-0D-E4".into(),
+            paired: false,
+            trusted: false,
+            connected: false,
+            battery_pct: None,
+            class: None,
+        };
+        assert!(bt_device_is_unnamed(&dashed));
+
+        let named = BtDevice {
+            name: "LOGI M240".into(),
+            ..dashed.clone()
+        };
+        assert!(!bt_device_is_unnamed(&named));
+
+        let empty = BtDevice {
+            name: String::new(),
+            ..dashed
+        };
+        assert!(bt_device_is_unnamed(&empty));
     }
 
     #[test]
