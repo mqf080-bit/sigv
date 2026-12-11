@@ -3,6 +3,28 @@
 All notable changes to SIGV are documented here. This project follows
 [Semantic Versioning](https://semver.org/).
 
+## [0.1.3] - 2026-12-11
+
+Bluetooth follow-up to the v0.1.2 hotfix: readable discovery and keyboard pairing prompts.
+
+### Added
+
+- Bluetooth keyboard pairing now drives an interactive BlueZ agent instead of a one-shot
+  `bluetoothctl pair`. The settings page shows a passkey panel for DisplayPasskey
+  (type the code on the keyboard), ConfirmPasskey, PIN/passkey entry, and service
+  authorization, with cancel, a 180 s timeout, and automatic trust/connect on success.
+- Discovery rows carry a device type (keyboard, mouse, headset, TV, scale, ...) derived
+  from the advertised name or Class of Device.
+
+### Fixed
+
+- Devices whose BlueZ name is just a MAC alias are hidden behind `SHOW UNNAMED (N)`
+  instead of filling the list with address rows; connected and paired devices sort first.
+- The device list is capped at `TOP 10` with an explicit `SHOW ALL (N)` toggle instead of
+  silently truncating, and the section tag reports `N DEVICES · M NAMED`.
+- `trust` is applied after the interactive pairing session exits, so a freshly paired
+  keyboard is actually trusted for the `sigv-bt-keyboard` reconnect path.
+
 ## [0.1.2] - 2026-12-11
 
 Hotfix release for the Settings Bluetooth freeze when BlueZ is unreachable.
