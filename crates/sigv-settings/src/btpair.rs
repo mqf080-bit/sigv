@@ -20,6 +20,8 @@ pub enum BtPairPrompt {
     Pin,
     /// The peer wants a six-digit passkey typed on the host.
     Passkey,
+    /// BlueZ displays a passkey that the user must type on the keyboard (DisplayPasskey).
+    DisplayPasskey(String),
     /// BlueZ shows a passkey that must match the value typed on the keyboard.
     Confirm(String),
     /// The peer asks whether this host may use one of its services.
@@ -104,7 +106,13 @@ pub fn run_session(
         }
         match event_rx.recv_timeout(Duration::from_millis(250)) {
             Ok(PairEvent::Prompt(prompt)) => {
+                let needs_answer = !matches!(prompt, BtPairPrompt::DisplayPasskey(_));
                 notify(prompt);
+                if !needs_answer {
+                    // DisplayPasskey: the user types the code on the keyboard; pairing
+                    // continues on its own, so keep watching for the Done event.
+                    continue;
+                }
                 match input_rx.recv_timeout(Duration::from_secs(180)) {
                     Ok(answer) if answer == "__cancel__" => {
                         let _ = writeln!(stdin, "cancel");
@@ -137,6 +145,9 @@ pub fn run_session(
         }
     }
 
+    if debug_enabled() {
+        eprintln!("[btpair] mac={mac} name={name} ok={ok} message={message}");
+    }
     if ok {
         for cmd in [format!("trust {mac}"), format!("connect {mac}"), "quit".into()] {
             let _ = writeln!(stdin, "{cmd}");
@@ -153,6 +164,10 @@ pub fn run_session(
     PairOutcome { ok, message }
 }
 
+fn debug_enabled() -> bool {
+    std::env::var_os("SIGV_BT_DEBUG").is_some()
+}
+
 fn read_events(mut stdout: ChildStdout, tx: Sender<PairEvent>) {
     let mut buf = [0u8; 512];
     let mut pending = String::new();
@@ -161,6 +176,9 @@ fn read_events(mut stdout: ChildStdout, tx: Sender<PairEvent>) {
             Ok(0) => break,
             Ok(n) => {
                 let chunk = String::from_utf8_lossy(&buf[..n]);
+                if debug_enabled() {
+                    eprintln!("[btpair raw] {chunk:?}");
+                }
                 pending.push_str(&strip_ansi(&chunk));
                 while let Some(event) = take_event(&mut pending) {
                     let done = matches!(event, PairEvent::Done { .. });
@@ -190,6 +208,22 @@ fn take_event(pending: &mut String) -> Option<PairEvent> {
         }
     };
 
+    if let Some(pos) = pending.find("Passkey: ") {
+        let after = pos + "Passkey: ".len();
+        let digits: String = pending
+            .get(after..)
+            .unwrap_or_default()
+            .chars()
+            .take_while(|ch| ch.is_ascii_digit())
+            .collect();
+        if digits.len() >= 4 {
+            consider(
+                pos,
+                after + digits.len(),
+                PairEvent::Prompt(BtPairPrompt::DisplayPasskey(digits)),
+            );
+        }
+    }
     if let Some(pos) = pending.find("Confirm passkey ") {
         let after = pos + "Confirm passkey ".len();
         if let Some(rest) = pending.get(after..)
@@ -312,11 +346,47 @@ mod tests {
             Some(PairEvent::Prompt(BtPairPrompt::Authorize("0000110b".into())))
         );
 
+        pending.push_str("[agent] Passkey: 378185\n");
+        assert_eq!(
+            take_event(&mut pending),
+            Some(PairEvent::Prompt(BtPairPrompt::DisplayPasskey("378185".into())))
+        );
+
         pending.push_str("Pairing successful\n");
         assert!(matches!(
             take_event(&mut pending),
             Some(PairEvent::Done { ok: true, .. })
         ));
+    }
+
+    #[test]
+    fn display_passkey_completes_without_host_input() {
+        let dir = std::env::temp_dir().join(format!("sigv-bt-display-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create fake bin dir");
+        let bin = dir.join("fake-bluetoothctl");
+        std::fs::write(
+            &bin,
+            "#!/bin/sh\n             read a\nread b\nread c\n             printf '[agent] Passkey: 378185\n'\n             sleep 1\n             printf 'Pairing successful\n'\n",
+        )
+        .expect("write fake bluetoothctl");
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod fake bluetoothctl");
+
+        let (prompt_tx, prompt_rx) = mpsc::channel();
+        let (_input_tx, input_rx) = mpsc::channel();
+        let bin_path = bin.to_string_lossy().into_owned();
+        let handle = thread::spawn(move || {
+            run_session(&bin_path, &[], "AA:BB:CC:DD:EE:FF", "Test Keyboard", input_rx, move |prompt| {
+                let _ = prompt_tx.send(prompt);
+            })
+        });
+
+        let prompt = prompt_rx.recv_timeout(Duration::from_secs(5)).expect("prompt");
+        assert_eq!(prompt, BtPairPrompt::DisplayPasskey("378185".into()));
+        let outcome = handle.join().expect("pairing thread");
+        assert!(outcome.ok, "{}", outcome.message);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

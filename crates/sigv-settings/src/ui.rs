@@ -2526,6 +2526,10 @@ fn build_bt_pair_box(app: &SettingsApp, v2: &V2Tokens, pair: &BtPairUi) -> Eleme
             format!("PAIR WITH {name} · ENTER PASSKEY"),
             "Type the six-digit passkey requested by the keyboard.".to_string(),
         ),
+        BtPairPrompt::DisplayPasskey(_) => (
+            format!("PAIR WITH {name} · PASSKEY"),
+            "Type this code on the keyboard, then wait for pairing to finish.".to_string(),
+        ),
         BtPairPrompt::Confirm(_) => (
             format!("PAIR WITH {name} · CONFIRM PASSKEY"),
             "Enter this code on the keyboard, then confirm pairing.".to_string(),
@@ -2587,6 +2591,14 @@ fn build_bt_pair_box(app: &SettingsApp, v2: &V2Tokens, pair: &BtPairUi) -> Eleme
                         row().w(2.0).h(13.0).bg(v2.sig_vivid),
                     ]),
                 action_chip("SUBMIT", true, "bt:pair:submit".into(), v2),
+                action_chip("CANCEL", false, "bt:pair:cancel".into(), v2),
+            ]));
+        }
+        BtPairPrompt::DisplayPasskey(code) => {
+            panel = panel.child(row().full_w().align_center().gap(10.0).children([
+                text(code, FontRole::Mono, 24.0, v2.sig_vivid),
+                spacer(),
+                text("WAITING FOR KEYBOARD", FontRole::Mono, 8.5, v2.text_muted),
                 action_chip("CANCEL", false, "bt:pair:cancel".into(), v2),
             ]));
         }

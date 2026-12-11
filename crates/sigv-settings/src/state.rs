@@ -898,12 +898,17 @@ impl SettingsApp {
                     if session != self.bt_pair_seq {
                         continue;
                     }
+                    let display_passkey = matches!(&prompt, BtPairPrompt::DisplayPasskey(_));
                     let name = self.bt_pair.as_mut().map(|pair| {
                         pair.prompt = prompt;
                         pair.name.clone()
                     });
                     if let Some(name) = name {
-                        self.status_banner = Some(format!("Pairing {name} — confirm the pairing code"));
+                        self.status_banner = Some(if display_passkey {
+                            format!("Pairing {name} — type the passkey on the keyboard")
+                        } else {
+                            format!("Pairing {name} — response required")
+                        });
                         self.status_tag = "PAIRING";
                     }
                 }
@@ -3609,6 +3614,12 @@ impl XdgWindowApp for SettingsApp {
                                 return true;
                             }
                         }
+                    }
+                    return true;
+                }
+                BtPairPrompt::DisplayPasskey(_) => {
+                    if event.keysym == Keysym::Escape {
+                        self.cancel_bt_pairing();
                     }
                     return true;
                 }
