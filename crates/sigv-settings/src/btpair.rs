@@ -149,11 +149,11 @@ pub fn run_session(
         eprintln!("[btpair] mac={mac} name={name} ok={ok} message={message}");
     }
     if ok {
-        for cmd in [format!("trust {mac}"), format!("connect {mac}"), "quit".into()] {
-            let _ = writeln!(stdin, "{cmd}");
-        }
+        // Trust/connect are issued by the caller after this session exits: `trust` is a
+        // D-Bus property write and can still be in flight when bluetoothctl is killed.
+        let _ = writeln!(stdin, "quit");
         let _ = stdin.flush();
-        thread::sleep(Duration::from_millis(400));
+        thread::sleep(Duration::from_millis(200));
         message = format!("Paired {name}");
     } else {
         let _ = writeln!(stdin, "quit");

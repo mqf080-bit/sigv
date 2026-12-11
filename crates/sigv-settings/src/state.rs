@@ -650,6 +650,12 @@ impl SettingsApp {
                 ("bluetoothctl", &[])
             };
             let outcome = run_session(program, args, &mac, &name, input_rx, notify);
+            if outcome.ok {
+                // The interactive session has exited; make trust/connect durable before
+                // refreshing, otherwise `trust` can be lost with the killed process.
+                let _ = bt_device_action(&mac, "trust");
+                let _ = bt_device_action(&mac, "connect");
+            }
             let state = query_bluetooth_state();
             if let Ok(mut q) = inbox.lock() {
                 q.push(AsyncBackendMsg::BluetoothPairFinished {
