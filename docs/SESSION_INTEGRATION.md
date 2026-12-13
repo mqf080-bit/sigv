@@ -562,8 +562,8 @@ The helper was verified with a short override (2s) firing a test command; the ac
 
 Caveat: `swayidle` honors compositor idle inhibitors. A browser video or similar client
 holding `zwp_idle_inhibitor_v1` can postpone the timeout. That is expected Wayland
-behavior, not a SIGV failure. Changing `power.toml` values requires restarting
-`sigv-idle` (it reads the file once at startup).
+behavior, not a SIGV failure. `sigv-daemon` automatically hot-reloads `sigv-idle`
+(`SIGUSR1` / `--reload`) whenever `power.toml` idle settings change.
 
 ### Shortcut remap requested from the live session
 

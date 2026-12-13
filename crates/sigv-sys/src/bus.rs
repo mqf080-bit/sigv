@@ -2303,6 +2303,7 @@ struct BatteryFields {
     percentage: f64,
     charging: bool,
     time_to_empty_secs: i64,
+    time_to_full_secs: i64,
     on_battery: bool,
 }
 
@@ -2482,6 +2483,7 @@ async fn read_upower_battery(hw_bus: &Connection) -> UpowerBatteryRead {
     };
     let state = get_u32("State").unwrap_or(2);
     let tte = get_i64("TimeToEmpty").unwrap_or(0);
+    let ttf = get_i64("TimeToFull").unwrap_or(0);
     let charging = matches!(state, 1 | 4);
     let on_battery = on_battery_prop.unwrap_or(!charging);
 
@@ -2489,6 +2491,7 @@ async fn read_upower_battery(hw_bus: &Connection) -> UpowerBatteryRead {
         percentage: pct.clamp(0.0, 100.0),
         charging,
         time_to_empty_secs: tte,
+        time_to_full_secs: ttf,
         on_battery,
     })
 }
@@ -2513,6 +2516,7 @@ fn reconcile_battery_snapshot(
                 percentage: f.percentage,
                 charging: f.charging,
                 time_to_empty_secs: f.time_to_empty_secs,
+                time_to_full_secs: f.time_to_full_secs,
                 on_battery: f.on_battery,
                 lid_closed,
             },
@@ -2533,6 +2537,7 @@ fn reconcile_battery_snapshot(
                         percentage: 0.0,
                         charging: false,
                         time_to_empty_secs: 0,
+                        time_to_full_secs: 0,
                         on_battery: on_battery.unwrap_or(false),
                         lid_closed,
                     },
@@ -2751,6 +2756,7 @@ mod tests {
             percentage: 74.0,
             charging: false,
             time_to_empty_secs: 9000,
+            time_to_full_secs: 0,
             on_battery: true,
             lid_closed: false,
         };
@@ -2774,6 +2780,7 @@ mod tests {
             percentage: 62.0,
             charging: false,
             time_to_empty_secs: 5400,
+            time_to_full_secs: 0,
             on_battery: true,
             lid_closed: true,
         };

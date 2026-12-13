@@ -13,12 +13,12 @@ Download the latest release bundle from
 [GitHub Releases](https://github.com/mqf080-bit/sigv/releases/latest):
 
 ```bash
-curl -fLO https://github.com/mqf080-bit/sigv/releases/latest/download/sigv-0.1.3-x86_64.tar.gz
+curl -fLO https://github.com/mqf080-bit/sigv/releases/latest/download/sigv-0.1.4-x86_64.tar.gz
 curl -fLO https://github.com/mqf080-bit/sigv/releases/latest/download/sha256sums.txt
 sha256sum -c sha256sums.txt
 
-tar -xzf sigv-0.1.3-x86_64.tar.gz
-cd sigv-0.1.3-x86_64
+tar -xzf sigv-0.1.4-x86_64.tar.gz
+cd sigv-0.1.4-x86_64
 
 ./install.sh --with-session --yes   # fresh Arch/Niri session
 # ./install.sh --with-session --with-nirimod --yes  # optional NiriMod 0.5.0
@@ -45,10 +45,9 @@ See [`CHANGELOG.md`](CHANGELOG.md) for the release notes.
 - [installer documentation](https://github.com/mqf080-bit/sigv/blob/main/contrib/install/README.md) — installer, update,
   uninstall, VM bootstrap, and NiriMod.
 
-## Current Release: `v0.1.3`
+## Current Release: `v0.1.4`
 
-`v0.1.3` is the current Arch Linux + Niri release; `v0.1.2` was the Bluetooth
-freeze hotfix and `v0.1.0`/`v0.1.1` precede it. The `design-v1.0` visual, motion, and surface baseline remains
+`v0.1.4` is the current Arch Linux + Niri release, delivering native `zbus` BlueZ management & `org.bluez.Agent1` pairing, lock-free D-Bus signal/RPC separation, suspend/resume & lid-policy reliability, live `sigv-idle` hot-reload, Dashboard battery ETA, spec-compliant notification actions, and hardened Python helpers (verified Zero-Idle on AMD Radeon 780M). Earlier releases (`v0.1.0`–`v0.1.3`) are recorded in [`CHANGELOG.md`](CHANGELOG.md). The `design-v1.0` visual, motion, and surface baseline remains
 locked:
 
 - **Design Constitution (`design/`)**

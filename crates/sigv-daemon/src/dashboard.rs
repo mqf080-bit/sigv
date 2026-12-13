@@ -1030,18 +1030,11 @@ impl DashboardController {
             .shrink(0.0),
         ]);
 
-        let bat_val = if !ctx.sys.battery.present {
-            "N/A".to_string()
-        } else {
-            let bat_pct = ctx.sys.battery.percentage.round().clamp(0.0, 100.0) as u32;
-            if ctx.sys.battery.charging {
-                format!("{bat_pct}% · CHG")
-            } else if !ctx.sys.battery.on_battery {
-                format!("{bat_pct}% · AC")
-            } else {
-                format!("{bat_pct}% · BAT")
-            }
-        };
+        let (bat_val, bat_sub) = format_battery_dashboard(&ctx.sys.battery);
+        let bat_low = ctx.sys.battery.present
+            && ctx.sys.battery.on_battery
+            && !ctx.sys.battery.charging
+            && ctx.sys.battery.percentage <= 20.0;
         let net_val = if ctx.sys.network.connected
             && ctx.sys.network.primary_type.contains("ethernet")
         {
@@ -1062,13 +1055,18 @@ impl DashboardController {
         };
         let cache_val = format!("{:.1} GB", telem.mem_cached_gb);
 
-        let stat_cell = |k: &str, v: String| {
-            col().grow(1.0).basis(0.0).gap(2.0).clip().children([
+        let stat_cell = |k: &str, v: String, sub: Option<String>, sub_col: Rgba8| {
+            let mut c = col().grow(1.0).basis(0.0).gap(2.0).clip().children([
                 text(k, FontRole::Mono, 9.0, v2.text_muted).shrink(0.0),
                 text(v, FontRole::Mono, 10.0, v2.text_primary).shrink(0.0),
-            ])
+            ]);
+            if let Some(sub_txt) = sub {
+                c = c.child(text(sub_txt, FontRole::Mono, 9.0, sub_col).shrink(0.0));
+            }
+            c
         };
 
+        let bat_sub_col = if bat_low { v2.sig_tertiary } else { v2.text_muted };
         let footer_stats = row()
             .full_w()
             .pt(8.0)
@@ -1076,9 +1074,9 @@ impl DashboardController {
             .gap(8.0)
             .shrink(0.0)
             .children([
-                stat_cell("BATTERY", bat_val),
-                stat_cell("NETWORK", net_val),
-                stat_cell("PAGE CACHE", cache_val),
+                stat_cell("BATTERY", bat_val, bat_sub, bat_sub_col),
+                stat_cell("NETWORK", net_val, None, v2.text_muted),
+                stat_cell("PAGE CACHE", cache_val, None, v2.text_muted),
             ]);
 
         let card = col()
@@ -1554,6 +1552,51 @@ fn fmt_mm_ss(total_secs: u64) -> String {
     format!("{:02}:{:02}", total_secs / 60, total_secs % 60)
 }
 
+fn format_eta_hm(secs: i64) -> Option<String> {
+    if secs <= 0 {
+        return None;
+    }
+    if secs < 60 {
+        return Some("<1m".into());
+    }
+    let total_mins = (secs as u64 + 30) / 60;
+    let hours = total_mins / 60;
+    let mins = total_mins % 60;
+    if hours > 0 && mins > 0 {
+        Some(format!("{hours}h {mins:02}m"))
+    } else if hours > 0 {
+        Some(format!("{hours}h"))
+    } else {
+        Some(format!("{mins}m"))
+    }
+}
+
+fn format_battery_dashboard(bat: &sigv_sys::BatterySnapshot) -> (String, Option<String>) {
+    if !bat.present {
+        return ("N/A".into(), None);
+    }
+    let pct = bat.percentage.round().clamp(0.0, 100.0) as u32;
+    if bat.charging {
+        let sub = if let Some(eta) = format_eta_hm(bat.time_to_full_secs) {
+            format!("{eta} to full")
+        } else if pct >= 99 {
+            "Full".into()
+        } else {
+            "Estimating…".into()
+        };
+        (format!("{pct}% · CHG"), Some(sub))
+    } else if !bat.on_battery {
+        (format!("{pct}% · AC"), Some("Plugged in".into()))
+    } else {
+        let sub = if let Some(eta) = format_eta_hm(bat.time_to_empty_secs) {
+            format!("{eta} left")
+        } else {
+            "Estimating…".into()
+        };
+        (format!("{pct}% · BAT"), Some(sub))
+    }
+}
+
 fn format_hero_session_line() -> String {
     let uptime = std::fs::read_to_string("/proc/uptime")
         .ok()
@@ -1641,5 +1684,62 @@ mod tests {
             .expect("dashboard spec");
         assert!(playing_spec.animating);
         assert!(playing_spec.relayout_while_animating);
+    }
+
+    #[test]
+    fn battery_dashboard_formats_discharging_charging_ac_and_absent() {
+        let absent = sigv_sys::BatterySnapshot::absent();
+        assert_eq!(format_battery_dashboard(&absent), ("N/A".into(), None));
+
+        let discharging = sigv_sys::BatterySnapshot {
+            present: true,
+            percentage: 82.4,
+            charging: false,
+            time_to_empty_secs: 4 * 3600 + 12 * 60,
+            time_to_full_secs: 0,
+            on_battery: true,
+            lid_closed: false,
+        };
+        assert_eq!(
+            format_battery_dashboard(&discharging),
+            ("82% · BAT".into(), Some("4h 12m left".into()))
+        );
+
+        let discharging_est = sigv_sys::BatterySnapshot {
+            time_to_empty_secs: 0,
+            ..discharging.clone()
+        };
+        assert_eq!(
+            format_battery_dashboard(&discharging_est),
+            ("82% · BAT".into(), Some("Estimating…".into()))
+        );
+
+        let charging = sigv_sys::BatterySnapshot {
+            present: true,
+            percentage: 64.0,
+            charging: true,
+            time_to_empty_secs: 0,
+            time_to_full_secs: 45 * 60,
+            on_battery: false,
+            lid_closed: false,
+        };
+        assert_eq!(
+            format_battery_dashboard(&charging),
+            ("64% · CHG".into(), Some("45m to full".into()))
+        );
+
+        let ac_cap = sigv_sys::BatterySnapshot {
+            present: true,
+            percentage: 80.0,
+            charging: false,
+            time_to_empty_secs: 0,
+            time_to_full_secs: 0,
+            on_battery: false,
+            lid_closed: false,
+        };
+        assert_eq!(
+            format_battery_dashboard(&ac_cap),
+            ("80% · AC".into(), Some("Plugged in".into()))
+        );
     }
 }

@@ -3,6 +3,34 @@
 All notable changes to SIGV are documented here. This project follows
 [Semantic Versioning](https://semver.org/).
 
+## [0.1.4] - 2026-12-13
+
+Major reliability, Zero-Idle, native D-Bus, and daily-driver polish release (Waves 1–3 audit remediation + live AMD Radeon 780M verification).
+
+### Added
+
+- **Dashboard battery ETA (`Super+A`)**: `SYSTEM TELEMETRY` now reads `TimeToEmpty` and `TimeToFull` from UPower (`DisplayDevice`) and displays estimated time remaining (`4h 12m left`), charge ETA (`45m to full`), `Plugged in` (AC/charge cap), or `Estimating…` with low-battery warning accent (`<= 20%`).
+- **Dynamic battery & bar status icons**: `sigv-bar` (horizontal and vertical) and `sigv-control` now draw pure-quad dynamic battery fill (`0..=100%`), charging accent, low-battery alert, muted volume icon, and accurate `AC` / `Wired LAN` dashboard labels.
+- **Native `zbus` BlueZ management & `org.bluez.Agent1`**: replaced O(N) `bluetoothctl` subprocesses and `stdbuf` stdout scraping with single-RPC `ObjectManager.GetManagedObjects()`, native `Adapter1`/`Device1` D-Bus controls, BLE GAP `Appearance` / `Icon` device-kind classification (e.g. BLE mice labeled `MOUSE`), and an in-process `org.bluez.Agent1` D-Bus pairing agent.
+- **Live `sigv-idle` hot-reload**: `sigv-idle` now runs as a Zero-Idle `flock` + `SIGUSR1` (`--reload` / `--restart`) supervisor automatically reloaded by `sigv-daemon` whenever `~/.config/sigv/power.toml` idle settings change.
+- **Freedesktop Notifications spec signals**: `org.freedesktop.Notifications` now emits `ActionInvoked(id, action_key)` and `NotificationClosed(id, reason)` (`Expired`, `DismissedByUser`, `ClosedByCall`, `Undefined`) and renders up to two action buttons per notification card.
+- **Bidirectional Control Center ↔ Settings live sync**: toggling Wi-Fi, Bluetooth, Power Profile, Night Light, or Keep Awake in either `sigv-control` or `sigv-settings` now updates the other immediately via `CliRequest::RefreshHardware`, `ConfigWatcher`, and `__sync_hw:<domain>`.
+- **Live MPRIS2 lyrics in `lyrics_widget.py`**: queries real MPRIS2 playback (`playerctl`), local `.lrc` files, and cached `lrclib.net` synced lyrics while staying Zero-Idle when hidden or occluded.
+
+### Fixed
+
+- **D-Bus RPC self-deadlock under BLE/Wi-Fi signal bursts**: separated RPC-only `zbus` connections (zero `MessageStream` attached) from dedicated always-draining signal-only connections in `sigv-sys/src/bus.rs`, filtering high-frequency BlueZ RSSI/ManufacturerData and NetworkManager AccessPoint beacons so Control Center toggles never stall or time out.
+- **Suspend/resume battery loss (`N/A`) & lid sleep policy**: properly distinguishes `PrepareForSleep(true)` vs resume `(false)` with bounded post-resume reconciles, preserves battery state across transient UPower errors, reads kernel `/proc/acpi/button/lid/*/state` with `login1`/`UPower` fallback, holds a `logind` `sleep` `delay` inhibitor FD until the first lock frame commits, and probes live audio/position so media-deferred sleep never hangs on paused/stalled tabs.
+- **Idle dim jump at 1% brightness**: `sigv-idle` now tracks an active dim marker and never runs `brightnessctl --restore` when dim was skipped (e.g., at 1% brightness or under Keep Awake) or overridden manually.
+- **MPRIS2 media sync & missing-position guard**: fixed browser MPRIS desync, added `MediaSnapshot.position_missing` and zero-position stall detection with a 4s client interpolation cap so `sigv-media` never walks forward on its own when a player omits or stalls `Position`.
+- **Settings VRR persistence & security**: auto-saves `config.kdl` on VRR/mode/transform/position edits, preserves `on-demand` VRR across reloads, validates sysfs battery charge-threshold paths against traversal with bounded `pkexec tee`, eliminates plaintext Wi-Fi PSKs from `nmcli` argv (D-Bus `AddAndActivateConnection` + ephemeral `0600` `passwd-file` fallback), and fixes KDL comment/string/slashdash scanning.
+- **Lock-screen, renderer, and Zero-Idle hardening**: fixed `SessionLockHandler::finished` Wayland `invalid_unlock`, gated dev password behind `#[cfg(debug_assertions)]`, zeroized passphrases, bounded `unix_chkpwd` timeouts, decoupled 1Hz telemetry from `sigv-bar` repaints, reused a persistent GPU instance buffer, moved full-screen lock wallpaper out of the glyph atlas, acquired `zwlr_gamma_control_v1` lazily, recreated `bar_layer` on monitor unplug, and replaced launcher `sh -c` with a Freedesktop `Exec=` tokenizer.
+- **Installer, NiriMod, and Python helpers**: preserved existing manifest entries on `install.sh --update`, enforced checksum verification, selected `qt6ct` on non-KDE hosts, fixed `uninstall.sh` stop ordering and `--remove-deps`, upgraded `sigv-bt-keyboard` for BLE HID UUID `00001812` + concurrent retries, synced atomic-rename saves in `sigv-nirimod`, fixed `install-nirimod.sh --prefix`, and hardened `sigv_helper.py`, `weather_openmeteo.py`, and `agenda_local.py` (`VALARM` nesting, `zoneinfo` `TZID`, old `RRULE` fast-forward, bounded `file://`, off-reader network I/O).
+
+### Verified
+
+- Confirmed live Zero-Idle on AMD Radeon 780M (`amdgpu_top v0.11.5`, Niri 26.04): `sigv-daemon` at `CPU 0% | GFX 0% | COMP 0% | DMA 0% | VCNU 0%` (`27 MiB` VRAM), global `GFX 0%` (`685 mW`, `800 MHz` floor).
+
 ## [0.1.3] - 2026-12-11
 
 Bluetooth follow-up to the v0.1.2 hotfix: readable discovery and keyboard pairing prompts.
