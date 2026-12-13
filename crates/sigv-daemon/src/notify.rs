@@ -125,7 +125,7 @@ impl NotifyController {
         default_dismiss_ms: u32,
         max_visible: u32,
         now: Instant,
-    ) {
+    ) -> Vec<u32> {
         let timeout_ms = if item.expire_timeout_ms > 0 {
             item.expire_timeout_ms as u64
         } else if item.urgency == NotifyUrgency::Critical {
@@ -142,7 +142,7 @@ impl NotifyController {
             existing.born_at = now;
             existing.exiting_at = None;
             existing.last_tick = now;
-            return;
+            return Vec::new();
         }
 
         self.cards.insert(
@@ -161,12 +161,14 @@ impl NotifyController {
         // Transition excess oldest active cards into exit animation instead of hard-popping them.
         let max_vis = (max_visible as usize).clamp(1, 3);
         let mut live_seen = 0_usize;
+        let mut evicted = Vec::new();
         for card in &mut self.cards {
             if !card.is_exiting() {
                 live_seen += 1;
                 if live_seen > max_vis {
                     card.exiting_at = Some(now);
                     card.hovered = false;
+                    evicted.push(card.item.id);
                 }
             }
         }
@@ -175,10 +177,11 @@ impl NotifyController {
         while self.cards.len() > MAX_NOTIFY_CARDS {
             if let Some(pos) = self.cards.iter().rposition(|c| c.is_exiting()) {
                 self.cards.remove(pos);
-            } else {
-                self.cards.pop();
+            } else if let Some(popped) = self.cards.pop() {
+                evicted.push(popped.item.id);
             }
         }
+        evicted
     }
 
     pub fn dismiss(&mut self, id: u32, now: Instant) -> bool {
@@ -195,16 +198,21 @@ impl NotifyController {
         }
     }
 
-    pub fn clear_all(&mut self, now: Instant) -> bool {
-        let mut changed = false;
+    pub fn clear_all_ids(&mut self, now: Instant) -> Vec<u32> {
+        let mut cleared = Vec::new();
         for card in &mut self.cards {
             if !card.is_exiting() {
                 card.exiting_at = Some(now);
                 card.hovered = false;
-                changed = true;
+                cleared.push(card.item.id);
             }
         }
-        changed
+        cleared
+    }
+
+    #[allow(dead_code)]
+    pub fn clear_all(&mut self, now: Instant) -> bool {
+        !self.clear_all_ids(now).is_empty()
     }
 
     /// Pause auto-dismiss countdown on whichever active notification card the pointer hovers.
@@ -237,8 +245,9 @@ impl NotifyController {
         })
     }
 
-    pub fn tick(&mut self, motion: MotionSpec, now: Instant) -> bool {
+    pub fn tick_with_expired(&mut self, motion: MotionSpec, now: Instant) -> (bool, Vec<u32>) {
         let mut changed = false;
+        let mut expired = Vec::new();
 
         for card in &mut self.cards {
             if card.is_exiting() {
@@ -251,6 +260,7 @@ impl NotifyController {
             card.last_tick = now;
             if card.remaining_ms == 0 {
                 card.exiting_at = Some(now);
+                expired.push(card.item.id);
                 changed = true;
             }
         }
@@ -260,7 +270,12 @@ impl NotifyController {
         if self.cards.len() != before {
             changed = true;
         }
-        changed
+        (changed, expired)
+    }
+
+    #[cfg(test)]
+    pub fn tick(&mut self, motion: MotionSpec, now: Instant) -> bool {
+        self.tick_with_expired(motion, now).0
     }
 
     pub fn next_deadline_ms(&self, now: Instant) -> Option<u64> {
@@ -439,13 +454,17 @@ impl NotifyController {
                     text(body_preview, FontRole::SansRegular, 11.5, tokens.text_muted),
                 ]);
 
-            let footer = if let Some((act_key, act_label)) = card.item.actions.first() {
-                row()
-                    .full_w()
-                    .px(12.0)
-                    .py(4.0)
-                    .align_center()
-                    .child(
+            let visible_actions: Vec<&(String, String)> = card
+                .item
+                .actions
+                .iter()
+                .filter(|(_, label)| !label.trim().is_empty())
+                .take(2)
+                .collect();
+            let footer = if !visible_actions.is_empty() {
+                let mut bar = row().full_w().px(12.0).py(4.0).align_center().gap(10.0);
+                for (act_key, act_label) in visible_actions {
+                    bar = bar.child(
                         row()
                             .hover_bg(hover_sub)
                             .px(4.0)
@@ -456,7 +475,9 @@ impl NotifyController {
                                 11.0,
                                 accent,
                             )),
-                    )
+                    );
+                }
+                bar
             } else {
                 row().h(4.0)
             };

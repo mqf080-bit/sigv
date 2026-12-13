@@ -8,7 +8,10 @@
 #
 # This wrapper creates a throwaway staging directory:
 #   - `config.kdl` and every other top-level KDL file are symlinked to the live
-#     config directory, so NiriMod's normal saves still update the real files;
+#     config directory, so in-place saves update the real files immediately;
+#   - if NiriMod writes via atomic temp-file + rename (replacing a symlink inside
+#     the staging dir with a regular file), those modified/new regular files are
+#     atomically synced back into the live config directory before cleanup;
 #   - `sigv-theme.kdl` is a private copy, so colour edits never touch the live
 #     generated theme;
 #   - after NiriMod exits, the live config is checked with `sigv doctor --fix`
@@ -99,6 +102,24 @@ rc=0
 NIRIMOD_CONFIG_DIR="$stage" "$nirimod_bin" "$@" || rc=$?
 
 if [[ "$rc" -eq 0 || "$rc" -eq 130 ]]; then
+    # Sync back any files that NiriMod saved via atomic temp-file + rename
+    # (which replaces the staging symlink with a regular file inside `$stage`).
+    for entry in "$stage"/*; do
+        [[ -f "$entry" && ! -L "$entry" ]] || continue
+        name="$(basename "$entry")"
+        if [[ "$name" == "sigv-theme.kdl" ]]; then
+            continue
+        fi
+        # Skip transient backup/temp artifacts unless that exact name existed in cfg_dir.
+        if [[ ! -e "$cfg_dir/$name" && "$name" != *.kdl ]]; then
+            continue
+        fi
+        tmp_dest="$cfg_dir/.${name}.sigv-nirimod-sync.$$"
+        cp -p "$entry" "$tmp_dest"
+        mv -f "$tmp_dest" "$cfg_dir/$name"
+        debug "synced atomic-rename save back to $cfg_dir/$name"
+    done
+
     if ! cmp -s "$stage/sigv-theme.kdl" "$cfg_dir/sigv-theme.kdl" 2>/dev/null; then
         if command -v notify-send >/dev/null 2>&1; then
             notify-send "NiriMod" "SIGV focus-ring/border colours are generated; theme edits were not saved." 2>/dev/null || true

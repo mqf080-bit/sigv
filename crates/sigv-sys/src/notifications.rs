@@ -1,7 +1,8 @@
 //! Native `org.freedesktop.Notifications` D-Bus server (`zbus 5` + `async-io`).
 //!
-//! Runs zero-poll on a lightweight background thread and forwards incoming desktop
-//! notifications (from `notify-send` or any Wayland/GTK/Qt app) into `sigv-daemon`.
+//! Runs zero-poll on a lightweight background thread, forwards incoming desktop notifications
+//! into `sigv-daemon`, and emits spec-compliant `ActionInvoked(id, action_key)` and
+//! `NotificationClosed(id, reason)` D-Bus signals.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -11,6 +12,7 @@ use std::thread;
 use serde::{Deserialize, Serialize};
 use zbus::connection;
 use zbus::interface;
+use zbus::object_server::SignalEmitter;
 use zbus::zvariant::OwnedValue;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -20,6 +22,20 @@ pub enum NotifyUrgency {
     #[default]
     Normal,
     Critical,
+}
+
+/// Freedesktop Desktop Notifications Specification 1.2 close reason codes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u32)]
+pub enum NotificationCloseReason {
+    /// The notification expired.
+    Expired = 1,
+    /// The notification was dismissed by the user.
+    DismissedByUser = 2,
+    /// The notification was closed by a call to `CloseNotification`.
+    ClosedByCall = 3,
+    /// Undefined/reserved reasons (e.g. overflow eviction).
+    Undefined = 4,
 }
 
 /// Normalized notification event delivered to `sigv-daemon` for `sigv-notify` + `sigv-inbox`.
@@ -38,6 +54,36 @@ pub struct IncomingNotification {
 pub enum NotificationBusEvent {
     Received(IncomingNotification),
     Closed(u32),
+}
+
+#[derive(Debug, Clone)]
+enum NotificationSignalCmd {
+    ActionInvoked { id: u32, action_key: String },
+    Closed { id: u32, reason: NotificationCloseReason },
+}
+
+/// Cloneable handle used by `sigv-daemon` to emit `ActionInvoked` and `NotificationClosed`
+/// D-Bus signals without touching D-Bus from the Wayland UI thread.
+#[derive(Debug, Clone, Default)]
+pub struct NotificationEmitter {
+    tx: Option<async_channel::Sender<NotificationSignalCmd>>,
+}
+
+impl NotificationEmitter {
+    pub fn emit_action_invoked(&self, id: u32, action_key: impl Into<String>) {
+        if let Some(tx) = &self.tx {
+            let _ = tx.try_send(NotificationSignalCmd::ActionInvoked {
+                id,
+                action_key: action_key.into(),
+            });
+        }
+    }
+
+    pub fn emit_closed(&self, id: u32, reason: NotificationCloseReason) {
+        if let Some(tx) = &self.tx {
+            let _ = tx.try_send(NotificationSignalCmd::Closed { id, reason });
+        }
+    }
 }
 
 struct NotificationServer {
@@ -117,15 +163,67 @@ impl NotificationServer {
         id
     }
 
-    fn close_notification(&self, id: u32) {
+    async fn close_notification(
+        &self,
+        #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
+        id: u32,
+    ) {
         (self.on_event)(NotificationBusEvent::Closed(id));
+        let _ = Self::notification_closed(
+            &emitter,
+            id,
+            NotificationCloseReason::ClosedByCall as u32,
+        )
+        .await;
+    }
+
+    #[zbus(signal)]
+    async fn notification_closed(
+        emitter: &SignalEmitter<'_>,
+        id: u32,
+        reason: u32,
+    ) -> zbus::Result<()>;
+
+    #[zbus(signal)]
+    async fn action_invoked(
+        emitter: &SignalEmitter<'_>,
+        id: u32,
+        action_key: &str,
+    ) -> zbus::Result<()>;
+}
+
+async fn pump_notification_signals(
+    conn: &zbus::Connection,
+    cmd_rx: async_channel::Receiver<NotificationSignalCmd>,
+) {
+    while let Ok(cmd) = cmd_rx.recv().await {
+        let Ok(iface_ref) = conn
+            .object_server()
+            .interface::<_, NotificationServer>("/org/freedesktop/Notifications")
+            .await
+        else {
+            break;
+        };
+        let emitter = iface_ref.signal_emitter();
+        match cmd {
+            NotificationSignalCmd::ActionInvoked { id, action_key } => {
+                let _ = NotificationServer::action_invoked(emitter, id, &action_key).await;
+            }
+            NotificationSignalCmd::Closed { id, reason } => {
+                let _ = NotificationServer::notification_closed(emitter, id, reason as u32).await;
+            }
+        }
     }
 }
 
 /// Spawn the background `org.freedesktop.Notifications` D-Bus daemon thread.
+/// Returns a [`NotificationEmitter`] for broadcasting `ActionInvoked` / `NotificationClosed`.
 /// If another notification daemon already owns the bus name (e.g. host KDE or mock-bus),
 /// logs cleanly and exits without disturbing `sigv-daemon`.
-pub fn spawn_notification_daemon(on_event: Arc<dyn Fn(NotificationBusEvent) + Send + Sync>) {
+pub fn spawn_notification_daemon(
+    on_event: Arc<dyn Fn(NotificationBusEvent) + Send + Sync>,
+) -> NotificationEmitter {
+    let (cmd_tx, cmd_rx) = async_channel::bounded::<NotificationSignalCmd>(128);
     let _ = thread::Builder::new()
         .name("sigv-dbus-notify".into())
         .spawn(move || {
@@ -140,12 +238,12 @@ pub fn spawn_notification_daemon(on_event: Arc<dyn Fn(NotificationBusEvent) + Se
 
                 match conn_res {
                     Ok(builder) => match builder.build().await {
-                        Ok(_conn) => {
+                        Ok(conn) => {
                             eprintln!(
                                 "[sigv-sys] serving org.freedesktop.Notifications on session D-Bus"
                             );
-                            // Sleep forever in async-io reactor (0 wakeups at rest).
-                            std::future::pending::<()>().await;
+                            // Zero-poll: blocks in async-io reactor until a signal is queued.
+                            pump_notification_signals(&conn, cmd_rx).await;
                         }
                         Err(err) => {
                             eprintln!(
@@ -159,4 +257,146 @@ pub fn spawn_notification_daemon(on_event: Arc<dyn Fn(NotificationBusEvent) + Se
                 }
             });
         });
+
+    NotificationEmitter { tx: Some(cmd_tx) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures_lite::StreamExt;
+    use std::sync::Mutex;
+    use std::time::Duration;
+
+    #[test]
+    fn emits_action_invoked_and_notification_closed_signals_over_dbus() {
+        let Ok(server_conn) =
+            futures_lite::future::block_on(connection::Builder::session().unwrap().build())
+        else {
+            eprintln!("[skip] session D-Bus unavailable in this environment");
+            return;
+        };
+        let Ok(client_conn) =
+            futures_lite::future::block_on(connection::Builder::session().unwrap().build())
+        else {
+            return;
+        };
+        let Ok(signal_conn) =
+            futures_lite::future::block_on(connection::Builder::session().unwrap().build())
+        else {
+            return;
+        };
+
+        let server_dest = server_conn.unique_name().unwrap().to_string();
+        let events: Arc<Mutex<Vec<NotificationBusEvent>>> = Arc::new(Mutex::new(Vec::new()));
+        let ev_sink = Arc::clone(&events);
+        let (cmd_tx, cmd_rx) = async_channel::bounded::<NotificationSignalCmd>(16);
+        let emitter = NotificationEmitter { tx: Some(cmd_tx) };
+
+        let srv_conn_bg = server_conn.clone();
+        let bg = thread::spawn(move || {
+            futures_lite::future::block_on(pump_notification_signals(&srv_conn_bg, cmd_rx));
+        });
+
+        futures_lite::future::block_on(async {
+            server_conn
+                .object_server()
+                .at(
+                    "/org/freedesktop/Notifications",
+                    NotificationServer {
+                        next_id: AtomicU32::new(100),
+                        on_event: Arc::new(move |ev| {
+                            ev_sink.lock().unwrap().push(ev);
+                        }),
+                    },
+                )
+                .await
+                .unwrap();
+
+            // Subscribe on dedicated signal-only connection (Wave 2.6 invariant).
+            let rule = format!(
+                "type='signal',interface='org.freedesktop.Notifications',path='/org/freedesktop/Notifications',sender='{server_dest}'"
+            );
+            signal_conn
+                .call_method(
+                    Some("org.freedesktop.DBus"),
+                    "/org/freedesktop/DBus",
+                    Some("org.freedesktop.DBus"),
+                    "AddMatch",
+                    &(rule,),
+                )
+                .await
+                .unwrap();
+            let mut stream = zbus::MessageStream::from(&signal_conn);
+
+            let hints: HashMap<&str, zbus::zvariant::Value<'_>> = HashMap::new();
+            let reply = client_conn
+                .call_method(
+                    Some(server_dest.as_str()),
+                    "/org/freedesktop/Notifications",
+                    Some("org.freedesktop.Notifications"),
+                    "Notify",
+                    &(
+                        "Mail",
+                        0_u32,
+                        "",
+                        "New message",
+                        "Hello",
+                        vec!["reply", "Reply"],
+                        hints,
+                        5000_i32,
+                    ),
+                )
+                .await
+                .unwrap();
+            let id: u32 = reply.body().deserialize().unwrap();
+            assert_eq!(id, 100);
+
+            emitter.emit_action_invoked(id, "reply");
+            emitter.emit_closed(id, NotificationCloseReason::DismissedByUser);
+
+            // Call CloseNotification to also test reason=3 (`ClosedByCall`).
+            client_conn
+                .call_method(
+                    Some(server_dest.as_str()),
+                    "/org/freedesktop/Notifications",
+                    Some("org.freedesktop.Notifications"),
+                    "CloseNotification",
+                    &(id,),
+                )
+                .await
+                .unwrap();
+
+            let mut got_action = None;
+            let mut closed_reasons = Vec::new();
+            for _ in 0..10 {
+                let Some(Some(Ok(msg))) =
+                    crate::dbusmenu::timeout_future(Duration::from_secs(2), stream.next()).await
+                else {
+                    break;
+                };
+                match msg.header().member().map(|m| m.as_str()) {
+                    Some("ActionInvoked") => {
+                        let (sig_id, key): (u32, String) = msg.body().deserialize().unwrap();
+                        got_action = Some((sig_id, key));
+                    }
+                    Some("NotificationClosed") => {
+                        let (sig_id, reason): (u32, u32) = msg.body().deserialize().unwrap();
+                        closed_reasons.push((sig_id, reason));
+                    }
+                    _ => {}
+                }
+                if got_action.is_some() && closed_reasons.len() >= 2 {
+                    break;
+                }
+            }
+
+            assert_eq!(got_action, Some((100, "reply".into())));
+            assert!(closed_reasons.contains(&(100, NotificationCloseReason::DismissedByUser as u32)));
+            assert!(closed_reasons.contains(&(100, NotificationCloseReason::ClosedByCall as u32)));
+        });
+
+        drop(emitter);
+        let _ = bg.join();
+    }
 }

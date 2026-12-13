@@ -944,6 +944,7 @@ mod tests {
                 connected: false,
                 battery_pct: None,
                 class: None,
+                icon: None,
             });
         assert_eq!(app.bt_unnamed_count(), 1);
         assert_eq!(app.bt_visible_devices().len(), 3);

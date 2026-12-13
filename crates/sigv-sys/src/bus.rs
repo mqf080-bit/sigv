@@ -213,19 +213,20 @@ impl BusRoutes {
         }
     }
 
-    fn observe_media_position(
-        &self,
-        player: &str,
-        title: &str,
-        status: PlaybackStatus,
-        rate_stalled: bool,
-        position_us: u64,
-        now: Instant,
-    ) -> bool {
+    fn observe_media_position(&self, snap: &MediaSnapshot, now: Instant) -> bool {
         let Ok(mut slot) = self.last_media_pos_check.lock() else {
             return false;
         };
-        detect_frozen_media_position(&mut slot, player, title, status, rate_stalled, position_us, now)
+        detect_frozen_media_position(
+            &mut slot,
+            &snap.player,
+            &snap.title,
+            snap.status,
+            snap.rate_stalled,
+            snap.position_missing,
+            snap.position_us,
+            now,
+        )
     }
 
     fn in_resume_grace(&self) -> bool {
@@ -2096,16 +2097,22 @@ async fn get_mpris_position_us(session: &Connection, dest: &str) -> Option<u64> 
     owned_value_to_u64_us(&v)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn detect_frozen_media_position(
     slot: &mut Option<(String, String, u64, Instant)>,
     player: &str,
     title: &str,
     status: PlaybackStatus,
     rate_stalled: bool,
+    position_missing: bool,
     position_us: u64,
     now: Instant,
 ) -> bool {
-    if status != PlaybackStatus::Playing || rate_stalled || position_us == 0 {
+    if position_missing {
+        *slot = None;
+        return true;
+    }
+    if status != PlaybackStatus::Playing || rate_stalled {
         *slot = None;
         return false;
     }
@@ -2128,8 +2135,9 @@ async fn read_mpris(
 ) -> Option<MediaSnapshot> {
     let bus_names = list_mpris_bus_names(session).await?;
     if bus_names.is_empty() {
-        routes.observe_media_position("", "", PlaybackStatus::Stopped, false, 0, Instant::now());
-        return Some(MediaSnapshot::default());
+        let empty = MediaSnapshot::default();
+        routes.observe_media_position(&empty, Instant::now());
+        return Some(empty);
     }
 
     let path = "/org/mpris/MediaPlayer2";
@@ -2166,7 +2174,9 @@ async fn read_mpris(
         .clone();
 
     let player = active_info.bus_name.clone();
-    let position_us = get_mpris_position_us(session, &player).await.unwrap_or(0);
+    let raw_position_us = get_mpris_position_us(session, &player).await;
+    let position_missing = raw_position_us.is_none();
+    let position_us = raw_position_us.unwrap_or(0);
     let shuffle = get_prop(session, &player, path, iface, "Shuffle")
         .await
         .and_then(|v| bool::try_from(v).ok())
@@ -2204,7 +2214,8 @@ async fn read_mpris(
         can_seek,
         rate_stalled,
         rate_milli,
-        position_frozen: false,
+        position_missing,
+        position_frozen: position_missing,
         audio_active: if active_info.status == PlaybackStatus::Playing && !rate_stalled {
             prev.and_then(|p| p.audio_active)
         } else {
@@ -2264,14 +2275,7 @@ async fn read_mpris(
     // of collapsing the seekbar back to `00:00`.
     preserve_known_track_length(&mut snap, prev);
 
-    snap.position_frozen = routes.observe_media_position(
-        &snap.player,
-        &snap.title,
-        snap.status,
-        snap.rate_stalled,
-        snap.position_us,
-        Instant::now(),
-    );
+    snap.position_frozen = routes.observe_media_position(&snap, Instant::now());
 
     // Only bump `position_seq` when playback state/position/track actually updated (Zero-Idle diff).
     snap.position_seq = match prev {
@@ -2282,6 +2286,7 @@ async fn read_mpris(
                 && p.position_us == snap.position_us
                 && p.length_us == snap.length_us
                 && p.rate_stalled == snap.rate_stalled
+                && p.position_missing == snap.position_missing
                 && p.position_frozen == snap.position_frozen =>
         {
             p.position_seq
@@ -2869,15 +2874,16 @@ mod tests {
     }
 
     #[test]
-    fn detect_frozen_media_position_requires_elapsed_stall_and_nonzero_pos() {
+    fn detect_frozen_media_position_requires_elapsed_stall_and_guards_missing_or_zero() {
         let mut slot = None;
         let t0 = Instant::now();
-        // Initial read is never frozen.
+        // Initial read is never frozen when position is present.
         assert!(!detect_frozen_media_position(
             &mut slot,
             "org.mpris.MediaPlayer2.zen",
             "Jellyfish",
             PlaybackStatus::Playing,
+            false,
             false,
             202_000_000,
             t0,
@@ -2889,15 +2895,17 @@ mod tests {
             "Jellyfish",
             PlaybackStatus::Playing,
             false,
+            false,
             202_000_000,
             t0 + Duration::from_millis(400),
         ));
-        // Same non-zero position after >= 1500ms while still Playing -> frozen!
+        // Same position after >= 1500ms while still Playing -> frozen!
         assert!(detect_frozen_media_position(
             &mut slot,
             "org.mpris.MediaPlayer2.zen",
             "Jellyfish",
             PlaybackStatus::Playing,
+            false,
             false,
             202_000_000,
             t0 + Duration::from_millis(1800),
@@ -2909,27 +2917,42 @@ mod tests {
             "Jellyfish",
             PlaybackStatus::Playing,
             false,
+            false,
             204_000_000,
             t0 + Duration::from_millis(2500),
         ));
-        // Players that omit Position (0us) never trigger frozen.
+        // Players stuck reporting Position=0 across >= 1500ms are marked frozen so the UI
+        // never walks forward on its own without real data.
         assert!(!detect_frozen_media_position(
             &mut slot,
             "org.mpris.MediaPlayer2.mpv",
             "Stream",
             PlaybackStatus::Playing,
+            false,
             false,
             0,
             t0 + Duration::from_secs(5),
         ));
-        assert!(!detect_frozen_media_position(
+        assert!(detect_frozen_media_position(
             &mut slot,
             "org.mpris.MediaPlayer2.mpv",
             "Stream",
             PlaybackStatus::Playing,
             false,
+            false,
             0,
             t0 + Duration::from_secs(10),
+        ));
+        // Missing Position property is immediately frozen.
+        assert!(detect_frozen_media_position(
+            &mut slot,
+            "org.mpris.MediaPlayer2.mpv",
+            "Stream",
+            PlaybackStatus::Playing,
+            false,
+            true,
+            0,
+            t0 + Duration::from_secs(11),
         ));
     }
 

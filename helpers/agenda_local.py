@@ -5,12 +5,14 @@ Features:
 - Reads and atomically persists local agenda entries in `$SIGV_CONFIG_DIR/agenda.json`.
 - Subscribes to optional read-only `.ics` feeds configured in `$SIGV_CONFIG_DIR/widgets.toml`
   (`agenda_ics_urls = ["https://...", "webcal://...", "file:///..."]`) with conditional
-  ETag / Last-Modified HTTP requests, 6s timeout, and atomic disk cache (`ics_cache.json`).
+  ETag / Last-Modified HTTP requests, 6s timeout, 2 MiB size cap on both HTTP and `file://`,
+  and atomic disk cache (`ics_cache.json`).
 - Expands RFC 5545 `VEVENT` + `RRULE` recurrences using `icalendar` + `recurring-ical-events`
   when installed (`uv sync --extra ics`), with a built-in zero-dependency stdlib RFC 5545
-  fallback parser so `.ics` feeds work out of the box without third-party packages.
-- Optionally syncs read-only events from a CalDAV endpoint when `SIGV_CALDAV_URL` is set.
-- Strict Zero-Idle: blocks completely inside `run_reader_loop()` (0 wakeups/s at rest).
+  fallback parser supporting nested `VALARM` exclusion, `TZID` via `zoneinfo`, and O(1)
+  fast-forward expansion for decades-old daily/weekly/monthly/yearly rules.
+- Runs all network/CalDAV I/O on a Zero-Idle background worker thread so the IPC reader loop
+  never stalls on slow feeds.
 """
 
 from __future__ import annotations
@@ -19,6 +21,8 @@ import calendar
 import hashlib
 import json
 import os
+import stat
+import threading
 import time
 import tomllib
 import urllib.error
@@ -27,13 +31,16 @@ import urllib.request
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from sigv_helper import SigvHelperClient, append_trace, resolve_config_dir
 
 ICS_HTTP_TIMEOUT_SECS = 6.0
+ICS_MAX_BYTES = 2 * 1024 * 1024
 ICS_WINDOW_PAST_DAYS = 1
 ICS_WINDOW_FUTURE_DAYS = 31
 ICS_MAX_EVENTS_PER_FEED = 64
+RRULE_WINDOW_SAFETY_ITERS = 4096
 
 WEEKDAY_MAP = {
     "MO": 0,
@@ -58,6 +65,20 @@ def widgets_toml_path() -> Path:
     return resolve_config_dir() / "widgets.toml"
 
 
+def _atomic_write_json(path: Path, data: Any) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.parent / f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp"
+    try:
+        tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        tmp.replace(path)
+    finally:
+        if tmp.exists():
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+
+
 def load_local_events(path: Path) -> list[dict[str, str]]:
     # Never invent demo events: an absent or corrupt agenda is an honest empty agenda.
     # The file is still created so `add_quick` has a stable target and watchers see changes.
@@ -74,10 +95,7 @@ def load_local_events(path: Path) -> list[dict[str, str]]:
 
 
 def save_local_events(path: Path, events: list[dict[str, str]]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(events, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-    tmp.replace(path)
+    _atomic_write_json(path, events)
 
 
 def load_ics_config() -> tuple[list[str], int]:
@@ -128,10 +146,22 @@ def load_ics_cache(path: Path) -> dict[str, Any]:
 
 
 def save_ics_cache(path: Path, cache: dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(cache, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-    tmp.replace(path)
+    _atomic_write_json(path, cache)
+
+
+def load_cached_ics_events() -> list[dict[str, str]]:
+    """Return cached `.ics` events from disk with zero network/file-feed I/O."""
+    urls, _ = load_ics_config()
+    if not urls:
+        return []
+    cache = load_ics_cache(ics_cache_path())
+    out: list[dict[str, str]] = []
+    for raw_url in urls:
+        url = normalize_ics_url(raw_url)
+        entry = cache.get(url)
+        if isinstance(entry, dict) and isinstance(entry.get("events"), list):
+            out.extend(ev for ev in entry["events"] if isinstance(ev, dict))
+    return out
 
 
 def _unescape_ics_text(value: str) -> str:
@@ -145,8 +175,25 @@ def _unescape_ics_text(value: str) -> str:
     )
 
 
+def _resolve_tzid(raw_tzid: str) -> ZoneInfo | None:
+    cleaned = raw_tzid.strip().strip('"').strip()
+    if not cleaned:
+        return None
+    candidates = [cleaned]
+    if cleaned.startswith("/") and cleaned.count("/") >= 3:
+        # Handle Thunderbird/Mozilla-prefixed TZIDs such as `/mozilla.org/20070129_1/America/New_York`.
+        parts = cleaned.split("/")
+        candidates.append("/".join(parts[-2:]))
+    for cand in candidates:
+        try:
+            return ZoneInfo(cand)
+        except (ZoneInfoNotFoundError, ValueError):
+            continue
+    return None
+
+
 def _parse_ics_datetime(raw_value: str, params: dict[str, str]) -> tuple[date, str, datetime | None] | None:
-    """Parse an RFC 5545 DATE or DATE-TIME value into `(local_date, HH:MM | All day, aware_or_naive_dt)`."""
+    """Parse an RFC 5545 DATE or DATE-TIME value into `(local_date, HH:MM | All day, local_naive_dt)`."""
     val = raw_value.strip()
     if not val:
         return None
@@ -178,6 +225,14 @@ def _parse_ics_datetime(raw_value: str, params: dict[str, str]) -> tuple[date, s
     if is_utc:
         dt_local = dt.replace(tzinfo=timezone.utc).astimezone()
         return dt_local.date(), dt_local.strftime("%H:%M"), dt_local.replace(tzinfo=None)
+
+    tzid = params.get("TZID", "")
+    if tzid:
+        tz = _resolve_tzid(tzid)
+        if tz is not None:
+            dt_local = dt.replace(tzinfo=tz).astimezone()
+            return dt_local.date(), dt_local.strftime("%H:%M"), dt_local.replace(tzinfo=None)
+
     return dt.date(), dt.strftime("%H:%M"), dt
 
 
@@ -228,6 +283,9 @@ def _expand_rrule_dates(
         if parsed_until is not None and parsed_until[0] < until_date:
             until_date = parsed_until[0]
 
+    if start_date > until_date:
+        return []
+
     byday_raw = rule.get("BYDAY", "")
     byday_nums: list[int] = []
     if byday_raw:
@@ -239,11 +297,16 @@ def _expand_rrule_dates(
 
     occurrences: list[date] = []
     generated = 0
-    max_iters = 2000
 
     if freq == "DAILY":
-        cur = start_date
-        for _ in range(max_iters):
+        skip_steps = 0
+        if start_date < window_start:
+            skip_steps = (window_start - start_date).days // interval
+        if count_limit is not None and skip_steps >= count_limit:
+            return []
+        generated = skip_steps
+        cur = start_date + timedelta(days=skip_steps * interval)
+        for _ in range(RRULE_WINDOW_SAFETY_ITERS):
             if cur > until_date or (count_limit is not None and generated >= count_limit):
                 break
             generated += 1
@@ -252,8 +315,20 @@ def _expand_rrule_dates(
             cur += timedelta(days=interval)
     elif freq == "WEEKLY":
         days = byday_nums if byday_nums else [start_date.weekday()]
-        week_monday = start_date - timedelta(days=start_date.weekday())
-        for _ in range(max_iters):
+        start_monday = start_date - timedelta(days=start_date.weekday())
+        week_monday = start_monday
+        if start_date < window_start:
+            weeks_behind = (window_start - start_monday).days // 7
+            skip_intervals = max(0, (weeks_behind // interval) - 1)
+            if skip_intervals > 0:
+                first_week_count = sum(
+                    1 for wd in days if start_monday + timedelta(days=wd) >= start_date
+                )
+                generated = first_week_count + (skip_intervals - 1) * len(days)
+                if count_limit is not None and generated >= count_limit:
+                    return []
+                week_monday = start_monday + timedelta(weeks=skip_intervals * interval)
+        for _ in range(RRULE_WINDOW_SAFETY_ITERS):
             if week_monday > until_date or (count_limit is not None and generated >= count_limit):
                 break
             for wd in days:
@@ -268,7 +343,15 @@ def _expand_rrule_dates(
             week_monday += timedelta(weeks=interval)
     elif freq == "MONTHLY":
         step = 0
-        for _ in range(max_iters):
+        if start_date < window_start:
+            months_behind = (window_start.year - start_date.year) * 12 + (
+                window_start.month - start_date.month
+            )
+            step = max(0, (months_behind // interval) - 1)
+            generated = step
+            if count_limit is not None and generated >= count_limit:
+                return []
+        for _ in range(RRULE_WINDOW_SAFETY_ITERS):
             cand = _add_months(start_date, step * interval)
             if cand > until_date or (count_limit is not None and generated >= count_limit):
                 break
@@ -278,7 +361,13 @@ def _expand_rrule_dates(
             step += 1
     elif freq == "YEARLY":
         step = 0
-        for _ in range(max_iters):
+        if start_date < window_start:
+            years_behind = window_start.year - start_date.year
+            step = max(0, (years_behind // interval) - 1)
+            generated = step
+            if count_limit is not None and generated >= count_limit:
+                return []
+        for _ in range(RRULE_WINDOW_SAFETY_ITERS):
             cand = _add_months(start_date, step * interval * 12)
             if cand > until_date or (count_limit is not None and generated >= count_limit):
                 break
@@ -354,6 +443,16 @@ def parse_ics_events(
     if lib_events is not None:
         return lib_events
 
+    return _parse_ics_events_stdlib(ics_text, window_start, window_end, feed_tag)
+
+
+def _parse_ics_events_stdlib(
+    ics_text: str,
+    window_start: date,
+    window_end: date,
+    feed_tag: str,
+) -> list[dict[str, str]]:
+    """Zero-dependency stdlib RFC 5545 parser with nested-subcomponent (`VALARM`) depth tracking."""
     # Unfold folded RFC 5545 lines (`CRLF + space/tab`).
     raw_lines = ics_text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
     unfolded: list[str] = []
@@ -364,6 +463,7 @@ def parse_ics_events(
             unfolded.append(line)
 
     in_event = False
+    subcomponent_depth = 0
     cur_uid = ""
     cur_summary = ""
     cur_dtstart: tuple[date, str, datetime | None] | None = None
@@ -401,6 +501,7 @@ def parse_ics_events(
         upper = line.strip().upper()
         if upper == "BEGIN:VEVENT":
             in_event = True
+            subcomponent_depth = 0
             cur_uid = ""
             cur_summary = ""
             cur_dtstart = None
@@ -412,8 +513,17 @@ def parse_ics_events(
             if in_event:
                 flush_event()
             in_event = False
+            subcomponent_depth = 0
             continue
-        if not in_event or ":" not in line:
+        if not in_event:
+            continue
+        if upper.startswith("BEGIN:"):
+            subcomponent_depth += 1
+            continue
+        if upper.startswith("END:"):
+            subcomponent_depth = max(0, subcomponent_depth - 1)
+            continue
+        if subcomponent_depth > 0 or ":" not in line:
             continue
 
         head, value = line.split(":", 1)
@@ -444,6 +554,15 @@ def parse_ics_events(
     return events
 
 
+def _read_bounded_local_ics(local_path: Path) -> str:
+    st = local_path.stat()
+    if not stat.S_ISREG(st.st_mode):
+        raise OSError(f"refusing non-regular ICS file: {local_path}")
+    with local_path.open("rb") as fh:
+        raw_bytes = fh.read(ICS_MAX_BYTES)
+    return raw_bytes.decode("utf-8", errors="replace")
+
+
 def fetch_ics_subscriptions(force_refresh: bool = False) -> list[dict[str, str]]:
     """Fetch and cache all configured read-only `.ics` subscription feeds."""
     urls, refresh_mins = load_ics_config()
@@ -471,7 +590,7 @@ def fetch_ics_subscriptions(force_refresh: bool = False) -> list[dict[str, str]]
             parsed = urllib.parse.urlparse(url)
             local_path = Path(urllib.parse.unquote(parsed.path))
             try:
-                ics_text = local_path.read_text(encoding="utf-8", errors="replace")
+                ics_text = _read_bounded_local_ics(local_path)
                 evs = parse_ics_events(ics_text, feed_tag=feed_tag)
                 cache[url] = {
                     "fetched_at": now_ts,
@@ -506,7 +625,7 @@ def fetch_ics_subscriptions(force_refresh: bool = False) -> list[dict[str, str]]
         req = urllib.request.Request(url, headers=headers, method="GET")
         try:
             with urllib.request.urlopen(req, timeout=ICS_HTTP_TIMEOUT_SECS) as resp:
-                raw_bytes = resp.read(2 * 1024 * 1024)
+                raw_bytes = resp.read(ICS_MAX_BYTES)
                 ics_text = raw_bytes.decode("utf-8", errors="replace")
                 evs = parse_ics_events(ics_text, feed_tag=feed_tag)
                 cache[url] = {
@@ -603,53 +722,99 @@ def main() -> int:
     )
     client.install_signal_handlers()
 
+    state_lock = threading.Lock()
     events: list[dict[str, str]] = load_local_events(store_path)
+    remote_ics: list[dict[str, str]] = load_cached_ics_events()
+    remote_caldav: list[dict[str, str]] = []
 
-    def push_agenda(force_send: bool = False, force_ics: bool = False) -> None:
-        ics_events = fetch_ics_subscriptions(force_refresh=force_ics)
-        caldav_events = fetch_optional_caldav_events()
-        # When read-only cloud `.ics` feeds are configured, prioritize them cleanly alongside user local items.
-        merged = merge_and_sort_events(events, ics_events, caldav_events)
+    sync_lock = threading.Lock()
+    sync_needed = False
+    sync_force_ics = False
+    sync_force_send = False
+
+    def push_cached_snapshot(force_send: bool = False) -> None:
+        with state_lock:
+            merged = merge_and_sort_events(events, remote_ics, remote_caldav)
+            ics_count = len(remote_ics)
         payload: dict[str, Any] = {"events": merged}
         if client.send_data(payload, force=force_send):
-            append_trace("agenda_pushed", count=len(merged), ics_count=len(ics_events))
+            append_trace("agenda_pushed", count=len(merged), ics_count=ics_count)
+
+    def schedule_remote_sync(*, force_ics: bool = False, force_send: bool = False) -> None:
+        nonlocal sync_needed, sync_force_ics, sync_force_send
+        with sync_lock:
+            sync_needed = True
+            sync_force_ics = sync_force_ics or force_ics
+            sync_force_send = sync_force_send or force_send
+        client.wake()
+
+    def remote_sync_worker() -> None:
+        nonlocal sync_needed, sync_force_ics, sync_force_send, remote_ics, remote_caldav
+        while not client.stopped:
+            with sync_lock:
+                run_now = sync_needed
+                do_force_ics = sync_force_ics
+                do_force_send = sync_force_send
+                sync_needed = False
+                sync_force_ics = False
+                sync_force_send = False
+            if not run_now:
+                # Zero-Idle kernel sleep until ack / visibility wake / refresh action.
+                client.wait_for_wake(timeout=None)
+                continue
+            ics_events = fetch_ics_subscriptions(force_refresh=do_force_ics)
+            caldav_events = fetch_optional_caldav_events()
+            with state_lock:
+                remote_ics = ics_events
+                remote_caldav = caldav_events
+            push_cached_snapshot(force_send=do_force_send)
 
     def handle_ack() -> None:
         append_trace("ack", id=helper_id)
-        push_agenda(force_send=True, force_ics=False)
+        # Immediate non-blocking push of local + disk-cached items, then async network refresh.
+        push_cached_snapshot(force_send=True)
+        schedule_remote_sync(force_ics=False, force_send=False)
 
     def handle_visibility(visible: bool, occluded: bool) -> None:
         sleeping = (not visible) or occluded
         append_trace("visibility", id=helper_id, visible=visible, occluded=occluded, sleeping=sleeping)
         if not sleeping:
-            # Refresh stale `.ics` cache lazily only when Inbox / Dashboard wakes up (Zero-Idle at rest).
-            push_agenda(force_send=False, force_ics=False)
+            # Refresh stale `.ics` cache asynchronously off the IPC reader thread.
+            schedule_remote_sync(force_ics=False, force_send=False)
 
     def handle_action(action: str, arg: str) -> None:
         nonlocal events
         if action == "add_quick":
             target_date = arg.strip() or date.today().isoformat()
-            same_day = sum(1 for ev in events if ev.get("date") == target_date)
-            hour = min(22, 15 + same_day)
-            new_ev = {
-                "id": f"ev-quick-{target_date}-{same_day + 1}",
-                "date": target_date,
-                "time": f"{hour:02d}:00",
-                "title": f"Focus Block #{same_day + 1}",
-                "accent": "vivid",
-            }
-            events.append(new_ev)
-            save_local_events(store_path, events)
-            append_trace("agenda_added", date=target_date, total=len(events))
-            push_agenda(force_send=True, force_ics=False)
+            with state_lock:
+                same_day = sum(1 for ev in events if ev.get("date") == target_date)
+                hour = min(22, 15 + same_day)
+                new_ev = {
+                    "id": f"ev-quick-{target_date}-{same_day + 1}",
+                    "date": target_date,
+                    "time": f"{hour:02d}:00",
+                    "title": f"Focus Block #{same_day + 1}",
+                    "accent": "vivid",
+                }
+                events.append(new_ev)
+                snapshot = list(events)
+            save_local_events(store_path, snapshot)
+            append_trace("agenda_added", date=target_date, total=len(snapshot))
+            push_cached_snapshot(force_send=True)
         elif action == "refresh":
-            events = load_local_events(store_path)
-            push_agenda(force_send=True, force_ics=True)
+            reloaded = load_local_events(store_path)
+            with state_lock:
+                events = reloaded
+            push_cached_snapshot(force_send=True)
+            schedule_remote_sync(force_ics=True, force_send=True)
 
     client.on_ack = handle_ack
     client.on_visibility = handle_visibility
     client.on_action = handle_action
     client.connect()
+
+    bg = threading.Thread(target=remote_sync_worker, daemon=True)
+    bg.start()
     client.run_reader_loop()
     return 0
 

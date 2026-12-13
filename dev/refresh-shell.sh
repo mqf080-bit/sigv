@@ -70,6 +70,7 @@ if [[ "$DO_INSTALL" == "1" ]]; then
     install -d "$PREFIX/bin" "${XDG_DATA_HOME:-$PREFIX/share}/sigv"
     install -m755 "$BIN_SRC/sigv-daemon" "$BIN_SRC/sigv" "$BIN_SRC/sigv-settings" "$PREFIX/bin/"
     install -m755 "$REPO_ROOT/contrib/niri/sigv-bt-keyboard" "$PREFIX/bin/sigv-bt-keyboard"
+    install -m755 "$REPO_ROOT/contrib/niri/sigv-idle" "$PREFIX/bin/sigv-idle"
     DATA_DIR="${XDG_DATA_HOME:-$PREFIX/share}/sigv"
     rm -rf "$DATA_DIR/helpers"
     tar -C "$REPO_ROOT/helpers" --exclude=.venv --exclude=__pycache__ --exclude='*.pyc' -cf - . \
@@ -142,5 +143,8 @@ if [[ -x "$SIGV_BIN" ]]; then
         echo "[refresh] daemon is not answering ping; check $RUNTIME_DIR/daemon.log" >&2
         exit 1
     fi
+fi
+if [[ "$DO_INSTALL" == "1" && -x "$PREFIX/bin/sigv-idle" ]]; then
+    "$PREFIX/bin/sigv-idle" --restart >/dev/null 2>&1 || true
 fi
 echo "[refresh] done · sigv doctor · sigv status"

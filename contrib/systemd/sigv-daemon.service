@@ -8,7 +8,7 @@ ConditionEnvironment=WAYLAND_DISPLAY
 
 [Service]
 Type=simple
-ExecStart=/usr/bin/sigv-daemon
+ExecStart=/usr/bin/env PATH=%h/.local/bin:/usr/local/bin:/usr/bin sigv-daemon
 Restart=on-failure
 RestartSec=2
 Slice=session.slice

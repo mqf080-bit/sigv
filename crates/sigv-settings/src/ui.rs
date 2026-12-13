@@ -2491,6 +2491,20 @@ fn bt_kind_label(dev: &BtDevice) -> &'static str {
     if has("laptop") || has("notebook") || has("computer") || has("pc") {
         return "COMPUTER";
     }
+    if let Some(icon) = dev.icon.as_deref() {
+        match icon {
+            "input-keyboard" => return "KEYBOARD",
+            "input-mouse" => return "MOUSE",
+            "input-gaming" => return "GAMEPAD",
+            "input-tablet" => return "TABLET",
+            "audio-headphones" | "audio-headset" => return "HEADSET",
+            "audio-card" | "audio-speakers" => return "SPEAKER",
+            "phone" | "smartphone" => return "PHONE",
+            "computer" | "laptop" => return "COMPUTER",
+            "watch" => return "WATCH",
+            _ => {}
+        }
+    }
     if let Some(class) = dev.class {
         match (class >> 8) & 0x1f {
             0x01 => return "COMPUTER",

@@ -32,7 +32,7 @@ use sigv_render::layout::{Element, WidgetId};
 use sigv_render::wallpaper::{decode_wallpaper_image, rasterize_dynamic_image_rgba8};
 use sigv_render::wayland::{Keysym, ShellKeyEvent};
 use sigv_render::xdg_window::{Sender as XdgSender, XdgWindowApp};
-use crate::btpair::{BtPairPrompt, run_session};
+use crate::btpair::{BtPairPrompt, run_pairing_session};
 use sigv_sys::settings_sys::{
     AudioTopology, BtDevice, BluetoothState, DefaultAppsState, InputSysState, NetworkState,
     PowerSysState, bt_device_action, bt_device_is_unnamed, bt_scan_burst_secs,
@@ -682,23 +682,17 @@ impl SettingsApp {
         self.status_tag = "PAIRING";
         let inbox = Arc::clone(&self.async_inbox);
         thread::spawn(move || {
-            let notify = |prompt: BtPairPrompt| {
-                if let Ok(mut q) = inbox.lock() {
+            let notify_inbox = Arc::clone(&inbox);
+            let notify_wake = wake.clone();
+            let notify = move |prompt: BtPairPrompt| {
+                if let Ok(mut q) = notify_inbox.lock() {
                     q.push(AsyncBackendMsg::BluetoothPairPrompt { session, prompt });
                 }
-                let _ = wake.send("__async_inbox".to_string());
+                let _ = notify_wake.send("__async_inbox".to_string());
             };
-            // Unbuffered stdout: bluetoothctl's agent prompts do not end with a newline,
-            // and a pipe would otherwise hold them until the (blocked) process exits.
-            let (program, args): (&str, &[&str]) = if binary_in_path("stdbuf") {
-                ("stdbuf", &["-o0", "-e0", "bluetoothctl"])
-            } else {
-                ("bluetoothctl", &[])
-            };
-            let mut outcome = run_session(program, args, &mac, &name, input_rx, notify);
+            let mut outcome = run_pairing_session(&mac, &name, input_rx, notify);
             if outcome.ok {
-                // The interactive session has exited; make trust/connect durable before
-                // refreshing, otherwise `trust` can be lost with the killed process.
+                // Make trust/connect durable via native BlueZ D-Bus before refreshing.
                 let trusted = bt_device_action(&mac, "trust");
                 let connected = bt_device_action(&mac, "connect");
                 match (trusted, connected) {
@@ -711,6 +705,7 @@ impl SettingsApp {
                     }
                 }
             }
+            notify_daemon_hardware_changed();
             let state = query_bluetooth_state();
             if let Ok(mut q) = inbox.lock() {
                 q.push(AsyncBackendMsg::BluetoothPairFinished {

@@ -10,20 +10,24 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 PREFIX="${PREFIX:-$HOME/.local}"
 DRY_RUN=0
 
-for arg in "$@"; do
-    case "$arg" in
-        --prefix=*) PREFIX="${arg#--prefix=}" ;;
-        --prefix) PREFIX="${2:?--prefix requires a path}"; shift ;;
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --prefix=*) PREFIX="${1#--prefix=}" ;;
+        --prefix)
+            PREFIX="${2:?--prefix requires a path}"
+            shift
+            ;;
         --dry-run) DRY_RUN=1 ;;
         -h|--help)
             echo "Usage: $0 [--prefix PATH] [--dry-run]"
             exit 0
             ;;
         *)
-            echo "unknown option: $arg" >&2
+            echo "unknown option: $1" >&2
             exit 2
             ;;
     esac
+    shift
 done
 
 PREFIX="${PREFIX/#\~/$HOME}"
@@ -43,8 +47,10 @@ fi
 
 install -d "$BIN_DIR" "$APP_DIR"
 install -m755 "$REPO_ROOT/contrib/niri/sigv-nirimod" "$BIN_DIR/sigv-nirimod"
-sed "s|^Exec=.*|Exec=$BIN_DIR/sigv-nirimod|" \
-    "$REPO_ROOT/contrib/niri/sigv-nirimod.desktop" \
+awk -v exec_path="$BIN_DIR/sigv-nirimod" '
+    /^Exec=/ { print "Exec=" exec_path; next }
+    { print }
+' "$REPO_ROOT/contrib/niri/sigv-nirimod.desktop" \
     > "$APP_DIR/io.github.nirimod.SIGV.desktop"
 chmod 644 "$APP_DIR/io.github.nirimod.SIGV.desktop"
 

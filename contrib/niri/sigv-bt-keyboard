@@ -1,9 +1,10 @@
 #!/bin/sh
 # SIGV-independent Bluetooth input rescue.
 #
-# Connects already-paired + Trusted Bluetooth keyboards/mice at Niri startup, so the
-# keyboard remains usable even if sigv-daemon crashes or is intentionally not started.
-# It never pairs new devices and never powers the adapter off.
+# Connects already-paired + Trusted Bluetooth keyboards/mice (Classic HID or BLE HID
+# UUID 00001812) at Niri startup, so input peripherals remain usable even if sigv-daemon
+# crashes or is intentionally not started. Never pairs new devices and never powers the
+# adapter off.
 #
 # Usage: sigv-bt-keyboard [--dry-run]
 # Install: release bundle / dev/refresh-shell.sh put this on PATH as sigv-bt-keyboard.
@@ -14,12 +15,12 @@ DRY_RUN=0
 
 command -v bluetoothctl >/dev/null 2>&1 || exit 0
 
-# Bound every BlueZ CLI call. When `org.bluez` cannot be activated (daemon stopped and
-# `bluetooth.service` never enabled) single-shot `bluetoothctl` blocks indefinitely instead
-# of failing; without this guard the rescue script would hang the session startup path.
+# Bound every BlueZ CLI call so a wedged/unactivated org.bluez never stalls session startup.
 bt() {
+    local_timeout="$1"
+    shift
     if command -v timeout >/dev/null 2>&1; then
-        timeout 12 bluetoothctl "$@" 2>/dev/null
+        timeout "$local_timeout" bluetoothctl "$@" 2>/dev/null
     else
         bluetoothctl "$@" 2>/dev/null
     fi
@@ -27,32 +28,56 @@ bt() {
 
 if [ "$DRY_RUN" = 0 ]; then
     # BlueZ may have AutoEnable off; the rescue path must at least power the radio on.
-    bt power on >/dev/null 2>&1 || true
+    bt 5 power on >/dev/null 2>&1 || true
 fi
 
-devices="$(bt devices | awk '{print $2}' || true)"
+devices="$(bt 5 devices | awk '/^Device /{print $2}' || true)"
 [ -n "$devices" ] || exit 0
 
+connect_one() {
+    mac="$1"
+    # Bounded 2-attempt retry per device, invoked concurrently so offline devices never
+    # stack sequentially (max ~13s total instead of 38s * N).
+    for _attempt in 1 2; do
+        bt 6 connect "$mac" >/dev/null 2>&1 && return 0
+        sleep 1
+    done
+    return 0
+}
+
+pids=""
 for mac in $devices; do
-    info="$(bt info "$mac" || true)"
-    case "$info" in
-        *"Icon: input-keyboard"*|*"Icon: input-mouse"*) ;;
+    info="$(bt 5 info "$mac" || true)"
+    [ -n "$info" ] || continue
+
+    # Match Classic/BLE input icons as well as BLE HID Service (00001812) and Classic HID
+    # (00001124), since many BLE keyboards/mice omit the BlueZ Icon property.
+    info_lower="$(printf '%s' "$info" | tr '[:upper:]' '[:lower:]')"
+    case "$info_lower" in
+        *"icon: input-keyboard"*|*"icon: input-mouse"*|*"00001812"*|*"00001124"*) ;;
         *) continue ;;
     esac
-    case "$info" in
-        *"Trusted: yes"*) ;;
+    case "$info_lower" in
+        *"paired: yes"*) ;;
         *) continue ;;
     esac
-    case "$info" in
-        *"Connected: yes"*) continue ;;
+    case "$info_lower" in
+        *"trusted: yes"*) ;;
+        *) continue ;;
     esac
+    case "$info_lower" in
+        *"connected: yes"*) continue ;;
+    esac
+
     if [ "$DRY_RUN" = 1 ]; then
         echo "would connect $mac"
         continue
     fi
-    # A keyboard that is physically off/out of range may need a few attempts.
-    for _attempt in 1 2 3; do
-        bt connect "$mac" >/dev/null 2>&1 && break
-        sleep 1
-    done
+
+    connect_one "$mac" &
+    pids="$pids $!"
+done
+
+for pid in $pids; do
+    wait "$pid" 2>/dev/null || true
 done

@@ -4,9 +4,11 @@
 Features:
 - Fetches live current temperature, condition code, hi/lo range, sunrise/sunset, and 12-bucket
   hourly temperature profile from Open-Meteo (zero API key required, pure stdlib `urllib`).
-- Falls back cleanly to a deterministic local diurnal profile when offline or `SIGV_ISOLATED=1`.
+- Guards against Open-Meteo JSON `null` values and missing fields without crashing.
+- Falls back cleanly to a deterministic local diurnal profile when offline or `SIGV_ISOLATED=1`,
+  and retries sooner with bounded exponential backoff after a transient boot-time offline fallback.
 - Strict Zero-Idle sleep: blocks completely while `sigv-inbox` is hidden (`0 wakeups/s`),
-  refreshing only when `sigv-inbox` opens and cache age exceeds 20 minutes or on `"refresh"`.
+  and keeps all network I/O on a single worker thread (never double-fetching on startup).
 """
 
 from __future__ import annotations
@@ -24,6 +26,8 @@ from typing import Any
 from sigv_helper import SigvHelperClient, append_trace, resolve_config_dir
 
 REFRESH_INTERVAL_SECS = 20 * 60
+OFFLINE_RETRY_INITIAL_SECS = 30.0
+OFFLINE_RETRY_MAX_SECS = 300.0
 
 
 def wmo_condition_label(code: int) -> str:
@@ -46,14 +50,47 @@ def wmo_condition_label(code: int) -> str:
     return "Clear"
 
 
+def _safe_dict(val: Any) -> dict[str, Any]:
+    return val if isinstance(val, dict) else {}
+
+
+def _safe_list(val: Any) -> list[Any]:
+    return val if isinstance(val, list) else []
+
+
+def _safe_float(val: Any, default: float) -> float:
+    if val is None or isinstance(val, bool):
+        return default
+    try:
+        return float(val)
+    except (TypeError, ValueError):
+        return default
+
+
+def _safe_int(val: Any, default: int) -> int:
+    if val is None or isinstance(val, bool):
+        return default
+    try:
+        return int(val)
+    except (TypeError, ValueError):
+        return default
+
+
+def _first_non_null(items: list[Any]) -> Any:
+    for item in items:
+        if item is not None:
+            return item
+    return None
+
+
 def load_location(default_city: str, default_lat: float, default_lon: float) -> tuple[str, float, float]:
     """Read `widgets.toml` on every fetch so Settings changes apply without a helper restart."""
     try:
         path = resolve_config_dir() / "widgets.toml"
         cfg = tomllib.loads(path.read_text(encoding="utf-8"))
         city = str(cfg.get("weather_city", default_city)).strip() or default_city
-        lat = float(cfg.get("weather_lat", default_lat))
-        lon = float(cfg.get("weather_lon", default_lon))
+        lat = _safe_float(cfg.get("weather_lat"), default_lat)
+        lon = _safe_float(cfg.get("weather_lon"), default_lon)
         if not (-90.0 <= lat <= 90.0 and -180.0 <= lon <= 180.0):
             return default_city, default_lat, default_lon
         return city, lat, lon
@@ -93,46 +130,53 @@ def offline_profile(city: str) -> dict[str, Any]:
     }
 
 
-def fetch_open_meteo(lat: float, lon: float, city: str) -> dict[str, Any]:
-    if os.environ.get("SIGV_ISOLATED") == "1" or os.environ.get("SIGV_OFFLINE") == "1":
+def parse_open_meteo_payload(data: Any, city: str) -> dict[str, Any]:
+    """Parse an Open-Meteo JSON object safely even when fields contain JSON `null`s."""
+    root = _safe_dict(data)
+    if not root:
         return offline_profile(city)
 
-    url = (
-        "https://api.open-meteo.com/v1/forecast"
-        f"?latitude={lat:.4f}&longitude={lon:.4f}"
-        "&current=temperature_2m,weather_code"
-        "&hourly=temperature_2m"
-        "&daily=sunrise,sunset,temperature_2m_min,temperature_2m_max"
-        "&forecast_days=1&timezone=auto"
-    )
-    req = urllib.request.Request(url, headers={"User-Agent": "sigv-weather-helper/0.1"})
-    try:
-        with urllib.request.urlopen(req, timeout=3.0) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-    except (urllib.error.URLError, TimeoutError, ValueError, OSError):
-        return offline_profile(city)
+    cur = _safe_dict(root.get("current"))
+    daily = _safe_dict(root.get("daily"))
+    hourly_obj = _safe_dict(root.get("hourly"))
+    hourly = _safe_list(hourly_obj.get("temperature_2m"))
 
-    cur = data.get("current", {})
-    daily = data.get("daily", {})
-    hourly = data.get("hourly", {}).get("temperature_2m", [])
+    temp_c = _safe_float(cur.get("temperature_2m"), 14.0)
+    cond = wmo_condition_label(_safe_int(cur.get("weather_code"), 0))
+    low_c = _safe_float(_first_non_null(_safe_list(daily.get("temperature_2m_min"))), 11.0)
+    high_c = _safe_float(_first_non_null(_safe_list(daily.get("temperature_2m_max"))), 18.0)
+    if high_c < low_c:
+        low_c, high_c = high_c, low_c
 
-    temp_c = float(cur.get("temperature_2m", 14.0))
-    cond = wmo_condition_label(int(cur.get("weather_code", 0)))
-    low_c = float((daily.get("temperature_2m_min") or [11.0])[0])
-    high_c = float((daily.get("temperature_2m_max") or [18.0])[0])
+    sr_val = _first_non_null(_safe_list(daily.get("sunrise")))
+    ss_val = _first_non_null(_safe_list(daily.get("sunset")))
+    sr_raw = str(sr_val) if sr_val is not None else "2026-01-01T07:12"
+    ss_raw = str(ss_val) if ss_val is not None else "2026-01-01T17:48"
+    sunrise = sr_raw.split("T")[-1][:5] or "07:12"
+    sunset = ss_raw.split("T")[-1][:5] or "17:48"
 
-    sr_raw = str((daily.get("sunrise") or ["2026-01-01T07:12"])[0])
-    ss_raw = str((daily.get("sunset") or ["2026-01-01T17:48"])[0])
-    sunrise = sr_raw.split("T")[-1][:5]
-    sunset = ss_raw.split("T")[-1][:5]
-
-    # Collapse 24 hourly points into 12 crisp 2-hour normalized histogram buckets.
+    # Collapse 24 hourly points into 12 crisp 2-hour normalized histogram buckets, skipping JSON nulls.
     buckets: list[float] = []
     span = max(1.0, high_c - low_c)
     if len(hourly) >= 24:
+        valid_pairs = 0
         for i in range(12):
-            avg = (float(hourly[i * 2]) + float(hourly[i * 2 + 1])) * 0.5
+            v0 = hourly[i * 2]
+            v1 = hourly[i * 2 + 1]
+            nums = [
+                _safe_float(v, float("nan"))
+                for v in (v0, v1)
+                if v is not None and not isinstance(v, bool)
+            ]
+            nums = [x for x in nums if x == x]  # filter NaN
+            if nums:
+                valid_pairs += 1
+                avg = sum(nums) / len(nums)
+            else:
+                avg = temp_c
             buckets.append(round(max(0.14, min(1.0, (avg - low_c) / span)), 3))
+        if valid_pairs == 0:
+            buckets = offline_profile(city)["hourly_norm"]
     else:
         buckets = offline_profile(city)["hourly_norm"]
 
@@ -151,12 +195,37 @@ def fetch_open_meteo(lat: float, lon: float, city: str) -> dict[str, Any]:
     }
 
 
+def fetch_open_meteo(lat: float, lon: float, city: str) -> dict[str, Any]:
+    if os.environ.get("SIGV_ISOLATED") == "1" or os.environ.get("SIGV_OFFLINE") == "1":
+        return offline_profile(city)
+
+    url = (
+        "https://api.open-meteo.com/v1/forecast"
+        f"?latitude={lat:.4f}&longitude={lon:.4f}"
+        "&current=temperature_2m,weather_code"
+        "&hourly=temperature_2m"
+        "&daily=sunrise,sunset,temperature_2m_min,temperature_2m_max"
+        "&forecast_days=1&timezone=auto"
+    )
+    req = urllib.request.Request(url, headers={"User-Agent": "sigv-weather-helper/0.1"})
+    try:
+        with urllib.request.urlopen(req, timeout=3.0) as resp:
+            data = json.loads(resp.read(512 * 1024).decode("utf-8", errors="replace"))
+    except (urllib.error.URLError, TimeoutError, ValueError, OSError):
+        return offline_profile(city)
+
+    try:
+        return parse_open_meteo_payload(data, city)
+    except (TypeError, ValueError, KeyError, IndexError):
+        return offline_profile(city)
+
+
 def main() -> int:
     helper_id = os.environ.get("SIGV_HELPER_ID", "weather-openmeteo")
     slot = os.environ.get("SIGV_HELPER_SLOT", "inbox.weather")
     default_city = os.environ.get("SIGV_WEATHER_CITY", "Local")
-    default_lat = float(os.environ.get("SIGV_WEATHER_LAT", "52.5200"))
-    default_lon = float(os.environ.get("SIGV_WEATHER_LON", "13.4050"))
+    default_lat = _safe_float(os.environ.get("SIGV_WEATHER_LAT"), 52.5200)
+    default_lon = _safe_float(os.environ.get("SIGV_WEATHER_LON"), 13.4050)
 
     client = SigvHelperClient(
         helper_id=helper_id,
@@ -165,47 +234,87 @@ def main() -> int:
     )
     client.install_signal_handlers()
 
+    state_lock = threading.Lock()
     last_fetch_ts = 0.0
+    acked = False
+    retry_interval = float(REFRESH_INTERVAL_SECS)
+    offline_backoff = OFFLINE_RETRY_INITIAL_SECS
     force_refresh = threading.Event()
 
+    def current_refresh_interval() -> float:
+        with state_lock:
+            return retry_interval
+
     def push_weather(force_send: bool = False) -> None:
-        nonlocal last_fetch_ts
+        nonlocal last_fetch_ts, retry_interval, offline_backoff
         city, lat, lon = load_location(default_city, default_lat, default_lon)
         payload = fetch_open_meteo(lat, lon, city)
-        last_fetch_ts = time.monotonic()
+        now = time.monotonic()
+        intentionally_offline = (
+            os.environ.get("SIGV_ISOLATED") == "1" or os.environ.get("SIGV_OFFLINE") == "1"
+        )
+        with state_lock:
+            last_fetch_ts = now
+            if payload.get("source") == "open-meteo" or intentionally_offline:
+                offline_backoff = OFFLINE_RETRY_INITIAL_SECS
+                retry_interval = float(REFRESH_INTERVAL_SECS)
+            else:
+                # Boot/offline transient failure: retry sooner when visible (30s -> 60s -> 120s -> 300s).
+                retry_interval = offline_backoff
+                offline_backoff = min(OFFLINE_RETRY_MAX_SECS, offline_backoff * 2.0)
+
         if client.send_data(payload, force=force_send):
             append_trace("weather_pushed", source=payload["source"], temp_c=payload["temp_c"])
 
     def handle_ack() -> None:
+        nonlocal acked
         append_trace("ack", id=helper_id)
-        # Seed initial weather snapshot once so sigv-inbox opens with live data immediately.
-        push_weather(force_send=True)
+        # Delegate the single initial fetch to `worker()` so startup never double-fetches
+        # and network I/O never stalls `run_reader_loop()`.
+        with state_lock:
+            acked = True
+        force_refresh.set()
+        client.wake()
 
     def handle_visibility(visible: bool, occluded: bool) -> None:
         sleeping = (not visible) or occluded
         append_trace("visibility", id=helper_id, visible=visible, occluded=occluded, sleeping=sleeping)
-        if not sleeping and (time.monotonic() - last_fetch_ts) >= REFRESH_INTERVAL_SECS:
-            force_refresh.set()
+        if not sleeping:
+            with state_lock:
+                stale = acked and (time.monotonic() - last_fetch_ts) >= retry_interval
+            if stale:
+                force_refresh.set()
+                client.wake()
 
     def handle_action(action: str, _arg: str) -> None:
         if action == "refresh":
             force_refresh.set()
+            client.wake()
 
     def worker() -> None:
         while not client.stopped:
-            if client.is_sleeping and not force_refresh.is_set():
-                # Infinite kernel sleep while sigv-inbox is closed (0 wakeups/s!).
+            with state_lock:
+                is_acked = acked
+            if not is_acked:
                 client.wait_for_wake(timeout=None)
                 continue
             if force_refresh.is_set():
                 force_refresh.clear()
                 push_weather(force_send=True)
                 continue
-            elapsed = time.monotonic() - last_fetch_ts
-            remaining = max(1.0, REFRESH_INTERVAL_SECS - elapsed)
+            if client.is_sleeping:
+                # Infinite kernel sleep while sigv-inbox is closed (0 wakeups/s!).
+                client.wait_for_wake(timeout=None)
+                continue
+            with state_lock:
+                elapsed = time.monotonic() - last_fetch_ts
+                interval = retry_interval
+            remaining = max(1.0, interval - elapsed)
             client.wait_for_wake(timeout=remaining)
-            if not client.stopped and not client.is_sleeping:
-                if (time.monotonic() - last_fetch_ts) >= REFRESH_INTERVAL_SECS:
+            if not client.stopped and not client.is_sleeping and not force_refresh.is_set():
+                with state_lock:
+                    due = (time.monotonic() - last_fetch_ts) >= retry_interval
+                if due:
                     push_weather(force_send=False)
 
     client.on_ack = handle_ack

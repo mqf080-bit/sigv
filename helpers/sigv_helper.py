@@ -1,9 +1,10 @@
 """Minimal zero-dependency Python SDK for SIGV Unix Socket JSON-Lines helpers.
 
 Design guarantees:
-- Blocks in kernel `read()` / `threading.Event.wait()` with 0 wakeups/s at rest.
+- Blocks in kernel `read()` / `threading.Condition.wait()` with 0 wakeups/s at rest.
 - Enforces `visibility` / `occluded` sleep gating (`send_data` drops non-forced updates while asleep).
 - Deduplicates unchanged JSON payloads so the Rust daemon never redraws redundantly.
+- Eliminates lost-wakeup races via condition-protected wake flags and thread-safe socket close.
 """
 
 from __future__ import annotations
@@ -63,7 +64,8 @@ class SigvHelperClient:
         self._sock: socket.socket | None = None
         self._lock = threading.Lock()
         self._stop = threading.Event()
-        self._wake = threading.Event()
+        self._wake_cond = threading.Condition()
+        self._wake_pending = False
         self._last_payload_json: str | None = None
         self.on_visibility: Callable[[bool, bool], None] | None = None
         self.on_action: Callable[[str, str], None] | None = None
@@ -75,7 +77,9 @@ class SigvHelperClient:
 
     def install_signal_handlers(self) -> None:
         def _handle(_signum: int, _frame: object) -> None:
-            self.close()
+            # Mark stopped and raise SystemExit so `run_reader_loop`'s `finally:` runs
+            # `self.close()` cleanly without re-entrantly deadlocking on `self._lock`.
+            self._stop.set()
             sys.exit(0)
 
         signal.signal(signal.SIGTERM, _handle)
@@ -85,7 +89,8 @@ class SigvHelperClient:
         path = sock_path or resolve_widgets_socket()
         sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         sock.connect(str(path))
-        self._sock = sock
+        with self._lock:
+            self._sock = sock
         self._send(
             {
                 "type": "register",
@@ -95,69 +100,103 @@ class SigvHelperClient:
             }
         )
 
-    def _send(self, obj: dict[str, Any]) -> None:
-        if self._sock is None:
-            return
+    def _send(self, obj: dict[str, Any]) -> bool:
         raw = (json.dumps(obj, separators=(",", ":")) + "\n").encode("utf-8")
         with self._lock:
-            if self._sock is not None:
-                self._sock.sendall(raw)
+            sock = self._sock
+            if sock is None:
+                return False
+            try:
+                sock.sendall(raw)
+                return True
+            except OSError:
+                return False
 
     def send_data(self, payload: dict[str, Any], *, force: bool = False) -> bool:
         """Push a JSON payload to the daemon unless sleeping or identical to the previous payload."""
         if not force and self.is_sleeping:
             return False
         encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"))
-        if not force and encoded == self._last_payload_json:
-            return False
-        self._last_payload_json = encoded
-        self._send({"type": "data", "id": self.helper_id, "payload": payload})
-        return True
+        raw = (
+            json.dumps(
+                {"type": "data", "id": self.helper_id, "payload": payload},
+                separators=(",", ":"),
+            )
+            + "\n"
+        ).encode("utf-8")
+        with self._lock:
+            if not force and encoded == self._last_payload_json:
+                return False
+            sock = self._sock
+            if sock is None:
+                return False
+            try:
+                sock.sendall(raw)
+            except OSError:
+                return False
+            self._last_payload_json = encoded
+            return True
 
     def send_heartbeat(self) -> None:
         self._send({"type": "heartbeat", "id": self.helper_id})
 
     def wake(self) -> None:
-        self._wake.set()
+        with self._wake_cond:
+            self._wake_pending = True
+            self._wake_cond.notify_all()
 
     def wait_for_wake(self, timeout: float | None = None) -> bool:
-        """Block in kernel futex until woken by visibility/action/shutdown or optional timeout."""
-        signaled = self._wake.wait(timeout=timeout)
-        self._wake.clear()
-        return signaled
+        """Block in kernel futex until woken by visibility/action/shutdown or optional timeout.
+
+        Uses a Condition-protected pending flag so concurrent `wake()` calls can never be lost
+        between returning from `wait()` and clearing the flag.
+        """
+        with self._wake_cond:
+            if not self._wake_pending and not self._stop.is_set():
+                self._wake_cond.wait(timeout=timeout)
+            signaled = self._wake_pending or self._stop.is_set()
+            self._wake_pending = False
+            return signaled
 
     def run_reader_loop(self) -> None:
         """Block in kernel read() (zero idle wakeups) until daemon sends shutdown or EOF."""
-        assert self._sock is not None
-        reader = self._sock.makefile("r", encoding="utf-8", newline="\n")
+        with self._lock:
+            sock = self._sock
+        assert sock is not None
+        reader = sock.makefile("r", encoding="utf-8", newline="\n")
         try:
             for line in reader:
                 line = line.strip()
                 if not line:
                     continue
-                msg = json.loads(line)
+                try:
+                    msg = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(msg, dict):
+                    continue
                 mtype = msg.get("type")
                 if mtype == "ack":
                     if self.on_ack:
                         self.on_ack()
-                    self._wake.set()
+                    self.wake()
                 elif mtype == "visibility":
                     self.visible = bool(msg.get("visible", True))
                     self.occluded = bool(msg.get("occluded", False))
                     if self.on_visibility:
                         self.on_visibility(self.visible, self.occluded)
-                    self._wake.set()
+                    self.wake()
                 elif mtype == "action":
                     if self.on_action:
                         self.on_action(str(msg.get("action", "")), str(msg.get("arg", "")))
-                    self._wake.set()
+                    self.wake()
                 elif mtype == "shutdown":
                     break
         except OSError:
             pass
         finally:
             self._stop.set()
-            self._wake.set()
+            self.wake()
             try:
                 reader.close()
             except OSError:
@@ -170,14 +209,16 @@ class SigvHelperClient:
 
     def close(self) -> None:
         self._stop.set()
-        self._wake.set()
-        if self._sock is not None:
-            try:
-                self._sock.shutdown(socket.SHUT_RDWR)
-            except OSError:
-                pass
-            try:
-                self._sock.close()
-            except OSError:
-                pass
+        self.wake()
+        with self._lock:
+            sock = self._sock
             self._sock = None
+        if sock is not None:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            try:
+                sock.close()
+            except OSError:
+                pass

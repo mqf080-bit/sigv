@@ -5,6 +5,7 @@
 //! Zero-Poll `/proc` CPU/MEM sampling.
 
 pub mod audio;
+pub mod bluez;
 pub mod bus;
 pub mod dbusmenu;
 pub mod isolation;
@@ -92,7 +93,11 @@ pub struct MediaSnapshot {
     /// MPRIS2 playback speed scaled by 1000 (`1000` = `1.0x`, `1500` = `1.5x`, `0` = default/unset).
     #[serde(default)]
     pub rate_milli: u32,
-    /// `true` when a playing track's non-zero `Position` failed to advance across a live refresh.
+    /// `true` when MPRIS2 failed to provide a readable `Position` property.
+    #[serde(default)]
+    pub position_missing: bool,
+    /// `true` when a playing track's `Position` failed to advance across a live refresh
+    /// (or when `Position` is missing/unavailable).
     #[serde(default)]
     pub position_frozen: bool,
     /// Result of an on-demand PipeWire audio liveness probe while lid-closed sleep is deferred.

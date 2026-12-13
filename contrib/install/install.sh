@@ -378,9 +378,12 @@ package_install() {
     if [[ "$WITH_SESSION" -eq 1 ]]; then
         packages+=("${PACKAGES[@]}")
         # plasma-integration and xdg-desktop-portal-kde pull plasma-workspace on a
-        # non-KDE host. Reuse them only when KDE is already present.
+        # non-KDE host. Reuse them only when KDE is already present; otherwise install
+        # qt6ct so QT_QPA_PLATFORMTHEME=qt6ct applies Breeze styling and dark icons.
         if detect_kde; then
             packages+=(xdg-desktop-portal-kde plasma-integration)
+        else
+            packages+=(qt6ct)
         fi
     fi
     if [[ "$WITH_NIRIMOD" -eq 1 ]]; then
@@ -527,11 +530,30 @@ EOF
 
 write_qt_env() {
     local path="$CONFIG_HOME/environment.d/60-sigv-qt.conf"
-    write_generated "$path" <<'EOF'
-# Qt app theming under Niri (no Plasma session).
+    if detect_kde; then
+        write_generated "$path" <<'EOF'
+# Qt app theming under Niri (KDE plasma-integration present).
 QT_QPA_PLATFORMTHEME=kde
 QT_STYLE_OVERRIDE=Breeze
 EOF
+    else
+        write_generated "$path" <<'EOF'
+# Qt app theming under Niri (non-KDE host: qt6ct applies Breeze + dark icons).
+QT_QPA_PLATFORMTHEME=qt6ct
+QT_STYLE_OVERRIDE=Breeze
+EOF
+        local qt6ct_conf="$CONFIG_HOME/qt6ct/qt6ct.conf"
+        if [[ -e "$qt6ct_conf" ]]; then
+            log "keeping existing $qt6ct_conf"
+        else
+            write_generated "$qt6ct_conf" <<'EOF'
+[Appearance]
+icon_theme=breeze-dark
+standard_dialogs=xdgdesktopportal
+style=Breeze
+EOF
+        fi
+    fi
 }
 
 write_kdeglobals() {
@@ -722,6 +744,9 @@ write_session_config() {
         [[ -f "$default_kdl" ]] || die "release bundle missing default sigv-session.kdl"
         log "creating fresh Niri config: $kdl"
         cp "$default_kdl" "$kdl"
+        if ! detect_kde; then
+            sed -i 's/QT_QPA_PLATFORMTHEME "kde"/QT_QPA_PLATFORMTHEME "qt6ct"/' "$kdl"
+        fi
         fresh=1
         printf 'config_fresh\t%s\n' "$kdl" >> "$MANIFEST_RECORDS"
     else

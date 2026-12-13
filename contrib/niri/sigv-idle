@@ -9,8 +9,9 @@
 #   lock_on_sleep     -> sigv lock before sleep
 #   inhibit_idle_lock -> skip dim/lock/suspend while "Keep Awake" is active
 #
-# It is intentionally a separate process: SIGV's control center still owns the
-# Keep Awake tile, and swayidle owns the compositor idle notification.
+# Live reload: send SIGUSR1/SIGHUP or invoke `sigv-idle --reload` whenever
+# `power.toml` changes (sigv-daemon triggers this automatically on hot-reload).
+# Use `sigv-idle --restart` after replacing the script binary on disk.
 set -euo pipefail
 
 CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/sigv"
@@ -28,7 +29,11 @@ else
 fi
 BRIGHTNESS="${BRIGHTNESSCTL_BIN:-brightnessctl}"
 SUSPEND_CMD="${SIGV_IDLE_SUSPEND_CMD:-systemctl suspend}"
-DIM_MARKER="${SIGV_IDLE_DIM_MARKER:-${XDG_RUNTIME_DIR:-/tmp/sigv-$(id -u)}/sigv-idle-dimmed}"
+RUNTIME_BASE="${XDG_RUNTIME_DIR:-/tmp/sigv-$(id -u)}"
+RUNTIME_DIR="${SIGV_RUNTIME_DIR:-$RUNTIME_BASE/sigv}"
+DIM_MARKER="${SIGV_IDLE_DIM_MARKER:-$RUNTIME_BASE/sigv-idle-dimmed}"
+PID_FILE="${SIGV_IDLE_PID_FILE:-$RUNTIME_DIR/idle.pid}"
+LOCK_FILE="${SIGV_IDLE_LOCK_FILE:-$RUNTIME_DIR/idle.lock}"
 
 read_secs() {
     local key="$1"
@@ -154,6 +159,77 @@ suspend_now() {
     sh -c "$SUSPEND_CMD"
 }
 
+pid_is_sigv_idle() {
+    local pid="$1"
+    [[ "$pid" =~ ^[0-9]+$ ]] || return 1
+    kill -0 "$pid" 2>/dev/null || return 1
+    if [[ -r "/proc/$pid/cmdline" ]]; then
+        tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null | grep -q "sigv-idle"
+    else
+        return 0
+    fi
+}
+
+spawn_detached_self() {
+    [[ -n "${WAYLAND_DISPLAY:-}" ]] || return 0
+    # Use setsid instead of nohup: nohup sets SIGHUP=SIG_IGN, which non-interactive bash
+    # inherits and cannot trap.
+    if command -v setsid >/dev/null 2>&1; then
+        setsid -f "$SELF" </dev/null >/dev/null 2>&1 || true
+    else
+        "$SELF" </dev/null >/dev/null 2>&1 &
+    fi
+}
+
+reload_running() {
+    if [[ -f "$PID_FILE" ]]; then
+        local pid
+        pid="$(cat "$PID_FILE" 2>/dev/null || true)"
+        if pid_is_sigv_idle "$pid"; then
+            # Use SIGUSR1 (never ignored by nohup/session wrappers) to trigger reload.
+            kill -USR1 "$pid" 2>/dev/null && return 0
+        fi
+    fi
+
+    # Backwards-compatible migration from pre-W3.2 `exec swayidle` instances:
+    # terminate legacy swayidle cleanly and start the reloadable supervisor.
+    local uid
+    uid="$(id -u)"
+    if command -v pgrep >/dev/null 2>&1 && pgrep -u "$uid" -f "swayidle.*sigv-idle" >/dev/null 2>&1; then
+        pkill -TERM -u "$uid" -f "swayidle.*sigv-idle" 2>/dev/null || true
+        sleep 0.2
+        spawn_detached_self
+    fi
+    return 0
+}
+
+restart_running() {
+    local had_running=0
+    local uid
+    uid="$(id -u)"
+    if [[ -f "$PID_FILE" ]]; then
+        local pid
+        pid="$(cat "$PID_FILE" 2>/dev/null || true)"
+        if pid_is_sigv_idle "$pid"; then
+            had_running=1
+            kill -TERM "$pid" 2>/dev/null || true
+            for _ in 1 2 3 4 5 6 7 8 9 10; do
+                kill -0 "$pid" 2>/dev/null || break
+                sleep 0.05
+            done
+        fi
+    fi
+    if command -v pgrep >/dev/null 2>&1 && pgrep -u "$uid" -f "swayidle.*sigv-idle" >/dev/null 2>&1; then
+        had_running=1
+        pkill -TERM -u "$uid" -f "swayidle.*sigv-idle" 2>/dev/null || true
+        sleep 0.2
+    fi
+    if [[ "$had_running" -eq 1 ]]; then
+        spawn_detached_self
+    fi
+    return 0
+}
+
 # swayidle invokes this script once per event, so each action must be cheap and
 # must read the live power.toml (Keep Awake can change between idle events).
 case "${1:-}" in
@@ -179,6 +255,14 @@ case "${1:-}" in
         fi
         exit 0
         ;;
+    --reload)
+        reload_running
+        exit 0
+        ;;
+    --restart)
+        restart_running
+        exit 0
+        ;;
 esac
 
 command -v swayidle >/dev/null 2>&1 || {
@@ -186,27 +270,108 @@ command -v swayidle >/dev/null 2>&1 || {
     exit 1
 }
 
-# Match PowerConfig::default() (180s dim, 300s lock, lock_on_sleep=true) on fresh installs
-# where ~/.config/sigv/power.toml does not exist yet.
-DIM="${SIGV_IDLE_DIM_SECS:-$(read_secs idle_dim_secs)}"
-LOCK="${SIGV_IDLE_LOCK_SECS:-$(read_secs idle_lock_secs)}"
-DIM="${DIM:-180}"
-LOCK="${LOCK:-300}"
+mkdir -p "$(dirname "$PID_FILE")" "$(dirname "$LOCK_FILE")" 2>/dev/null || true
+if command -v flock >/dev/null 2>&1; then
+    exec 9>"$LOCK_FILE"
+    if ! flock -n 9; then
+        # Another sigv-idle supervisor already owns this session: trigger reload instead.
+        reload_running
+        exit 0
+    fi
+fi
+
 SELF_Q="$(printf '%q' "$SELF")"
+CHILD_PID=""
+RELOAD_REQ=0
+STOP_REQ=0
 
-args=(-w)
+stop_child() {
+    if [[ -n "$CHILD_PID" ]]; then
+        kill -TERM "$CHILD_PID" 2>/dev/null || true
+        wait "$CHILD_PID" 2>/dev/null || true
+        CHILD_PID=""
+    fi
+}
 
-if [ "$DIM" -gt 0 ]; then
-    args+=(timeout "$DIM" "$SELF_Q --dim")
-    args+=(resume "$SELF_Q --restore")
-fi
+cleanup() {
+    stop_child
+    if [[ -f "$PID_FILE" && "$(cat "$PID_FILE" 2>/dev/null || true)" == "$$" ]]; then
+        rm -f -- "$PID_FILE" 2>/dev/null || true
+    fi
+}
 
-if [ "$LOCK" -gt 0 ]; then
-    args+=(timeout "$LOCK" "$SELF_Q --lock")
-fi
+handle_reload() {
+    RELOAD_REQ=1
+    if [[ -n "$CHILD_PID" ]]; then
+        kill -TERM "$CHILD_PID" 2>/dev/null || true
+    fi
+}
 
-if read_true lock_on_sleep true; then
-    args+=(before-sleep "$SELF_Q --lock-sleep")
-fi
+handle_term() {
+    STOP_REQ=1
+    if [[ -n "$CHILD_PID" ]]; then
+        kill -TERM "$CHILD_PID" 2>/dev/null || true
+    fi
+}
 
-exec swayidle "${args[@]}"
+trap cleanup EXIT
+trap handle_reload HUP USR1
+trap handle_term TERM INT
+printf '%s\n' "$$" > "$PID_FILE"
+
+FIRST_START=1
+while [[ "$STOP_REQ" -eq 0 ]]; do
+    RELOAD_REQ=0
+    # Match PowerConfig::default() (180s dim, 300s lock, lock_on_sleep=true) on fresh installs
+    # where ~/.config/sigv/power.toml does not exist yet.
+    DIM="${SIGV_IDLE_DIM_SECS:-$(read_secs idle_dim_secs)}"
+    LOCK="${SIGV_IDLE_LOCK_SECS:-$(read_secs idle_lock_secs)}"
+    DIM="${DIM:-180}"
+    LOCK="${LOCK:-300}"
+    if [[ "$FIRST_START" -eq 0 ]]; then
+        echo "sigv-idle: reloaded power.toml (dim=${DIM}s lock=${LOCK}s)" >&2
+    fi
+    FIRST_START=0
+
+    args=(-w)
+    has_actions=0
+
+    if [ "$DIM" -gt 0 ]; then
+        args+=(timeout "$DIM" "$SELF_Q --dim")
+        args+=(resume "$SELF_Q --restore")
+        has_actions=1
+    fi
+
+    if [ "$LOCK" -gt 0 ]; then
+        args+=(timeout "$LOCK" "$SELF_Q --lock")
+        has_actions=1
+    fi
+
+    if read_true lock_on_sleep true; then
+        args+=(before-sleep "$SELF_Q --lock-sleep")
+        has_actions=1
+    fi
+
+    # Zero-Idle supervisor: blocks inside kernel waitpid() (0 wakeups/s at rest) until
+    # SIGHUP/SIGUSR1 requests a live power.toml reload or the compositor terminates.
+    rc=0
+    if [ "$has_actions" -eq 1 ]; then
+        swayidle "${args[@]}" &
+        CHILD_PID=$!
+    else
+        # All timers and lock_on_sleep are disabled: park cleanly until power.toml reloads.
+        sleep infinity &
+        CHILD_PID=$!
+    fi
+    wait "$CHILD_PID" || rc=$?
+    CHILD_PID=""
+
+    if [[ "$STOP_REQ" -eq 1 ]]; then
+        break
+    fi
+    if [[ "$RELOAD_REQ" -eq 1 ]]; then
+        continue
+    fi
+    # Unexpected or normal compositor exit: propagate without spin-restarting.
+    exit "$rc"
+done

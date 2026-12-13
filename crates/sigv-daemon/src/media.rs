@@ -304,15 +304,27 @@ impl MediaController {
         self.last_seek_cmd_at = None;
     }
 
-    /// Interpolated playback position in microseconds (advances smoothly while Playing without D-Bus polling).
+    /// Interpolated playback position in microseconds (advances smoothly between the 2.5s
+    /// live MPRIS2 sync ticks while Playing, but NEVER walks on its own when MPRIS lacks a
+    /// live non-zero position or stops refreshing).
     pub fn effective_position_us(&self, media: &MediaSnapshot, now: Instant) -> u64 {
         if let Some(frac) = self.local_seek_override {
             return ((media.length_us as f64) * f64::from(frac)).round() as u64;
         }
-        if media.is_actively_playing() && !media.position_frozen {
-            let elapsed_us = now
+        // Never fabricate forward motion when MPRIS did not report a real position (> 0),
+        // when `Position` is missing, or when the player stopped advancing.
+        if media.is_actively_playing()
+            && !media.position_missing
+            && !media.position_frozen
+            && media.position_us > 0
+        {
+            // Cap local extrapolation to 4s of wall-clock time (live MPRIS syncs every 2.5s
+            // while open) so a quiet/stale player can never walk across the whole track alone.
+            const MAX_INTERPOLATION_WALL_US: f64 = 4_000_000.0;
+            let elapsed_us = (now
                 .saturating_duration_since(self.last_position_instant)
-                .as_micros() as f64;
+                .as_micros() as f64)
+                .min(MAX_INTERPOLATION_WALL_US);
             let scaled_us = (elapsed_us * media.playback_rate()).round().max(0.0) as u64;
             let advanced = media.position_us.saturating_add(scaled_us);
             if media.length_us > 0 {
@@ -945,13 +957,18 @@ impl MediaController {
 
         let cur_secs = (eff_pos_us as f64 / 1_000_000.0).round() as u64;
         let total_secs = media.length_us / 1_000_000;
-        let total_label = if total_secs == 0 && cur_secs > 0 {
+        let cur_label = if media.position_missing && self.local_seek_override.is_none() {
+            "--:--".to_string()
+        } else {
+            fmt_mm_ss(cur_secs)
+        };
+        let total_label = if total_secs == 0 && (cur_secs > 0 || media.position_missing) {
             "--:--".to_string()
         } else {
             fmt_mm_ss(total_secs)
         };
         let time_row = row().full_w().justify_between().children([
-            text(fmt_mm_ss(cur_secs), FontRole::Mono, 10.5, tokens.text_muted),
+            text(cur_label, FontRole::Mono, 10.5, tokens.text_muted),
             text(total_label, FontRole::Mono, 10.5, tokens.text_muted),
         ]);
 
@@ -1307,6 +1324,26 @@ mod tests {
         // 1.5x speed over 4s advances by +6s.
         let pos_fast = ctrl.effective_position_us(&media, base + std::time::Duration::from_secs(4));
         assert_eq!(pos_fast, 208_000_000);
+
+        // Long silence without fresh MPRIS updates is capped at 4s wall-clock (never runs
+        // away for 30 minutes across the entire track).
+        let pos_capped =
+            ctrl.effective_position_us(&media, base + std::time::Duration::from_secs(600));
+        assert_eq!(pos_capped, 208_000_000);
+
+        // Missing or zero position NEVER walks forward on its own.
+        let mut zero_media = media.clone();
+        zero_media.position_us = 0;
+        assert_eq!(
+            ctrl.effective_position_us(&zero_media, base + std::time::Duration::from_secs(10)),
+            0
+        );
+        let mut missing_media = media.clone();
+        missing_media.position_missing = true;
+        assert_eq!(
+            ctrl.effective_position_us(&missing_media, base + std::time::Duration::from_secs(10)),
+            202_000_000
+        );
 
         // Frozen position stops extrapolating forward (no 03:22 -> 03:31 runaway drift).
         media.position_frozen = true;

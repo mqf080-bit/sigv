@@ -1,7 +1,7 @@
 //! Real system configuration backends for `sigv-settings` v2 (S2):
 //! - **Audio**: PipeWire/PulseAudio sink & source enumeration and default switching (`pactl -f json` / `wpctl`)
 //! - **Network**: `nmcli` Wi-Fi radio, scanning, passphrase connect, disconnect/forget, Ethernet, and VPNs
-//! - **Bluetooth**: `bluetoothctl` adapter power, discovery, pair/trust/connect/remove, and PipeWire A2DP codecs
+//! - **Bluetooth**: native `zbus` BlueZ D-Bus (`GetManagedObjects`, `Adapter1`, `Device1`, `Agent1`) and PipeWire A2DP codecs
 //!
 //! Every hardware mutation and live host query strictly respects `HardwarePolicy` (`SIGV_ISOLATED` /
 //! `SIGV_LIVE_DOMAINS`), returning deterministic mock snapshots when a domain is isolated.
@@ -176,7 +176,7 @@ fn spawn_detached_reaped(mut cmd: Command) -> bool {
     true
 }
 
-fn is_valid_bt_mac(mac: &str) -> bool {
+pub(crate) fn is_valid_bt_mac(mac: &str) -> bool {
     let parts: Vec<&str> = mac.split(':').collect();
     parts.len() == 6
         && parts
@@ -888,7 +888,7 @@ fn parse_nmcli_wifi_list(raw: &str, saved_ssids: &HashSet<String>) -> Vec<WifiNe
     list
 }
 
-/* ---------------------------------------------------------------- Bluetooth (bluetoothctl + pactl) */
+/* ---------------------------------------------------------------- Bluetooth (native BlueZ D-Bus + pactl) */
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BtDevice {
@@ -898,9 +898,13 @@ pub struct BtDevice {
     pub trusted: bool,
     pub connected: bool,
     pub battery_pct: Option<u8>,
-    /// Bluetooth Class of Device (`Class:` in `bluetoothctl info`), used by the settings
-    /// UI to label headphones/keyboards/wearables instead of showing bare MAC addresses.
+    /// Bluetooth Class of Device (`org.bluez.Device1.Class`), used by the settings UI
+    /// to label headphones/keyboards/wearables instead of showing bare MAC addresses.
     pub class: Option<u32>,
+    /// Freedesktop / BlueZ icon hint (`org.bluez.Device1.Icon` or decoded BLE GAP `Appearance`),
+    /// so BLE-only HID mice/keyboards without Classic `Class` are still accurately labeled.
+    #[serde(default)]
+    pub icon: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -939,6 +943,7 @@ pub fn mock_bluetooth_state() -> BluetoothState {
                 connected: true,
                 battery_pct: Some(86),
                 class: Some(0x0024_0404),
+                icon: Some("audio-headphones".into()),
             },
             BtDevice {
                 mac: "E4:5F:01:AA:BB:CC".into(),
@@ -948,6 +953,7 @@ pub fn mock_bluetooth_state() -> BluetoothState {
                 connected: false,
                 battery_pct: None,
                 class: Some(0x0000_0580),
+                icon: Some("input-mouse".into()),
             },
             BtDevice {
                 mac: "3C:22:FB:99:88:77".into(),
@@ -957,6 +963,7 @@ pub fn mock_bluetooth_state() -> BluetoothState {
                 connected: false,
                 battery_pct: None,
                 class: Some(0x0024_0404),
+                icon: Some("audio-headset".into()),
             },
         ],
         codec_profiles: vec![
@@ -990,39 +997,14 @@ pub fn mock_bluetooth_state() -> BluetoothState {
     }
 }
 
-/// Query BlueZ adapter state, paired/discovered devices, and active PipeWire Bluetooth codec profiles.
+/// Query BlueZ adapter state, paired/discovered devices (single `GetManagedObjects()` RPC),
+/// and active PipeWire Bluetooth codec profiles.
 pub fn query_bluetooth_state() -> BluetoothState {
     if !HardwarePolicy::from_env().is_live(LiveDomain::Bt) {
         return mock_bluetooth_state();
     }
 
-    let show = run_cmd_stdout_timeout("bluetoothctl", &["show"], BT_CMD_TIMEOUT);
-    let daemon_reachable = show.is_some();
-    let show_raw = show.unwrap_or_default();
-    let powered = parse_bt_bool_field(&show_raw, "Powered:").unwrap_or(false);
-    let discoverable = parse_bt_bool_field(&show_raw, "Discoverable:").unwrap_or(false);
-    let scanning = parse_bt_bool_field(&show_raw, "Discovering:").unwrap_or(false);
-
-    let devs_raw =
-        run_cmd_stdout_timeout("bluetoothctl", &["devices"], BT_CMD_TIMEOUT).unwrap_or_default();
-    let mut devices = Vec::new();
-    for line in devs_raw.lines() {
-        let Some(rest) = line.trim().strip_prefix("Device ") else {
-            continue;
-        };
-        let Some((mac, name)) = rest.split_once(' ') else {
-            continue;
-        };
-        let info = run_cmd_stdout_timeout("bluetoothctl", &["info", mac], BT_CMD_TIMEOUT)
-            .unwrap_or_default();
-        devices.push(parse_bt_device_info(mac, name.trim(), &info));
-    }
-    devices.sort_by(|a, b| {
-        b.connected
-            .cmp(&a.connected)
-            .then_with(|| b.paired.cmp(&a.paired))
-            .then_with(|| a.name.cmp(&b.name))
-    });
+    let snap = crate::bluez::query_bluez_snapshot();
 
     let codec_profiles = if HardwarePolicy::from_env().is_live(LiveDomain::Audio) {
         run_cmd_stdout_timeout("pactl", &["-f", "json", "list", "cards"], BT_CMD_TIMEOUT)
@@ -1033,63 +1015,30 @@ pub fn query_bluetooth_state() -> BluetoothState {
     };
 
     BluetoothState {
-        powered,
-        discoverable,
-        scanning,
-        devices,
+        powered: snap.powered,
+        discoverable: snap.discoverable,
+        scanning: snap.scanning,
+        devices: snap.devices,
         codec_profiles,
         live: true,
-        daemon_reachable,
+        daemon_reachable: snap.daemon_reachable,
     }
 }
 
 pub fn set_bt_powered(on: bool) -> bool {
-    if !HardwarePolicy::from_env().is_live(LiveDomain::Bt) {
-        return false;
-    }
-    run_status_timeout(
-        "bluetoothctl",
-        &["power", if on { "on" } else { "off" }],
-        Duration::from_secs(12),
-    )
+    crate::bluez::set_adapter_powered(on)
 }
 
 pub fn set_bt_discoverable(on: bool) -> bool {
-    if !HardwarePolicy::from_env().is_live(LiveDomain::Bt) {
-        return false;
-    }
-    run_status_timeout(
-        "bluetoothctl",
-        &["discoverable", if on { "on" } else { "off" }],
-        Duration::from_secs(6),
-    )
+    crate::bluez::set_adapter_discoverable(on)
 }
 
 pub fn bt_scan_burst_secs(secs: u32) -> bool {
-    if !HardwarePolicy::from_env().is_live(LiveDomain::Bt) {
-        return false;
-    }
-    let clamped = secs.clamp(2, 10);
-    let dur = clamped.to_string();
-    // Give the requested scan window time to finish, then enforce a hard ceiling.
-    run_status_timeout(
-        "bluetoothctl",
-        &["--timeout", &dur, "scan", "on"],
-        Duration::from_secs(u64::from(clamped) + 8),
-    )
+    crate::bluez::run_discovery_burst(secs)
 }
 
 pub fn bt_device_action(mac: &str, action: &str) -> bool {
-    if !HardwarePolicy::from_env().is_live(LiveDomain::Bt) || !is_valid_bt_mac(mac) {
-        return false;
-    }
-    if !matches!(
-        action,
-        "connect" | "disconnect" | "pair" | "trust" | "remove"
-    ) {
-        return false;
-    }
-    run_status_timeout("bluetoothctl", &[action, mac], Duration::from_secs(25))
+    crate::bluez::run_device_action(mac, action)
 }
 
 pub fn set_bt_card_profile(card_name: &str, profile_id: &str) -> bool {
@@ -1104,59 +1053,6 @@ pub fn set_bt_card_profile(card_name: &str, profile_id: &str) -> bool {
         &["--", "set-card-profile", card_name, profile_id],
         Duration::from_secs(8),
     )
-}
-
-fn parse_bt_bool_field(text: &str, prefix: &str) -> Option<bool> {
-    for line in text.lines() {
-        if let Some(rest) = line.trim().strip_prefix(prefix) {
-            return Some(rest.trim().eq_ignore_ascii_case("yes"));
-        }
-    }
-    None
-}
-
-fn parse_bt_device_info(mac: &str, fallback_name: &str, info: &str) -> BtDevice {
-    let mut name = fallback_name.to_string();
-    let mut paired = false;
-    let mut trusted = false;
-    let mut connected = false;
-    let mut battery_pct = None;
-    let mut class = None;
-
-    for line in info.lines() {
-        let t = line.trim();
-        if let Some(rest) = t.strip_prefix("Alias:") {
-            let trimmed = rest.trim();
-            if !trimmed.is_empty() {
-                name = trimmed.to_string();
-            }
-        } else if let Some(rest) = t.strip_prefix("Paired:") {
-            paired = rest.trim().eq_ignore_ascii_case("yes");
-        } else if let Some(rest) = t.strip_prefix("Trusted:") {
-            trusted = rest.trim().eq_ignore_ascii_case("yes");
-        } else if let Some(rest) = t.strip_prefix("Connected:") {
-            connected = rest.trim().eq_ignore_ascii_case("yes");
-        } else if let Some(rest) = t.strip_prefix("Class:") {
-            let raw = rest.split_whitespace().next().unwrap_or_default();
-            class = u32::from_str_radix(raw.trim_start_matches("0x"), 16).ok();
-        } else if let Some(rest) = t.strip_prefix("Battery Percentage:")
-            && let Some(start) = rest.find('(')
-            && let Some(end) = rest[start + 1..].find(')')
-            && let Ok(pct) = rest[start + 1..start + 1 + end].trim().parse::<u8>()
-        {
-            battery_pct = Some(pct.min(100));
-        }
-    }
-
-    BtDevice {
-        mac: mac.to_string(),
-        name,
-        paired,
-        trusted,
-        connected,
-        battery_pct,
-        class,
-    }
 }
 
 /// BlueZ falls back to the address (or a dashed variant) when a device advertises no name,
@@ -2115,23 +2011,6 @@ mod tests {
     }
 
     #[test]
-    fn parses_bluetoothctl_device_info_with_battery() {
-        let info = "Device AC:80:0A:11:22:33\n\
-                    \tAlias: WH-1000XM5\n\
-                    \tClass: 0x00240404 (2360324)\n\
-                    \tPaired: yes\n\
-                    \tTrusted: yes\n\
-                    \tConnected: yes\n\
-                    \tBattery Percentage: 0x56 (86)\n";
-        let dev = parse_bt_device_info("AC:80:0A:11:22:33", "fallback", info);
-        assert_eq!(dev.name, "WH-1000XM5");
-        assert!(dev.paired && dev.trusted && dev.connected);
-        assert_eq!(dev.battery_pct, Some(86));
-        assert_eq!(dev.class, Some(0x0024_0404));
-        assert!(!bt_device_is_unnamed(&dev));
-    }
-
-    #[test]
     fn treats_mac_aliases_as_unnamed_but_keeps_real_names() {
         let dashed = BtDevice {
             mac: "4D:46:6C:E3:0D:E4".into(),
@@ -2141,6 +2020,7 @@ mod tests {
             connected: false,
             battery_pct: None,
             class: None,
+            icon: None,
         };
         assert!(bt_device_is_unnamed(&dashed));
 

@@ -70,7 +70,8 @@ use sigv_sys::{
 };
 use sigv_sys::bus::{SysCommand, SystemBusClient, spawn_system_bus};
 use sigv_sys::notifications::{
-    IncomingNotification, NotificationBusEvent, NotifyUrgency, spawn_notification_daemon,
+    IncomingNotification, NotificationBusEvent, NotificationCloseReason, NotificationEmitter,
+    NotifyUrgency, spawn_notification_daemon,
 };
 
 use crate::bar::W4MotionState;
@@ -154,6 +155,7 @@ struct DaemonState {
     w4_motion: W4MotionState,
     osd: OsdController,
     notify: NotifyController,
+    notify_emitter: NotificationEmitter,
     launcher: LauncherController,
     dashboard: DashboardController,
     lock: LockController,
@@ -180,6 +182,7 @@ struct DaemonState {
     pending_media_suspend: bool,
     media_defer: MediaDeferTracker,
     audio_live: bool,
+    power_live: bool,
     next_media_sync_at: Option<Instant>,
     /// Deadline for the lock-screen suspend timeout; armed when the lock surface appears.
     lock_suspend_at: Option<Instant>,
@@ -280,6 +283,53 @@ fn apply_external_wallpaper_if_needed(cfg: &SigvConfig) {
             Err(err) => eprintln!("[sigv-daemon] failed to spawn awww img: {err}"),
         }
     });
+}
+
+fn resolve_sigv_idle_bin() -> PathBuf {
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        let sibling = dir.join("sigv-idle");
+        if sibling.is_file() {
+            return sibling;
+        }
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        let user_bin = PathBuf::from(home).join(".local/bin/sigv-idle");
+        if user_bin.is_file() {
+            return user_bin;
+        }
+    }
+    PathBuf::from("sigv-idle")
+}
+
+/// Ask the running `sigv-idle` supervisor to reload `power.toml` without blocking the daemon loop.
+fn reload_sigv_idle_async(config_dir: &Path, runtime_dir: &Path) {
+    let power_toml = config_dir.join("power.toml");
+    let rt_dir = runtime_dir.to_path_buf();
+    let bin = resolve_sigv_idle_bin();
+    let _ = thread::Builder::new()
+        .name("sigv-idle-reload".into())
+        .spawn(move || {
+            let mut cmd = std::process::Command::new(&bin);
+            cmd.arg("--reload")
+                .env("SIGV_IDLE_CONFIG", &power_toml)
+                .env("SIGV_RUNTIME_DIR", &rt_dir)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null());
+            match cmd.status() {
+                Ok(status) if status.success() => {
+                    eprintln!("[sigv-daemon] reloaded sigv-idle from {}", power_toml.display());
+                }
+                Ok(status) => {
+                    eprintln!("[sigv-daemon] sigv-idle --reload exited with {status}");
+                }
+                Err(err) => {
+                    eprintln!("[sigv-daemon] sigv-idle --reload skipped ({}): {err}", bin.display());
+                }
+            }
+        });
 }
 
 fn is_real_wifi_ssid(label: &str) -> bool {
@@ -1021,6 +1071,9 @@ impl DaemonState {
         let ics_changed = self.config.widgets.agenda_ics_urls != new_cfg.widgets.agenda_ics_urls
             || self.config.widgets.agenda_ics_refresh_mins
                 != new_cfg.widgets.agenda_ics_refresh_mins;
+        let idle_changed = self.config.power.idle_dim_secs != new_cfg.power.idle_dim_secs
+            || self.config.power.idle_lock_secs != new_cfg.power.idle_lock_secs
+            || self.config.power.lock_on_sleep != new_cfg.power.lock_on_sleep;
         self.config = new_cfg;
         let comp = self.compositor.snapshot();
         let pins = self.config.controls.launcher_pinned_apps.clone();
@@ -1051,6 +1104,9 @@ impl DaemonState {
                     },
                 );
             }
+        }
+        if idle_changed && self.power_live {
+            reload_sigv_idle_async(&self.config_dir, &self.runtime_dir);
         }
         apply_external_wallpaper_if_needed(&self.config);
         true
@@ -1813,7 +1869,13 @@ impl ShellApp for DaemonShellApp {
         let mut changed = false;
         changed |= guard.w4_motion.tick(motion, now);
         changed |= guard.osd.tick(motion, now);
-        changed |= guard.notify.tick(motion, now);
+        let (notify_changed, expired_ids) = guard.notify.tick_with_expired(motion, now);
+        changed |= notify_changed;
+        for id in expired_ids {
+            guard
+                .notify_emitter
+                .emit_closed(id, NotificationCloseReason::Expired);
+        }
         changed |= guard.launcher.tick(motion, now);
         changed |= guard.dashboard.tick(motion, now);
         if guard.dashboard.is_open() {
@@ -2530,11 +2592,22 @@ impl ShellApp for DaemonShellApp {
                 }
                 WidgetId::NotifyDismiss(id) => {
                     let changed = guard.notify.dismiss(id, now);
+                    if changed {
+                        guard
+                            .notify_emitter
+                            .emit_closed(id, NotificationCloseReason::DismissedByUser);
+                    }
                     guard.sync_mapped_flags();
                     changed
                 }
-                WidgetId::NotifyAction(id, _act) => {
+                WidgetId::NotifyAction(id, act) => {
+                    guard.notify_emitter.emit_action_invoked(id, act);
                     let changed = guard.notify.dismiss(id, now);
+                    if changed {
+                        guard
+                            .notify_emitter
+                            .emit_closed(id, NotificationCloseReason::DismissedByUser);
+                    }
                     guard.sync_mapped_flags();
                     changed
                 }
@@ -3587,7 +3660,12 @@ fn handle_cli_connection(mut stream: UnixStream, state: Arc<Mutex<DaemonState>>)
                     }
                 }
                 CliRequest::NotifyClear => {
-                    guard.notify.clear_all(Instant::now());
+                    let cleared = guard.notify.clear_all_ids(Instant::now());
+                    for id in cleared {
+                        guard
+                            .notify_emitter
+                            .emit_closed(id, NotificationCloseReason::DismissedByUser);
+                    }
                     guard.sync_mapped_flags();
                     guard.notify_ui(WakeSignal::Redraw);
                     CliResponse::Ok {
@@ -3833,6 +3911,7 @@ fn main() {
         w4_motion: W4MotionState::default(),
         osd: OsdController::default(),
         notify: NotifyController::default(),
+        notify_emitter: NotificationEmitter::default(),
         launcher: LauncherController::default(),
         dashboard: DashboardController::default(),
         lock: LockController::default(),
@@ -3860,6 +3939,8 @@ fn main() {
         media_defer: MediaDeferTracker::default(),
         audio_live: sigv_sys::isolation::HardwarePolicy::from_env()
             .is_live(sigv_sys::isolation::LiveDomain::Audio),
+        power_live: sigv_sys::isolation::HardwarePolicy::from_env()
+            .is_live(sigv_sys::isolation::LiveDomain::Power),
         next_media_sync_at: None,
         lock_suspend_at: None,
         next_cli_notify_id: AtomicU32::new(1),
@@ -3883,7 +3964,7 @@ fn main() {
 
     // Serve live org.freedesktop.Notifications D-Bus daemon (zero-poll async-io reactor)
     let notify_state = Arc::clone(&state);
-    spawn_notification_daemon(Arc::new(move |ev| {
+    let notify_emitter = spawn_notification_daemon(Arc::new(move |ev| {
         if let Ok(mut guard) = notify_state.lock() {
             let now = Instant::now();
             match ev {
@@ -3893,10 +3974,16 @@ fn main() {
                     let is_crit = item.urgency == NotifyUrgency::Critical;
                     guard.inbox.archive_notification(item.clone());
                     if !guard.control.dnd_enabled || is_crit {
-                        guard.notify.push(item, dismiss, max_vis, now);
+                        let evicted = guard.notify.push(item, dismiss, max_vis, now);
+                        for ev_id in evicted {
+                            guard
+                                .notify_emitter
+                                .emit_closed(ev_id, NotificationCloseReason::Undefined);
+                        }
                     }
                 }
                 NotificationBusEvent::Closed(id) => {
+                    // `CloseNotification` already emitted `NotificationClosed(id, 3)` on D-Bus.
                     guard.notify.dismiss(id, now);
                 }
             }
@@ -3904,6 +3991,9 @@ fn main() {
             guard.notify_ui(WakeSignal::Redraw);
         }
     }));
+    if let Ok(mut guard) = state.lock() {
+        guard.notify_emitter = notify_emitter;
+    }
 
     eprintln!(
         "[sigv-daemon] ready (wayland={}, config={}, runtime={})",

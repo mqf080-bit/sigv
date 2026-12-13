@@ -15,7 +15,7 @@ depends=('bash' 'nirimod')
 optdepends=('sigv: re-assert the SIGV theme include and reload niri after NiriMod exits')
 source=('sigv-nirimod'
         'sigv-nirimod.desktop')
-sha256sums=('9981b1e13469957340b17a4ac029d55de975c8a74be19181f322f005fbb80b1c'
+sha256sums=('f62b7d5abdd59a20a4f84b75bb41d17fc5b72854e5a5871052a2618467a73883'
             '3afcd98fd28bc71edf0724f4e4bac342d6d079e38b862d97881314d8d08b930d')
 
 package() {
