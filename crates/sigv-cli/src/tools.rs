@@ -6,10 +6,11 @@
 //! - `rebuild-dolphin-cache`: refreshes KDE Service Cache (`XDG_MENU_PREFIX=plasma- kbuildsycoca6`)
 
 use std::collections::HashMap;
-use std::fs;
+use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Output, Stdio};
+use std::thread;
 
 use clap::Subcommand;
 use sigv_chroma::{Rgba8, rgba_to_oklch};
@@ -48,73 +49,94 @@ impl ToolAction {
     }
 }
 
-/// Single-instance guard for interactive tools. Repeated shortcut presses must not
-/// stack a second wofi/slurp/hyprpicker; a stale lock from a crashed process is
-/// reclaimed once its PID disappears from `/proc`.
+/// Kernel `flock`-backed single-instance guard for interactive tools. Repeated shortcut
+/// presses must not stack a second wofi/slurp/hyprpicker, and the OS automatically releases
+/// the lock on exit or crash (`SIGKILL`) without PID reuse races or stale lock directories.
 struct ToolLock {
-    dir: PathBuf,
+    file: Option<File>,
 }
 
 impl ToolLock {
     fn acquire(sock: &Path, name: &str) -> Option<Self> {
         let runtime = sock.parent()?;
-        let dir = runtime.join("sigv-tools").join(name);
-        if let Some(parent) = dir.parent()
-            && fs::create_dir_all(parent).is_err()
-        {
-            return Some(Self {
-                dir: PathBuf::new(),
-            });
+        let lock_dir = runtime.join("sigv-tools");
+        if fs::create_dir_all(&lock_dir).is_err() {
+            // Tools must still work on read-only or exotic runtime dirs.
+            return Some(Self { file: None });
         }
-        for _ in 0..2 {
-            match fs::create_dir(&dir) {
-                Ok(()) => {
-                    let _ = fs::write(dir.join("pid"), std::process::id().to_string());
-                    return Some(Self { dir });
-                }
-                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-                    if lock_is_live(&dir) {
-                        return None;
-                    }
-                    let _ = fs::remove_dir_all(&dir);
-                }
-                // Tools must still work on read-only or exotic runtime dirs.
-                Err(_) => {
-                    return Some(Self {
-                        dir: PathBuf::new(),
-                    });
-                }
-            }
+        let path = lock_dir.join(format!("{name}.lock"));
+        let Ok(file) = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)
+        else {
+            return Some(Self { file: None });
+        };
+        match file.try_lock() {
+            Ok(()) => Some(Self { file: Some(file) }),
+            Err(TryLockError::WouldBlock) => None,
+            Err(TryLockError::Error(_)) => Some(Self { file: None }),
         }
-        None
     }
 }
 
 impl Drop for ToolLock {
     fn drop(&mut self) {
-        if !self.dir.as_os_str().is_empty() {
-            let _ = fs::remove_dir_all(&self.dir);
+        // Explicitly unlock the open file description before closing the fd so a concurrent
+        // thread mid-fork/exec never transiently keeps the advisory lock alive after Drop.
+        if let Some(file) = &self.file {
+            let _ = file.unlock();
         }
     }
 }
 
-fn lock_is_live(dir: &Path) -> bool {
-    if let Ok(raw) = fs::read_to_string(dir.join("pid"))
-        && let Ok(pid) = raw.trim().parse::<u32>()
-    {
-        return Path::new("/proc").join(pid.to_string()).exists();
+/// Stream `input` into `child`'s stdin on a dedicated thread while concurrently collecting
+/// stdout/stderr so payloads larger than the 64 KiB Linux pipe buffer can never deadlock.
+fn write_stdin_and_wait_output(
+    mut child: Child,
+    input: Vec<u8>,
+    label: &str,
+) -> Result<Output, String> {
+    let writer = child.stdin.take().map(|mut stdin| {
+        thread::spawn(move || {
+            let _ = stdin.write_all(&input);
+        })
+    });
+    let out = child
+        .wait_with_output()
+        .map_err(|e| format!("{label} failed: {e}"))?;
+    if let Some(handle) = writer {
+        let _ = handle.join();
     }
-    // The winner may not have written its PID yet; only reclaim clearly stale dirs.
-    fs::metadata(dir)
-        .and_then(|m| m.modified())
-        .ok()
-        .and_then(|t| t.elapsed().ok())
-        .is_none_or(|age| age < std::time::Duration::from_secs(10))
+    Ok(out)
+}
+
+/// Stream `input` into `child`'s stdin on a dedicated thread while waiting for exit status.
+fn write_stdin_and_wait_status(
+    mut child: Child,
+    input: Vec<u8>,
+    label: &str,
+) -> Result<ExitStatus, String> {
+    let writer = child.stdin.take().map(|mut stdin| {
+        thread::spawn(move || stdin.write_all(&input))
+    });
+    let status = child
+        .wait()
+        .map_err(|e| format!("failed waiting on {label}: {e}"))?;
+    let write_res = writer.and_then(|h| h.join().ok());
+    if status.success()
+        && let Some(Err(e)) = write_res
+    {
+        return Err(format!("failed to write {label} stdin: {e}"));
+    }
+    Ok(status)
 }
 
 pub fn run_tool(action: &ToolAction, cli_sock: &Path) -> Result<String, String> {
     // Rebuild-cache is fast/idempotent; every interactive picker is single-instance.
-    let _lock = if matches!(action, ToolAction::RebuildDolphinCache) {
+    let lock = if matches!(action, ToolAction::RebuildDolphinCache) {
         None
     } else {
         match ToolLock::acquire(cli_sock, action.lock_name()) {
@@ -127,7 +149,7 @@ pub fn run_tool(action: &ToolAction, cli_sock: &Path) -> Result<String, String> 
         ToolAction::Clipboard => run_clipboard(&palette, cli_sock),
         ToolAction::Emoji => run_emoji(&palette, cli_sock),
         ToolAction::Color => run_color_picker(cli_sock),
-        ToolAction::Screenshot { mode } => run_screenshot(mode, &palette, cli_sock),
+        ToolAction::Screenshot { mode } => run_screenshot(mode, &palette, cli_sock, lock),
         ToolAction::RebuildDolphinCache => run_rebuild_dolphin_cache(cli_sock),
     }
 }
@@ -173,20 +195,13 @@ fn binary_exists(name: &str) -> bool {
 }
 
 fn copy_text_wayland(text: &str) -> Result<(), String> {
-    let mut child = Command::new("wl-copy")
+    let child = Command::new("wl-copy")
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
         .map_err(|e| format!("failed to spawn wl-copy: {e}"))?;
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin
-            .write_all(text.as_bytes())
-            .map_err(|e| format!("failed to write wl-copy stdin: {e}"))?;
-    }
-    let status = child
-        .wait()
-        .map_err(|e| format!("failed waiting on wl-copy: {e}"))?;
+    let status = write_stdin_and_wait_status(child, text.as_bytes().to_vec(), "wl-copy")?;
     if status.success() {
         Ok(())
     } else {
@@ -195,21 +210,14 @@ fn copy_text_wayland(text: &str) -> Result<(), String> {
 }
 
 fn copy_bytes_wayland(mime: &str, bytes: &[u8]) -> Result<(), String> {
-    let mut child = Command::new("wl-copy")
+    let child = Command::new("wl-copy")
         .args(["--type", mime])
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
         .map_err(|e| format!("failed to spawn wl-copy: {e}"))?;
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin
-            .write_all(bytes)
-            .map_err(|e| format!("failed to write image to wl-copy: {e}"))?;
-    }
-    let status = child
-        .wait()
-        .map_err(|e| format!("failed waiting on wl-copy: {e}"))?;
+    let status = write_stdin_and_wait_status(child, bytes.to_vec(), "wl-copy")?;
     if status.success() {
         Ok(())
     } else {
@@ -237,18 +245,13 @@ fn run_wofi_dmenu(
     {
         cmd.args(["--conf", conf]);
     }
-    let mut child = cmd
+    let child = cmd
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
         .map_err(|e| format!("failed to spawn wofi: {e}"))?;
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(input.as_bytes());
-    }
-    let out = child
-        .wait_with_output()
-        .map_err(|e| format!("wofi failed: {e}"))?;
+    let out = write_stdin_and_wait_output(child, input.as_bytes().to_vec(), "wofi")?;
     if !out.status.success() {
         return Ok(None);
     }
@@ -288,20 +291,16 @@ fn run_clipboard(palette: &HashMap<String, String>, cli_sock: &Path) -> Result<S
     let Some(selected) = run_wofi_dmenu("Clipboard", &list_str, palette)? else {
         return Ok("cancelled".into());
     };
-    let mut dec = Command::new("cliphist")
+    let dec = Command::new("cliphist")
         .arg("decode")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
         .map_err(|e| format!("cliphist decode failed: {e}"))?;
-    if let Some(mut stdin) = dec.stdin.take() {
-        let _ = stdin.write_all(selected.as_bytes());
-        let _ = stdin.write_all(b"\n");
-    }
-    let decoded = dec
-        .wait_with_output()
-        .map_err(|e| format!("cliphist decode wait failed: {e}"))?;
+    let mut dec_in = selected.as_bytes().to_vec();
+    dec_in.push(b'\n');
+    let decoded = write_stdin_and_wait_output(dec, dec_in, "cliphist decode")?;
     if !decoded.status.success() {
         return Err("cliphist decode returned error".into());
     }
@@ -311,16 +310,13 @@ fn run_clipboard(palette: &HashMap<String, String>, cli_sock: &Path) -> Result<S
     if let Some(mime) = sniff_image_mime(&decoded.stdout) {
         wl_cmd.args(["--type", mime]);
     }
-    let mut wl = wl_cmd
+    let wl = wl_cmd
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
         .map_err(|e| format!("wl-copy failed: {e}"))?;
-    if let Some(mut stdin) = wl.stdin.take() {
-        let _ = stdin.write_all(&decoded.stdout);
-    }
-    let _ = wl.wait();
+    let _ = write_stdin_and_wait_status(wl, decoded.stdout, "wl-copy");
     let preview = selected
         .split_once('\t')
         .map_or(selected.as_str(), |(_, rest)| rest)
@@ -402,6 +398,28 @@ pub(crate) fn extract_catalog_glyph(line: &str) -> &str {
     line.split_whitespace().next().unwrap_or("")
 }
 
+fn shlex_quote(arg: &str) -> String {
+    if !arg.is_empty()
+        && arg.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'-' | b'_' | b':' | b'+' | b'=')
+        })
+    {
+        return arg.to_string();
+    }
+    format!("'{}'", arg.replace('\'', "'\"'\"'"))
+}
+
+fn build_rofimoji_selector_args(style: Option<&str>, conf: Option<&str>) -> Option<String> {
+    let mut parts = Vec::new();
+    if let Some(s) = style {
+        parts.push(format!("--style {}", shlex_quote(s)));
+    }
+    if let Some(c) = conf {
+        parts.push(format!("--conf {}", shlex_quote(c)));
+    }
+    (!parts.is_empty()).then(|| parts.join(" "))
+}
+
 fn run_rofimoji(palette: &HashMap<String, String>, cli_sock: &Path) -> Result<String, String> {
     let mut cmd = Command::new("rofimoji");
     cmd.args([
@@ -412,17 +430,15 @@ fn run_rofimoji(palette: &HashMap<String, String>, cli_sock: &Path) -> Result<St
         "--prompt",
         "Emoji & Symbols",
     ]);
-    if let Some(style) = palette
+    let style = palette
         .get("SIGV_WOFI_STYLE")
-        .filter(|p| Path::new(p).is_file())
-    {
-        let mut selector_args = format!("--style {style}");
-        if let Some(conf) = palette
-            .get("SIGV_WOFI_CONFIG")
-            .filter(|p| Path::new(p).is_file())
-        {
-            selector_args.push_str(&format!(" --conf {conf}"));
-        }
+        .map(String::as_str)
+        .filter(|p| Path::new(p).is_file());
+    let conf = palette
+        .get("SIGV_WOFI_CONFIG")
+        .map(String::as_str)
+        .filter(|p| Path::new(p).is_file());
+    if let Some(selector_args) = build_rofimoji_selector_args(style, conf) {
         cmd.arg(format!("--selector-args={selector_args}"));
     }
     let out = cmd.output().map_err(|e| format!("rofimoji failed: {e}"))?;
@@ -526,6 +542,7 @@ fn run_screenshot(
     mode: &str,
     palette: &HashMap<String, String>,
     cli_sock: &Path,
+    lock: Option<ToolLock>,
 ) -> Result<String, String> {
     if !binary_exists("grim") {
         return Err("grim not installed — install with `sudo pacman -S grim`".into());
@@ -570,6 +587,10 @@ fn run_screenshot(
     if !img.status.success() || img.stdout.is_empty() {
         return Err("grim returned empty image".into());
     }
+
+    // Region selection and capture are finished; release the single-instance screenshot lock
+    // before launching long-lived `swappy` so subsequent screenshot hotkeys are never blocked.
+    drop(lock);
 
     if mode_low == "edit" && binary_exists("swappy") {
         let mut swappy = Command::new("swappy")
@@ -838,5 +859,38 @@ mod tests {
         assert_eq!(extract_catalog_glyph("→  right arrow next"), "→");
         assert_eq!(extract_catalog_glyph("🦀  crab rust"), "🦀");
         assert_eq!(extract_catalog_glyph(""), "");
+    }
+
+    #[test]
+    fn rofimoji_selector_args_quotes_spaces_and_single_quotes() {
+        assert_eq!(
+            build_rofimoji_selector_args(
+                Some("/home/my user/wofi style.css"),
+                Some("/home/o'brien/wofi.conf"),
+            )
+            .as_deref(),
+            Some("--style '/home/my user/wofi style.css' --conf '/home/o'\"'\"'brien/wofi.conf'")
+        );
+        assert_eq!(
+            build_rofimoji_selector_args(None, Some("/etc/sigv/wofi.conf")).as_deref(),
+            Some("--conf /etc/sigv/wofi.conf")
+        );
+        assert_eq!(build_rofimoji_selector_args(None, None), None);
+    }
+
+    #[test]
+    fn write_stdin_and_wait_output_handles_large_payload_without_deadlock() {
+        // 192 KiB exceeds Linux's 64 KiB pipe buffer and would deadlock without a writer thread.
+        let payload = vec![b'x'; 192 * 1024];
+        let child = Command::new("cat")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn cat");
+        let out = write_stdin_and_wait_output(child, payload.clone(), "cat")
+            .expect("cat round-trip");
+        assert!(out.status.success());
+        assert_eq!(out.stdout.len(), payload.len());
     }
 }

@@ -49,10 +49,19 @@ pub struct ActiveSessionLock {
 }
 
 impl ActiveSessionLock {
-    /// Unlock `ext-session-lock-v1` first (preventing compositor solid-color fallback),
-    /// then drop all per-output GPU swapchains strictly before their Wayland lock surfaces.
+    /// Unlock `ext-session-lock-v1` only when the compositor actually granted `locked`
+    /// (preventing `invalid_unlock` Wayland protocol errors), then drop all per-output GPU
+    /// swapchains strictly before their Wayland lock surfaces.
     pub fn unlock_and_teardown(mut self) {
-        self.session_lock.unlock();
+        if self.locked_ack {
+            self.session_lock.unlock();
+        }
+        self.surfaces.clear();
+    }
+
+    /// Tear down per-output lock surfaces after `ext_session_lock_v1.finished` without
+    /// calling `unlock_and_destroy` (per protocol, `finished` requires `destroy` only).
+    pub fn teardown_without_unlock(mut self) {
         self.surfaces.clear();
     }
 }

@@ -7,6 +7,7 @@ mod tools;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use clap::{Parser, Subcommand};
 use sigv_chroma::{
@@ -217,9 +218,15 @@ enum HelperAction {
     },
 }
 
-fn send_request(sock: &Path, req: &CliRequest) -> Result<CliResponse, String> {
+pub(crate) fn send_request_with_timeout(
+    sock: &Path,
+    req: &CliRequest,
+    timeout: Duration,
+) -> Result<CliResponse, String> {
     let mut stream = UnixStream::connect(sock)
         .map_err(|err| format!("failed to connect to {}: {err}", sock.display()))?;
+    let _ = stream.set_read_timeout(Some(timeout));
+    let _ = stream.set_write_timeout(Some(timeout));
     let encoded = serde_json::to_string(req).map_err(|err| err.to_string())?;
     writeln!(stream, "{encoded}").map_err(|err| err.to_string())?;
     stream.flush().map_err(|err| err.to_string())?;
@@ -231,6 +238,10 @@ fn send_request(sock: &Path, req: &CliRequest) -> Result<CliResponse, String> {
         .map_err(|err| format!("failed to read daemon response: {err}"))?;
     serde_json::from_str::<CliResponse>(&line)
         .map_err(|err| format!("invalid response JSON: {err}"))
+}
+
+fn send_request(sock: &Path, req: &CliRequest) -> Result<CliResponse, String> {
+    send_request_with_timeout(sock, req, Duration::from_secs(3))
 }
 
 fn parse_scheme(s: &str) -> ChromaScheme {

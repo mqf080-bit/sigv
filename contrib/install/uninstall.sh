@@ -69,12 +69,14 @@ need_cmd sha256sum
 need_cmd awk
 
 ROOT_CMD=()
-if [[ "$EUID" -eq 0 ]]; then
-    ROOT_CMD=()
-elif command -v sudo >/dev/null 2>&1; then
-    ROOT_CMD=(sudo)
-else
-    die "sudo is required for package removal"
+if [[ "$REMOVE_DEPS" -eq 1 || "$REMOVE_SESSION" -eq 1 ]]; then
+    if [[ "$EUID" -eq 0 ]]; then
+        ROOT_CMD=()
+    elif command -v sudo >/dev/null 2>&1; then
+        ROOT_CMD=(sudo)
+    else
+        die "sudo is required for --remove-deps or --remove-session"
+    fi
 fi
 
 if [[ -z "$PREFIX" ]]; then
@@ -101,6 +103,7 @@ is_shared_pkg() {
 
 safe_path() {
     case "$1" in
+        */../*|*/..|../*|..) return 1 ;;
         "$HOME"/*|"$PREFIX"/*) return 0 ;;
         *) return 1 ;;
     esac
@@ -177,11 +180,20 @@ stop_sigv_processes() {
             log "would shut down sigv-daemon"
         else
             "$sigv" shutdown >/dev/null 2>&1 || true
+            local i
+            for i in $(seq 1 20); do
+                pgrep -u "$(id -u)" -x sigv-daemon >/dev/null 2>&1 || break
+                sleep 0.1
+            done
             log "shut down sigv-daemon"
         fi
+    elif [[ "$DRY_RUN" -eq 0 ]] && pgrep -u "$(id -u)" -x sigv-daemon >/dev/null 2>&1; then
+        pkill -u "$(id -u)" -TERM -x sigv-daemon 2>/dev/null || true
+        log "sent SIGTERM to sigv-daemon"
     fi
     if [[ "$DRY_RUN" -eq 0 ]]; then
-        pkill -f "$PREFIX/bin/sigv-idle" 2>/dev/null || true
+        pkill -u "$(id -u)" -f "$PREFIX/bin/sigv-idle" 2>/dev/null || true
+        pkill -u "$(id -u)" -f "swayidle.*sigv-idle" 2>/dev/null || true
     fi
 }
 
@@ -205,8 +217,8 @@ remove_packages() {
         else
             is_shared_pkg "$name" && { log "keeping shared package: $name"; continue; }
             local required_by
-            required_by="$(pacman -Qi "$name" | awk -F': ' '/^Required By/{print $2; exit}')"
-            if [[ -n "$required_by" ]]; then
+            required_by="$(LC_ALL=C pacman -Qi "$name" | awk -F': ' '/^Required By/{print $2; exit}')"
+            if [[ -n "$required_by" && "$required_by" != "None" ]]; then
                 log "keeping required package: $name (required by $required_by)"
                 continue
             fi
@@ -255,6 +267,9 @@ purge_user_data() {
     log "removed SIGV config and logs (clipboard history was preserved)"
 }
 
+# Stop running SIGV processes BEFORE deleting $PREFIX/bin/sigv so graceful shutdown works.
+stop_sigv_processes
+
 # Remove files/directories/generated paths recorded by install.sh.
 while IFS=$'\t' read -r kind a b c d; do
     case "$kind" in
@@ -267,7 +282,6 @@ while IFS=$'\t' read -r kind a b c d; do
 done < "$MANIFEST"
 
 remove_niri_managed_lines
-stop_sigv_processes
 disable_installer_sddm
 purge_user_data
 

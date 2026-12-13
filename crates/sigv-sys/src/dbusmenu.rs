@@ -4,13 +4,75 @@
 //! `Event("clicked")` activations over the session D-Bus without external UI toolkits.
 
 use std::collections::HashMap;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::future::Future;
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use zbus::Connection;
 use zbus::zvariant::{OwnedValue, Value};
 
 const DBUSMENU_IFACE: &str = "com.canonical.dbusmenu";
+const ABOUT_TO_SHOW_TIMEOUT: Duration = Duration::from_millis(400);
+const DBUSMENU_CALL_TIMEOUT: Duration = Duration::from_millis(1200);
+const DBUSMENU_TOTAL_BUDGET: Duration = Duration::from_millis(2500);
+const MAX_LAZY_SUBMENUS: usize = 8;
+
+struct TimerCancelGuard(Arc<(Mutex<bool>, Condvar)>);
+
+impl Drop for TimerCancelGuard {
+    fn drop(&mut self) {
+        if let Ok(mut done) = self.0.0.lock() {
+            *done = true;
+            self.0.1.notify_one();
+        }
+    }
+}
+
+/// Race a D-Bus future against a hard wall-clock timeout without leaking sleeping threads once
+/// the call completes.
+pub(crate) async fn timeout_future<T, F>(dur: Duration, fut: F) -> Option<T>
+where
+    F: Future<Output = T>,
+{
+    let (tx, rx) = async_channel::bounded::<()>(1);
+    let cancel = Arc::new((Mutex::new(false), Condvar::new()));
+    let cancel_bg = Arc::clone(&cancel);
+    let _guard = TimerCancelGuard(cancel);
+    let _ = std::thread::Builder::new()
+        .name("sigv-dbusmenu-tmo".into())
+        .spawn(move || {
+            let (lock, cv) = &*cancel_bg;
+            let Ok(mut done) = lock.lock() else {
+                return;
+            };
+            let deadline = Instant::now() + dur;
+            while !*done {
+                let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                    break;
+                };
+                if rem.is_zero() {
+                    break;
+                }
+                match cv.wait_timeout(done, rem) {
+                    Ok((g, _)) => done = g,
+                    Err(_) => return,
+                }
+            }
+            if !*done {
+                let _ = tx.try_send(());
+            }
+        });
+
+    futures_lite::future::or(
+        async move { Some(fut.await) },
+        async move {
+            let _ = rx.recv().await;
+            None
+        },
+    )
+    .await
+}
 
 /// Single item inside a `com.canonical.dbusmenu` tree (top-level or 1st-level submenu).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -217,30 +279,38 @@ async fn fetch_layout_children(
     parent_id: i32,
     recursion_depth: i32,
 ) -> Vec<TrayMenuEntry> {
-    let _ = session
-        .call_method(
+    let _ = timeout_future(
+        ABOUT_TO_SHOW_TIMEOUT,
+        session.call_method(
             Some(service),
             menu_path,
             Some(DBUSMENU_IFACE),
             "AboutToShow",
             &(parent_id,),
-        )
-        .await;
+        ),
+    )
+    .await;
 
     let empty_props: Vec<&str> = Vec::new();
-    let reply = match session
-        .call_method(
+    let reply = match timeout_future(
+        DBUSMENU_CALL_TIMEOUT,
+        session.call_method(
             Some(service),
             menu_path,
             Some(DBUSMENU_IFACE),
             "GetLayout",
             &(parent_id, recursion_depth, empty_props),
-        )
-        .await
+        ),
+    )
+    .await
     {
-        Ok(r) => r,
-        Err(err) => {
+        Some(Ok(r)) => r,
+        Some(Err(err)) => {
             eprintln!("[sigv-dbusmenu] GetLayout failed on {service}{menu_path}: {err}");
+            return Vec::new();
+        }
+        None => {
+            eprintln!("[sigv-dbusmenu] GetLayout timed out on {service}{menu_path}");
             return Vec::new();
         }
     };
@@ -276,13 +346,20 @@ pub async fn fetch_dbus_menu(
         return Vec::new();
     }
 
+    let deadline = Instant::now() + DBUSMENU_TOTAL_BUDGET;
     let mut entries = fetch_layout_children(session, service, menu_path, 0, 2).await;
 
-    // Hydrate lazy submenus (e.g. Fcitx5 IM scheme submenus that only populate after AboutToShow).
+    // Hydrate lazy submenus (e.g. Fcitx5 IM scheme submenus that only populate after AboutToShow),
+    // strictly bounded in count and wall-clock budget so a slow tray app cannot stall menu open.
+    let mut hydrated = 0usize;
     for entry in &mut entries {
+        if hydrated >= MAX_LAZY_SUBMENUS || Instant::now() >= deadline {
+            break;
+        }
         if entry.has_submenu && entry.children.is_empty() {
             entry.children =
                 fetch_layout_children(session, service, menu_path, entry.id, 1).await;
+            hydrated += 1;
         }
     }
     entries
@@ -302,15 +379,21 @@ pub async fn trigger_dbus_menu_item(
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as u32)
         .unwrap_or(0);
-    let _ = session
-        .call_method(
+    if timeout_future(
+        DBUSMENU_CALL_TIMEOUT,
+        session.call_method(
             Some(service),
             menu_path,
             Some(DBUSMENU_IFACE),
             "Event",
             &(menu_item_id, "clicked", Value::from(""), timestamp),
-        )
-        .await;
+        ),
+    )
+    .await
+    .is_none()
+    {
+        eprintln!("[sigv-dbusmenu] Event({menu_item_id}) timed out on {service}{menu_path}");
+    }
 }
 
 #[cfg(test)]

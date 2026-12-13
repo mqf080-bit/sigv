@@ -9,6 +9,7 @@
 //! - Linear seekbar + transport bar + Shuffle/Repeat quick toggles
 
 use std::sync::Arc;
+use std::sync::mpsc;
 use std::time::Instant;
 
 use sigv_chroma::{
@@ -82,6 +83,17 @@ struct CachedCover {
     rgba_square: Arc<Vec<u8>>,
 }
 
+struct ArtDecodeRequest {
+    gen_id: u64,
+    art_url: Option<String>,
+    track_url: Option<String>,
+}
+
+struct ArtDecodeResult {
+    gen_id: u64,
+    cover: Option<CachedCover>,
+}
+
 /// Stateful controller for `sigv-media` and Per-Track Album Chroma isolation.
 pub struct MediaController {
     phase: MediaPhase,
@@ -89,10 +101,14 @@ pub struct MediaController {
     epoch: Instant,
     cached_cover: Option<CachedCover>,
     last_art_key: (Option<String>, Option<String>),
+    art_gen: u64,
+    art_req_tx: Option<mpsc::Sender<ArtDecodeRequest>>,
+    art_res_rx: Option<mpsc::Receiver<ArtDecodeResult>>,
     spectrum: LiveSpectrumCapture,
     peaks: [f32; FFT_BANDS],
     last_fft_tick: Instant,
     local_seek_override: Option<f32>,
+    pending_seek_us: Option<i64>,
     last_seek_cmd_at: Option<Instant>,
     last_position_seq: u64,
     last_position_instant: Instant,
@@ -109,10 +125,14 @@ impl Default for MediaController {
             epoch: now,
             cached_cover: None,
             last_art_key: (None, None),
+            art_gen: 0,
+            art_req_tx: None,
+            art_res_rx: None,
             spectrum: LiveSpectrumCapture::default(),
             peaks: [0.0; FFT_BANDS],
             last_fft_tick: now,
             local_seek_override: None,
+            pending_seek_us: None,
             last_seek_cmd_at: None,
             last_position_seq: 0,
             last_position_instant: now,
@@ -122,7 +142,64 @@ impl Default for MediaController {
     }
 }
 
+fn decode_cover_sync(
+    art_opt: Option<&str>,
+    track_opt: Option<&str>,
+) -> Option<CachedCover> {
+    let img = crate::art::resolve_local_album_art(art_opt, track_opt)?;
+    let extraction = extract_from_dynamic_image(&img, ChromaTuning::default()).ok()?;
+    let square_thumb = img
+        .resize_to_fill(
+            COVER_DIM,
+            COVER_DIM,
+            image::imageops::FilterType::Triangle,
+        )
+        .to_rgba8();
+    let cache_id = art_opt
+        .or(track_opt)
+        .unwrap_or("embedded")
+        .to_string();
+    Some(CachedCover {
+        art_url: cache_id,
+        extraction,
+        rgba_square: Arc::new(square_thumb.into_raw()),
+    })
+}
+
 impl MediaController {
+    /// Enable off-thread album art decoding & OKLCH extraction so large cover files never stall
+    /// the Wayland main thread. Headless/unit tests without this hook stay synchronous.
+    pub fn enable_async_art(&mut self, wake_cb: Arc<dyn Fn() + Send + Sync>) {
+        if self.art_req_tx.is_some() {
+            return;
+        }
+        let (req_tx, req_rx) = mpsc::channel::<ArtDecodeRequest>();
+        let (res_tx, res_rx) = mpsc::channel::<ArtDecodeResult>();
+        if std::thread::Builder::new()
+            .name("sigv-album-art".into())
+            .spawn(move || {
+                while let Ok(mut job) = req_rx.recv() {
+                    // Coalesce rapid track skips so only the latest cover is decoded.
+                    while let Ok(newer) = req_rx.try_recv() {
+                        job = newer;
+                    }
+                    let cover = decode_cover_sync(
+                        job.art_url.as_deref(),
+                        job.track_url.as_deref(),
+                    );
+                    let _ = res_tx.send(ArtDecodeResult {
+                        gen_id: job.gen_id,
+                        cover,
+                    });
+                    wake_cb();
+                }
+            })
+            .is_ok()
+        {
+            self.art_req_tx = Some(req_tx);
+            self.art_res_rx = Some(res_rx);
+        }
+    }
     pub fn is_mapped(&self) -> bool {
         self.phase != MediaPhase::Closed
     }
@@ -174,16 +251,57 @@ impl MediaController {
         if media.length_us == 0 {
             return None;
         }
+        let pos_us = ((media.length_us as f64) * f64::from(clamped)).round().max(0.0) as i64;
         let should_send = self
             .last_seek_cmd_at
             .is_none_or(|t| now.saturating_duration_since(t).as_millis() >= 120);
         if should_send {
             self.last_seek_cmd_at = Some(now);
-            let pos_us = ((media.length_us as f64) * f64::from(clamped)).round() as i64;
-            Some(pos_us.max(0))
+            self.pending_seek_us = None;
+            Some(pos_us)
+        } else {
+            // Queue the final throttled drag position so fast drags never lose their release target.
+            self.pending_seek_us = Some(pos_us);
+            None
+        }
+    }
+
+    /// Flush any throttled drag seek position once the 120ms debounce window elapses.
+    pub fn take_pending_seek(&mut self, now: Instant) -> Option<i64> {
+        if self.pending_seek_us.is_some()
+            && self
+                .last_seek_cmd_at
+                .is_none_or(|t| now.saturating_duration_since(t).as_millis() >= 120)
+        {
+            self.last_seek_cmd_at = Some(now);
+            self.pending_seek_us.take()
         } else {
             None
         }
+    }
+
+    /// One-shot timer deadline for flushing a throttled drag seek or settling `local_seek_override`.
+    pub fn seek_deadline_ms(&self, now: Instant) -> Option<u64> {
+        if self.pending_seek_us.is_some() {
+            let elapsed = self
+                .last_seek_cmd_at
+                .map_or(120, |t| now.saturating_duration_since(t).as_millis() as u64);
+            return Some(120_u64.saturating_sub(elapsed).max(16));
+        }
+        if self.local_seek_override.is_some() {
+            let elapsed = self
+                .last_seek_cmd_at
+                .map_or(500, |t| now.saturating_duration_since(t).as_millis() as u64);
+            return Some(500_u64.saturating_sub(elapsed).max(16));
+        }
+        None
+    }
+
+    /// Immediately release any optimistic local seek scrub override (e.g. on transport/player switch).
+    pub fn clear_local_seek_override(&mut self) {
+        self.local_seek_override = None;
+        self.pending_seek_us = None;
+        self.last_seek_cmd_at = None;
     }
 
     /// Interpolated playback position in microseconds (advances smoothly while Playing without D-Bus polling).
@@ -191,11 +309,12 @@ impl MediaController {
         if let Some(frac) = self.local_seek_override {
             return ((media.length_us as f64) * f64::from(frac)).round() as u64;
         }
-        if media.status == PlaybackStatus::Playing {
+        if media.is_actively_playing() && !media.position_frozen {
             let elapsed_us = now
                 .saturating_duration_since(self.last_position_instant)
-                .as_micros() as u64;
-            let advanced = media.position_us.saturating_add(elapsed_us);
+                .as_micros() as f64;
+            let scaled_us = (elapsed_us * media.playback_rate()).round().max(0.0) as u64;
+            let advanced = media.position_us.saturating_add(scaled_us);
             if media.length_us > 0 {
                 advanced.min(media.length_us)
             } else {
@@ -236,7 +355,7 @@ impl MediaController {
     }
 
     fn current_fft_bands(&self, media: &MediaSnapshot, now: Instant) -> [f32; FFT_BANDS] {
-        if media.status != PlaybackStatus::Playing {
+        if !media.is_actively_playing() {
             return [0.0; FFT_BANDS];
         }
         if self.spectrum.is_active() {
@@ -253,7 +372,7 @@ impl MediaController {
 
     /// Advance shared 32-band gravity peaks while an external FFT host (e.g. `sigv-dashboard`) is playing.
     pub fn advance_shared_fft(&mut self, media: &MediaSnapshot, now: Instant) {
-        if media.status == PlaybackStatus::Playing {
+        if media.is_actively_playing() {
             let dt = now
                 .saturating_duration_since(self.last_fft_tick)
                 .as_secs_f32()
@@ -275,7 +394,7 @@ impl MediaController {
 
     /// Sample current 32-band normalized levels & gravity peaks (flat zeros when paused/stopped).
     pub fn fft_levels_and_peaks(&self, media: &MediaSnapshot, now: Instant) -> ([f32; 32], [f32; 32]) {
-        if media.status != PlaybackStatus::Playing {
+        if !media.is_actively_playing() {
             return ([0.0; 32], [0.0; 32]);
         }
         let levels = self.current_fft_bands(media, now);
@@ -289,15 +408,24 @@ impl MediaController {
     /// Synchronize Per-Track Album Chroma, cover artwork, and live playback position baseline.
     pub fn sync_album_art(&mut self, media: &MediaSnapshot) {
         let now = Instant::now();
+        if let Some(rx) = &self.art_res_rx {
+            while let Ok(res) = rx.try_recv() {
+                if res.gen_id == self.art_gen {
+                    self.cached_cover = res.cover;
+                }
+            }
+        }
         if media.position_seq != self.last_position_seq {
             self.last_position_seq = media.position_seq;
             self.last_position_instant = now;
-            if self
+        }
+        if self.local_seek_override.is_some()
+            && self.pending_seek_us.is_none()
+            && self
                 .last_seek_cmd_at
-                .is_none_or(|t| now.saturating_duration_since(t).as_millis() >= 350)
-            {
-                self.local_seek_override = None;
-            }
+                .is_none_or(|t| now.saturating_duration_since(t).as_millis() >= 500)
+        {
+            self.local_seek_override = None;
         }
         if !media.player.is_empty() {
             self.shuffle = media.shuffle;
@@ -322,38 +450,23 @@ impl MediaController {
         }
         self.last_art_key = next_key;
         self.local_seek_override = None;
+        self.art_gen = self.art_gen.wrapping_add(1);
 
         if art_opt.is_none() && track_opt.is_none() {
             self.cached_cover = None;
             return;
         }
 
-        let Some(img) = crate::art::resolve_local_album_art(
-            art_opt.as_deref(),
-            track_opt.as_deref(),
-        ) else {
-            self.cached_cover = None;
+        if let Some(tx) = &self.art_req_tx {
+            let _ = tx.send(ArtDecodeRequest {
+                gen_id: self.art_gen,
+                art_url: art_opt,
+                track_url: track_opt,
+            });
             return;
-        };
-        let Ok(extraction) = extract_from_dynamic_image(&img, ChromaTuning::default()) else {
-            self.cached_cover = None;
-            return;
-        };
-        let square_thumb = img
-            .resize_to_fill(
-                COVER_DIM,
-                COVER_DIM,
-                image::imageops::FilterType::Triangle,
-            )
-            .to_rgba8();
-        let cache_id = art_opt
-            .or(track_opt)
-            .unwrap_or_else(|| "embedded".into());
-        self.cached_cover = Some(CachedCover {
-            art_url: cache_id,
-            extraction,
-            rgba_square: Arc::new(square_thumb.into_raw()),
-        });
+        }
+
+        self.cached_cover = decode_cover_sync(art_opt.as_deref(), track_opt.as_deref());
     }
 
     /// Resolve independent Per-Track Album Chroma tokens (isolated from wallpaper chroma!).
@@ -383,13 +496,22 @@ impl MediaController {
                 let dur = motion.scaled_ms(motion.exit_ms);
                 now.saturating_duration_since(self.phase_started).as_secs_f32() * 1000.0 < dur
             }
-            // Strictly Zero-Idle when Paused or Stopped!
-            MediaPhase::Open => media.status == PlaybackStatus::Playing,
+            // Strictly Zero-Idle when Paused, Stopped, or Stalled!
+            MediaPhase::Open => media.is_actively_playing(),
         }
     }
 
     pub fn tick(&mut self, media: &MediaSnapshot, motion: MotionSpec, now: Instant) -> bool {
         let mut changed = false;
+        if self.local_seek_override.is_some()
+            && self.pending_seek_us.is_none()
+            && self
+                .last_seek_cmd_at
+                .is_none_or(|t| now.saturating_duration_since(t).as_millis() >= 500)
+        {
+            self.local_seek_override = None;
+            changed = true;
+        }
         match self.phase {
             MediaPhase::Entering => {
                 let dur = motion.scaled_ms(motion.enter_ms);
@@ -407,7 +529,7 @@ impl MediaController {
                 }
             }
             MediaPhase::Open => {
-                if media.status == PlaybackStatus::Playing {
+                if media.is_actively_playing() {
                     let dt = now
                         .saturating_duration_since(self.last_fft_tick)
                         .as_secs_f32()
@@ -503,7 +625,7 @@ impl MediaController {
             input_rects: Vec::new(),
             animating: self.is_animating(media, motion, now),
             relayout_while_animating: self.phase == MediaPhase::Open
-                && media.status == PlaybackStatus::Playing,
+                && media.is_actively_playing(),
             transform: LogicalMotionTransform {
                 offset_x: shift_vec.0 * motion.shift_px * rem,
                 offset_y: shift_vec.1 * motion.shift_px * rem,
@@ -654,7 +776,7 @@ impl MediaController {
             &media.title
         };
         let artist = if media.artist.is_empty() {
-            "Start a player or run sigv-dev.py emit media"
+            "Start a media player"
         } else {
             &media.artist
         };
@@ -695,14 +817,15 @@ impl MediaController {
             ]);
 
         // 3. Layer 1: Edge-Snapped 100%-Width 32-Band FFT Visualizer + Gravity Peak Caps
-        let playing = media.status == PlaybackStatus::Playing && config.controls.fft_enabled;
-        let (levels, peaks) = if playing {
+        let is_playing = media.is_actively_playing();
+        let fft_active = is_playing && config.controls.fft_enabled;
+        let (levels, peaks) = if fft_active {
             self.fft_levels_and_peaks(media, now)
         } else {
             ([0.0; FFT_BANDS], [0.0; FFT_BANDS])
         };
         let bar_fill = tokens.sig_vivid.with_alpha_f32(if dark { 0.34 } else { 0.28 });
-        let cap_col = if playing {
+        let cap_col = if fft_active {
             tokens.sig_vivid
         } else {
             tokens.sig_vivid.with_alpha_f32(0.36)
@@ -721,7 +844,7 @@ impl MediaController {
                         phys.x + ((i as f32 + 1.0) * step - gap).round() as i32
                     };
                     let bw = (x1 - x0).max(1);
-                    if playing {
+                    if fft_active {
                         let lvl = levels[i];
                         let bh = ((phys.h as f32) * lvl).round() as i32;
                         if bh > 0 {
@@ -820,11 +943,16 @@ impl MediaController {
         .h(14.0)
         .id(WidgetId::MediaSeek);
 
-        let cur_secs = ((media.length_us as f64 * f64::from(seek_frac)) / 1_000_000.0).round() as u64;
+        let cur_secs = (eff_pos_us as f64 / 1_000_000.0).round() as u64;
         let total_secs = media.length_us / 1_000_000;
+        let total_label = if total_secs == 0 && cur_secs > 0 {
+            "--:--".to_string()
+        } else {
+            fmt_mm_ss(total_secs)
+        };
         let time_row = row().full_w().justify_between().children([
             text(fmt_mm_ss(cur_secs), FontRole::Mono, 10.5, tokens.text_muted),
-            text(fmt_mm_ss(total_secs), FontRole::Mono, 10.5, tokens.text_muted),
+            text(total_label, FontRole::Mono, 10.5, tokens.text_muted),
         ]);
 
         // 5. Transport Bar (Prev | Solid Play/Pause | Next + Shuffle/Repeat toggles)
@@ -846,8 +974,8 @@ impl MediaController {
                     .bg(tokens.sig_vivid)
                     .id(WidgetId::MediaTransport(1))
                     .child(svg_icon(
-                        if playing { "mp-pause" } else { "mp-play" },
-                        if playing { ICON_PAUSE_SVG } else { ICON_PLAY_SVG },
+                        if is_playing { "mp-pause" } else { "mp-play" },
+                        if is_playing { ICON_PAUSE_SVG } else { ICON_PLAY_SVG },
                         16.0,
                         tokens.on_vivid,
                     )),
@@ -1120,5 +1248,176 @@ mod tests {
                 )
                 .expect("render media long-title png");
         }
+    }
+
+    #[test]
+    fn seek_override_flushes_final_drag_and_clears_after_fast_position_seq() {
+        let t0 = Instant::now();
+        let mut ctrl = MediaController::default();
+        let motion = MotionSpec::default();
+        ctrl.open(motion, t0);
+        let mut media = MediaSnapshot {
+            player: "org.mpris.MediaPlayer2.zen".into(),
+            status: PlaybackStatus::Playing,
+            title: "Test Track".into(),
+            position_us: 10_000_000,
+            length_us: 100_000_000,
+            position_seq: 1,
+            ..Default::default()
+        };
+
+        // First scrub dispatches immediately; second drag within 120ms queues final target.
+        assert_eq!(ctrl.scrub_seek(0.25, &media, t0), Some(25_000_000));
+        assert_eq!(
+            ctrl.scrub_seek(0.50, &media, t0 + std::time::Duration::from_millis(40)),
+            None
+        );
+        assert!(ctrl.take_pending_seek(t0 + std::time::Duration::from_millis(80)).is_none());
+        assert_eq!(
+            ctrl.take_pending_seek(t0 + std::time::Duration::from_millis(130)),
+            Some(50_000_000)
+        );
+
+        // Simulate a fast position_seq reply (< 500ms) followed by tick past 500ms: override must clear!
+        media.position_us = 50_000_000;
+        media.position_seq = 2;
+        ctrl.sync_album_art(&media);
+        assert!(ctrl.local_seek_override.is_some());
+        let after_settle = t0 + std::time::Duration::from_millis(700);
+        assert!(ctrl.tick(&media, motion, after_settle));
+        assert!(ctrl.local_seek_override.is_none());
+    }
+
+    #[test]
+    fn effective_position_respects_playback_rate_and_frozen_guard() {
+        let mut ctrl = MediaController::default();
+        let mut media = MediaSnapshot {
+            player: "org.mpris.MediaPlayer2.zen".into(),
+            status: PlaybackStatus::Playing,
+            title: "Robotic Jellyfish".into(),
+            position_us: 202_000_000,
+            length_us: 1_694_000_000,
+            position_seq: 1,
+            rate_milli: 1500,
+            ..Default::default()
+        };
+        ctrl.sync_album_art(&media);
+        let base = ctrl.last_position_instant;
+
+        // 1.5x speed over 4s advances by +6s.
+        let pos_fast = ctrl.effective_position_us(&media, base + std::time::Duration::from_secs(4));
+        assert_eq!(pos_fast, 208_000_000);
+
+        // Frozen position stops extrapolating forward (no 03:22 -> 03:31 runaway drift).
+        media.position_frozen = true;
+        let pos_frozen =
+            ctrl.effective_position_us(&media, base + std::time::Duration::from_secs(9));
+        assert_eq!(pos_frozen, 202_000_000);
+
+        // Rate stalled also stops extrapolating.
+        media.position_frozen = false;
+        media.rate_stalled = true;
+        let pos_stalled =
+            ctrl.effective_position_us(&media, base + std::time::Duration::from_secs(9));
+        assert_eq!(pos_stalled, 202_000_000);
+    }
+
+    #[test]
+    fn play_pause_icon_reflects_playback_even_when_fft_disabled() {
+        let mut cfg = SigvConfig::default();
+        cfg.theme.material = Material::Matte;
+        cfg.controls.fft_enabled = false;
+        let tokens = sigv_chroma::static_preset(sigv_chroma::ChromaScheme::Obsidian)
+            .for_polarity(sigv_chroma::ChromaPolarity::Dark)
+            .clone();
+        let now = Instant::now();
+        let motion = MotionSpec::default();
+        let mut ctrl = MediaController::default();
+        ctrl.open(motion, now);
+        let media = MediaSnapshot {
+            player: "org.mpris.MediaPlayer2.zen".into(),
+            player_label: "Zen".into(),
+            status: PlaybackStatus::Playing,
+            title: "Test".into(),
+            artist: "Artist".into(),
+            position_us: 10_000_000,
+            length_us: 120_000_000,
+            ..Default::default()
+        };
+
+        let el = ctrl.build_element(&cfg, &tokens, &media, MEDIA_W as f32, MEDIA_H as f32, now);
+        let mut engine = sigv_render::atlas::TextAndAtlasEngine::new();
+        let scene = sigv_render::layout::compute_scene(
+            el,
+            Some(MEDIA_W as f32),
+            Some(MEDIA_H as f32),
+            1.0,
+            None,
+            &mut engine,
+        );
+        assert!(
+            scene.commands.iter().any(|cmd| matches!(
+                cmd,
+                PaintCmd::SvgIcon { key, .. } if key == "mp-pause"
+            )),
+            "expected mp-pause icon while Playing even with fft_enabled=false"
+        );
+    }
+
+    #[test]
+    fn elapsed_time_stays_visible_when_mpris_length_is_zero() {
+        let mut cfg = SigvConfig::default();
+        cfg.theme.material = Material::Matte;
+        let tokens = sigv_chroma::static_preset(sigv_chroma::ChromaScheme::Obsidian)
+            .for_polarity(sigv_chroma::ChromaPolarity::Dark)
+            .clone();
+        let now = Instant::now();
+        let motion = MotionSpec::default();
+        let mut ctrl = MediaController::default();
+        ctrl.open(motion, now);
+        let media = MediaSnapshot {
+            player: "org.mpris.MediaPlayer2.zen".into(),
+            player_label: "Zen".into(),
+            status: PlaybackStatus::Paused,
+            title: "Gentle Whispering".into(),
+            artist: "Seraph ASMR".into(),
+            position_us: 782_000_000, // 13:02
+            length_us: 0,
+            ..Default::default()
+        };
+
+        let el = ctrl.build_element(&cfg, &tokens, &media, MEDIA_W as f32, MEDIA_H as f32, now);
+        let mut engine = sigv_render::atlas::TextAndAtlasEngine::new();
+        let scene = sigv_render::layout::compute_scene(
+            el,
+            Some(MEDIA_W as f32),
+            Some(MEDIA_H as f32),
+            1.0,
+            None,
+            &mut engine,
+        );
+        let texts: Vec<String> = scene
+            .commands
+            .iter()
+            .filter_map(|cmd| match cmd {
+                PaintCmd::TextRun { buffer, .. } => Some(
+                    buffer
+                        .lines
+                        .iter()
+                        .map(|l| l.text())
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                ),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            texts.iter().any(|t| t == "13:02"),
+            "expected elapsed time 13:02 even when mpris:length is 0; got {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|t| t == "--:--"),
+            "expected --:-- total duration placeholder when length is unknown; got {texts:?}"
+        );
     }
 }

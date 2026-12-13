@@ -108,12 +108,11 @@ fn sync_gtk_theme(xdg_root: &Path, v2: &V2Tokens) {
     }
 
     if std::env::var_os("SIGV_ISOLATED").is_none() {
-        set_gsetting(
-            "color-scheme",
-            if v2.dark { "prefer-dark" } else { "prefer-light" },
-        );
-        set_gsetting("accent-color", gnome_accent_for(v2.sig_vivid));
-        set_gsetting("gtk-theme", if v2.dark { "adw-gtk3-dark" } else { "adw-gtk3" });
+        // Mirror polarity and accent into the GNOME/GTK portal off-thread so `gsettings`
+        // subprocesses never block `state.lock()`, without overwriting the user's `gtk-theme`.
+        let scheme = if v2.dark { "prefer-dark" } else { "prefer-light" };
+        let accent = gnome_accent_for(v2.sig_vivid);
+        spawn_gsettings_sync(scheme, accent);
     }
 }
 
@@ -157,10 +156,19 @@ fn ensure_gtk_css_import(gtk_css: &Path) {
     let _ = write_if_changed(gtk_css, &content);
 }
 
-fn set_gsetting(key: &str, value: &str) {
-    let _ = Command::new("gsettings")
-        .args(["set", "org.gnome.desktop.interface", key, value])
-        .status();
+fn spawn_gsettings_sync(color_scheme: &'static str, accent_color: &'static str) {
+    let _ = std::thread::Builder::new()
+        .name("sigv-gsettings".into())
+        .spawn(move || {
+            for (key, value) in [("color-scheme", color_scheme), ("accent-color", accent_color)] {
+                let _ = Command::new("gsettings")
+                    .args(["set", "org.gnome.desktop.interface", key, value])
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status();
+            }
+        });
 }
 
 /// GNOME 47+ only accepts a fixed accent enum; pick the nearest built-in to SIGV vivid.

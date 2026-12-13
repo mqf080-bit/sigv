@@ -230,12 +230,6 @@ const ICON_BRI_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="
   <line x1="13" y1="8" x2="14.5" y2="8"/>
 </svg>"##;
 
-const ICON_BAT_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="#ffffff" stroke-width="1.5" stroke-linecap="square" stroke-linejoin="miter">
-  <rect x="1.5" y="4" width="11.5" height="8"/>
-  <rect x="13.5" y="6.2" width="1.5" height="3.6" fill="#ffffff" stroke="none"/>
-  <rect x="3.5" y="6" width="6" height="4" fill="#ffffff" stroke="none"/>
-</svg>"##;
-
 const ICON_LOCK_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="#ffffff" stroke-width="1.5" stroke-linecap="square" stroke-linejoin="miter">
   <rect x="3.5" y="7" width="9" height="6.5"/>
   <path d="M5.5 7 V4.8 A2.5 2.5 0 0 1 10.5 4.8 V7"/>
@@ -374,21 +368,30 @@ impl ControlController {
         }
     }
 
+    #[cfg(test)]
     pub fn tick(&mut self, motion: MotionSpec, now: Instant) -> bool {
-        let mut changed = false;
+        let (phase_changed, overlay_changed) = self.tick_split(motion, now);
+        phase_changed || overlay_changed
+    }
+
+    /// Split `tick` into `(phase_changed, overlay_only_changed)` so 1Hz `/proc` telemetry
+    /// repaints only `sigv-control` without waking `sigv-bar`.
+    pub fn tick_split(&mut self, motion: MotionSpec, now: Instant) -> (bool, bool) {
+        let mut phase_changed = false;
+        let mut overlay_changed = false;
         match self.phase {
             PanelPhase::Entering => {
                 let dur = motion.scaled_ms(motion.enter_ms);
                 if now.saturating_duration_since(self.phase_started).as_secs_f32() * 1000.0 >= dur {
                     self.phase = PanelPhase::Open;
-                    changed = true;
+                    phase_changed = true;
                 }
             }
             PanelPhase::Exiting => {
                 let dur = motion.scaled_ms(motion.exit_ms);
                 if now.saturating_duration_since(self.phase_started).as_secs_f32() * 1000.0 >= dur {
                     self.phase = PanelPhase::Closed;
-                    changed = true;
+                    phase_changed = true;
                 }
             }
             PanelPhase::Open => {
@@ -397,19 +400,19 @@ impl ControlController {
                         >= Duration::from_secs(POWER_CONFIRM_SECS)
                 {
                     self.armed_power = None;
-                    changed = true;
+                    overlay_changed = true;
                 }
                 if now.saturating_duration_since(self.last_sampled)
                     >= Duration::from_millis(SAMPLE_INTERVAL_MS)
                 {
                     self.sampler.sample();
                     self.last_sampled = now;
-                    changed = true;
+                    overlay_changed = true;
                 }
             }
             PanelPhase::Closed => {}
         }
-        changed
+        (phase_changed, overlay_changed)
     }
 
     /// Latest sampled `/proc` CPU and memory snapshot shared with `sigv-dashboard`.
@@ -588,10 +591,21 @@ impl ControlController {
             } else {
                 format!("{bat_pct}%")
             };
+            let bat_text_col = if !sys.battery.charging && sys.battery.on_battery && bat_pct <= 20 {
+                v2.sig_tertiary
+            } else {
+                tokens.text_secondary
+            };
             header_right = header_right.children([
                 row().align_center().gap(5.0).children([
-                    svg_icon("ctrl-bat", ICON_BAT_SVG, 14.0, tokens.text_secondary),
-                    text(bat_label, FontRole::Mono, 11.5, tokens.text_secondary),
+                    crate::bar::dynamic_battery_icon(
+                        bat_pct,
+                        sys.battery.charging,
+                        sys.battery.on_battery,
+                        14.0,
+                        &v2,
+                    ),
+                    text(bat_label, FontRole::Mono, 11.5, bat_text_col),
                 ]),
                 row().w(1.0).h(14.0).bg(hair),
             ]);

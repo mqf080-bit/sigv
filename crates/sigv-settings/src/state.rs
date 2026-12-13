@@ -8,12 +8,14 @@ use std::cell::Cell;
 use std::collections::BTreeSet;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
+use std::io::Write;
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Instant, UNIX_EPOCH};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use sigv_chroma::{
     ChromaPolarity, ChromaScheme, ChromaTuning, ExtractionResult, PolarityTokens, Rgba8,
@@ -21,8 +23,9 @@ use sigv_chroma::{
 };
 use sigv_config::{
     BarEdge, BarForm, ConfigDiffEntry, Material, NightLightSchedule, Polarity, SigvConfig,
-    WidgetStyle, distro_icons, format_clock, niri_kdl, parse_clock,
+    WidgetStyle, distro_icons, format_clock, niri_kdl, parse_clock, runtime_dir,
 };
+use sigv_ipc::{CLI_SOCKET_NAME, CliRequest};
 use sigv_motion::{CubicBezier, MotionPersonality, MotionSpec};
 use sigv_render::atlas::DisplayFontPreset;
 use sigv_render::layout::{Element, WidgetId};
@@ -42,6 +45,22 @@ use sigv_sys::settings_sys::{
 };
 
 use crate::ui::build_settings_window;
+
+/// Notify a running `sigv-daemon` over `cli.sock` right after a hardware toggle completes so
+/// Control Center & `sigv-bar` reflect the change immediately alongside System D-Bus signals.
+fn notify_daemon_hardware_changed() {
+    let sock = runtime_dir().join(CLI_SOCKET_NAME);
+    if !sock.exists() {
+        return;
+    }
+    if let Ok(mut stream) = UnixStream::connect(&sock) {
+        let _ = stream.set_write_timeout(Some(Duration::from_millis(400)));
+        if let Ok(encoded) = serde_json::to_string(&CliRequest::RefreshHardware) {
+            let _ = writeln!(stream, "{encoded}");
+            let _ = stream.flush();
+        }
+    }
+}
 
 /// All 11 locked configuration domains across the 4 navigation groups (`SURFACES_V2.md §5`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -318,12 +337,14 @@ pub struct SettingsApp {
     pub net_state: NetworkState,
     net_loaded: bool,
     pub net_scanning: bool,
+    net_resync_pending: bool,
     pub wifi_pass_ssid: Option<String>,
     pub wifi_pass_input: String,
 
     pub bt_state: BluetoothState,
     bt_loaded: bool,
     pub bt_scan_busy: bool,
+    bt_resync_pending: bool,
     /// Set when an async Bluetooth load is kicked off so the first successful read can
     /// follow up with the usual 5-second discovery burst (without re-arming on every scan).
     bt_autoscan_after_load: bool,
@@ -396,7 +417,11 @@ impl SettingsApp {
             .iter()
             .map(|d| format!("{}::{}", d.file, d.key))
             .collect();
-        let displays = discover_displays();
+        let kdl_path = config_dir
+            .parent()
+            .unwrap_or(&config_dir)
+            .join("niri/config.kdl");
+        let displays = discover_displays(&kdl_path);
         let niri_kdl_health = inspect_local_niri_kdl();
 
         let inspector_open = initial_inspector.is_some();
@@ -444,11 +469,13 @@ impl SettingsApp {
             net_state: NetworkState::default(),
             net_loaded: false,
             net_scanning: false,
+            net_resync_pending: false,
             wifi_pass_ssid: None,
             wifi_pass_input: String::new(),
             bt_state: BluetoothState::default(),
             bt_loaded: false,
             bt_scan_busy: false,
+            bt_resync_pending: false,
             bt_autoscan_after_load: false,
             bt_show_unnamed: false,
             bt_show_all_devices: false,
@@ -584,9 +611,28 @@ impl SettingsApp {
     }
 
     pub fn refresh_network(&mut self, rescan: bool) {
-        self.net_state = query_network_state(rescan);
-        self.net_loaded = true;
-        self.net_scanning = false;
+        if self.wakeup_tx.is_some() {
+            self.spawn_async_network(
+                if rescan {
+                    "Scanning nearby Wi-Fi access points..."
+                } else {
+                    "Reading NetworkManager state..."
+                },
+                move || {
+                    let state = query_network_state(rescan);
+                    let count = state.wifi_list.len();
+                    (
+                        state,
+                        Some(format!("Network state loaded · {count} AP(s)")),
+                        "LIVE HARDWARE",
+                    )
+                },
+            );
+        } else {
+            self.net_state = query_network_state(rescan);
+            self.net_loaded = true;
+            self.net_scanning = false;
+        }
     }
 
     pub fn refresh_bluetooth(&mut self) {
@@ -649,12 +695,21 @@ impl SettingsApp {
             } else {
                 ("bluetoothctl", &[])
             };
-            let outcome = run_session(program, args, &mac, &name, input_rx, notify);
+            let mut outcome = run_session(program, args, &mac, &name, input_rx, notify);
             if outcome.ok {
                 // The interactive session has exited; make trust/connect durable before
                 // refreshing, otherwise `trust` can be lost with the killed process.
-                let _ = bt_device_action(&mac, "trust");
-                let _ = bt_device_action(&mac, "connect");
+                let trusted = bt_device_action(&mac, "trust");
+                let connected = bt_device_action(&mac, "connect");
+                match (trusted, connected) {
+                    (true, true) => {}
+                    (false, _) => {
+                        outcome.message = format!("Paired {name} (warning: trust failed)");
+                    }
+                    (true, false) => {
+                        outcome.message = format!("Paired & trusted {name} (connect pending)");
+                    }
+                }
             }
             let state = query_bluetooth_state();
             if let Ok(mut q) = inbox.lock() {
@@ -702,6 +757,35 @@ impl SettingsApp {
                 .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
         });
         items
+    }
+
+    fn reload_config_from_disk(&mut self, notify_banner: bool) -> bool {
+        let Ok(reloaded) = SigvConfig::load_from_dir(&self.config_dir) else {
+            return false;
+        };
+        if !notify_banner && reloaded == self.config {
+            return false;
+        }
+        self.config = reloaded;
+        let (key, ext, tok) = resolve_chroma_cached(
+            &self.config,
+            &self.wallpapers,
+            self.cached_extract_key.as_ref(),
+            self.extraction.as_ref(),
+        );
+        self.cached_extract_key = key;
+        self.extraction = ext;
+        self.tokens = tok;
+        self.cached_diffs = self.config.diff_from_defaults();
+        self.cached_mod_keys = self
+            .cached_diffs
+            .iter()
+            .map(|d| format!("{}::{}", d.file, d.key))
+            .collect();
+        if notify_banner {
+            self.status_banner = Some("Reloaded modular TOML files from disk".into());
+        }
+        true
     }
 
     pub fn refresh_power(&mut self) {
@@ -899,6 +983,14 @@ impl SettingsApp {
                         self.status_banner = Some(b);
                         self.status_tag = tag;
                     }
+                    if self.net_resync_pending {
+                        self.net_resync_pending = false;
+                        if self.domain == DomainId::Network {
+                            self.refresh_network(false);
+                        } else {
+                            self.net_loaded = false;
+                        }
+                    }
                 }
                 AsyncBackendMsg::BluetoothPairPrompt { session, prompt } => {
                     if session != self.bt_pair_seq {
@@ -939,7 +1031,14 @@ impl SettingsApp {
                         self.status_banner = Some(b);
                         self.status_tag = tag;
                     }
-                    if self.bt_autoscan_after_load {
+                    if self.bt_resync_pending {
+                        self.bt_resync_pending = false;
+                        if self.domain == DomainId::Bluetooth {
+                            self.refresh_bluetooth();
+                        } else {
+                            self.bt_loaded = false;
+                        }
+                    } else if self.bt_autoscan_after_load {
                         self.bt_autoscan_after_load = false;
                         if self.domain == DomainId::Bluetooth {
                             self.maybe_auto_scan_domain(DomainId::Bluetooth);
@@ -1467,8 +1566,11 @@ impl SettingsApp {
             std::fs::create_dir_all(parent)
                 .map_err(|err| format!("create {}: {err}", parent.display()))?;
         }
-        std::fs::write(&kdl_path, updated)
-            .map_err(|err| format!("write {}: {err}", kdl_path.display()))?;
+        let tmp_path = kdl_path.with_extension(format!("kdl.sigv.{}.tmp", std::process::id()));
+        std::fs::write(&tmp_path, updated)
+            .map_err(|err| format!("write {}: {err}", tmp_path.display()))?;
+        std::fs::rename(&tmp_path, &kdl_path)
+            .map_err(|err| format!("rename {}: {err}", kdl_path.display()))?;
         if reload {
             let _ = self.niri_command()
                 .args(["msg", "action", "load-config-file"])
@@ -2161,7 +2263,8 @@ impl SettingsApp {
 
         // Displays actions (Live Niri IPC + managed config.kdl persistence)
         if action == "disp:refresh" {
-            self.displays = discover_displays();
+            let kdl_path = self.niri_kdl_path();
+            self.displays = discover_displays(&kdl_path);
             if self.selected_display >= self.displays.len() {
                 self.selected_display = 0;
             }
@@ -2189,8 +2292,20 @@ impl SettingsApp {
             let _ = self.niri_command()
                 .args(["msg", "output", &name, "mode", &mode_str])
                 .spawn();
-            self.status_banner = Some(format!("Requested Niri output {name} mode {mode_str}"));
-            self.status_tag = "NIRI IPC";
+            match self.save_display_kdl(false) {
+                Ok(path) => {
+                    self.status_banner = Some(format!(
+                        "Requested {name} mode {mode_str} · saved {}",
+                        path.display()
+                    ));
+                    self.status_tag = "NIRI KDL";
+                }
+                Err(err) => {
+                    self.status_banner =
+                        Some(format!("Requested {name} mode {mode_str}; KDL: {err}"));
+                    self.status_tag = "ERROR";
+                }
+            }
             return true;
         }
         if let Some(sc_s) = action.strip_prefix("disp:scale:")
@@ -2257,8 +2372,20 @@ impl SettingsApp {
             let _ = self.niri_command()
                 .args(["msg", "output", &name, "transform", xform])
                 .spawn();
-            self.status_banner = Some(format!("Requested Niri output {name} transform {xform}"));
-            self.status_tag = "NIRI IPC";
+            match self.save_display_kdl(false) {
+                Ok(path) => {
+                    self.status_banner = Some(format!(
+                        "Requested {name} transform {xform} · saved {}",
+                        path.display()
+                    ));
+                    self.status_tag = "NIRI KDL";
+                }
+                Err(err) => {
+                    self.status_banner =
+                        Some(format!("Requested {name} transform {xform}; KDL: {err}"));
+                    self.status_tag = "ERROR";
+                }
+            }
             return true;
         }
         if let Some(vrr) = action.strip_prefix("disp:vrr:")
@@ -2279,8 +2406,20 @@ impl SettingsApp {
                 }
             }
             let _ = cmd.spawn();
-            self.status_banner = Some(format!("Requested Niri output {name} VRR {vrr}"));
-            self.status_tag = "NIRI IPC";
+            match self.save_display_kdl(false) {
+                Ok(path) => {
+                    self.status_banner = Some(format!(
+                        "Requested {name} VRR {vrr} · saved {}",
+                        path.display()
+                    ));
+                    self.status_tag = "NIRI KDL";
+                }
+                Err(err) => {
+                    self.status_banner =
+                        Some(format!("Requested {name} VRR {vrr}; KDL: {err}"));
+                    self.status_tag = "ERROR";
+                }
+            }
             return true;
         }
         if let Some(pos_dir) = action.strip_prefix("disp:pos:")
@@ -2314,8 +2453,20 @@ impl SettingsApp {
                     &ny.to_string(),
                 ])
                 .spawn();
-            self.status_banner = Some(format!("Moved Niri output {name} to ({nx}, {ny})"));
-            self.status_tag = "NIRI IPC";
+            match self.save_display_kdl(false) {
+                Ok(path) => {
+                    self.status_banner = Some(format!(
+                        "Moved {name} to ({nx}, {ny}) · saved {}",
+                        path.display()
+                    ));
+                    self.status_tag = "NIRI KDL";
+                }
+                Err(err) => {
+                    self.status_banner =
+                        Some(format!("Moved {name} to ({nx}, {ny}); KDL: {err}"));
+                    self.status_tag = "ERROR";
+                }
+            }
             return true;
         }
         if action == "disp:apply_kdl" {
@@ -2423,6 +2574,7 @@ impl SettingsApp {
                         Ok(m) => m,
                         Err(e) => format!("Wi-Fi error: {e}"),
                     };
+                    notify_daemon_hardware_changed();
                     let state = query_network_state(false);
                     (state, Some(msg), "LIVE HARDWARE")
                 });
@@ -2446,6 +2598,7 @@ impl SettingsApp {
                 let ssid = wifi.ssid.clone();
                 self.spawn_async_network(&format!("Disconnecting {ssid}..."), move || {
                     let ok = disconnect_wifi_network(&ssid);
+                    notify_daemon_hardware_changed();
                     let state = query_network_state(false);
                     let msg = if ok {
                         format!("Disconnected from {ssid}")
@@ -2471,6 +2624,7 @@ impl SettingsApp {
                 let ssid = wifi.ssid.clone();
                 self.spawn_async_network(&format!("Forgetting {ssid}..."), move || {
                     let ok = forget_wifi_network(&ssid);
+                    notify_daemon_hardware_changed();
                     let state = query_network_state(false);
                     let msg = if ok {
                         format!("Forgot saved network {ssid}")
@@ -2500,6 +2654,7 @@ impl SettingsApp {
                     &format!("{} VPN {name}...", if activate { "Starting" } else { "Stopping" }),
                     move || {
                         let ok = toggle_vpn_connection(&name, activate);
+                        notify_daemon_hardware_changed();
                         let state = query_network_state(false);
                         let msg = if ok {
                             format!(
@@ -2607,6 +2762,7 @@ impl SettingsApp {
                     } else {
                         bt_device_action(&mac, &verb_s)
                     };
+                    notify_daemon_hardware_changed();
                     let state = query_bluetooth_state();
                     let msg = if ok {
                         format!("Bluetooth {verb_s} succeeded for {name}")
@@ -2655,6 +2811,7 @@ impl SettingsApp {
                     &format!("Switching A2DP codec to {label}..."),
                     move || {
                         let ok = set_bt_card_profile(&prof.card_name, &prof.profile_id);
+                        notify_daemon_hardware_changed();
                         let state = query_bluetooth_state();
                         let msg = if ok {
                             format!("Switched Bluetooth A2DP codec to {label}")
@@ -2741,7 +2898,11 @@ impl SettingsApp {
                         if next { "Enabling Wi-Fi radio & scanning..." } else { "Disabling Wi-Fi radio..." },
                         move || {
                             let ok = set_wifi_radio(next);
+                            notify_daemon_hardware_changed();
                             let state = query_network_state(next);
+                            if next {
+                                notify_daemon_hardware_changed();
+                            }
                             let msg = if ok {
                                 if next {
                                     format!("Wi-Fi radio enabled · {} AP(s)", state.wifi_list.len())
@@ -2798,6 +2959,7 @@ impl SettingsApp {
                             Ok(m) => m,
                             Err(e) => format!("Wi-Fi auth failed: {e}"),
                         };
+                        notify_daemon_hardware_changed();
                         let state = query_network_state(false);
                         (state, Some(msg), "LIVE HARDWARE")
                     });
@@ -2820,9 +2982,11 @@ impl SettingsApp {
                         if next { "Powering on Bluetooth & scanning..." } else { "Powering off Bluetooth..." },
                         move || {
                             let ok = set_bt_powered(next);
+                            notify_daemon_hardware_changed();
                             if ok && next {
                                 thread::sleep(std::time::Duration::from_millis(300));
                                 let _ = bt_scan_burst_secs(4);
+                                notify_daemon_hardware_changed();
                             }
                             let state = query_bluetooth_state();
                             let msg = if ok {
@@ -3120,6 +3284,7 @@ impl SettingsApp {
                 self.config.power.profile = prof.clone();
                 if self.power_sys.live {
                     let ok = set_power_profile_sys(&prof);
+                    notify_daemon_hardware_changed();
                     self.refresh_power();
                     self.persist_and_refresh(if ok {
                         format!("Applied power profile {prof}")
@@ -3215,25 +3380,7 @@ impl SettingsApp {
                 true
             }
             "sys:reload" => {
-                if let Ok(reloaded) = SigvConfig::load_from_dir(&self.config_dir) {
-                    self.config = reloaded;
-                    let (key, ext, tok) = resolve_chroma_cached(
-                        &self.config,
-                        &self.wallpapers,
-                        self.cached_extract_key.as_ref(),
-                        self.extraction.as_ref(),
-                    );
-                    self.cached_extract_key = key;
-                    self.extraction = ext;
-                    self.tokens = tok;
-                    self.cached_diffs = self.config.diff_from_defaults();
-                    self.cached_mod_keys = self
-                        .cached_diffs
-                        .iter()
-                        .map(|d| format!("{}::{}", d.file, d.key))
-                        .collect();
-                    self.status_banner = Some("Reloaded modular TOML files from disk".into());
-                }
+                self.reload_config_from_disk(true);
                 true
             }
             _ => false,
@@ -3308,6 +3455,54 @@ impl XdgWindowApp for SettingsApp {
     fn on_external_message(&mut self, msg: String, _now: Instant) -> bool {
         if msg == "__async_inbox" {
             return self.drain_async_inbox();
+        }
+        if msg == "__config_changed" {
+            return self.reload_config_from_disk(false);
+        }
+        if let Some(domain_key) = msg.strip_prefix("__sync_hw:") {
+            match domain_key {
+                "network" => {
+                    if self.domain == DomainId::Network {
+                        if self.net_scanning {
+                            self.net_resync_pending = true;
+                            return false;
+                        }
+                        self.refresh_network(false);
+                        return true;
+                    }
+                    self.net_loaded = false;
+                    return false;
+                }
+                "bluetooth" => {
+                    if self.domain == DomainId::Bluetooth {
+                        if self.bt_scan_busy {
+                            self.bt_resync_pending = true;
+                            return false;
+                        }
+                        self.refresh_bluetooth();
+                        return true;
+                    }
+                    self.bt_loaded = false;
+                    return false;
+                }
+                "power" => {
+                    if self.domain == DomainId::Power {
+                        self.refresh_power();
+                        return true;
+                    }
+                    self.power_loaded = false;
+                    return false;
+                }
+                "audio" => {
+                    if self.domain == DomainId::Audio {
+                        self.refresh_audio();
+                        return true;
+                    }
+                    self.audio_loaded = false;
+                    return false;
+                }
+                _ => return false,
+            }
         }
         if let Some(domain) = DomainId::parse(&msg) {
             self.domain = domain;
@@ -3555,9 +3750,24 @@ impl XdgWindowApp for SettingsApp {
             return true;
         }
         if event.keysym == Keysym::Escape {
+            if self.domain == DomainId::Bluetooth
+                && let Some(prompt) = self.bt_pair.as_ref().map(|pair| pair.prompt.clone())
+            {
+                match prompt {
+                    BtPairPrompt::Confirm(_) | BtPairPrompt::Authorize(_) => {
+                        let _ = self.handle_custom_action("bt:pair:deny", now);
+                    }
+                    _ => self.cancel_bt_pairing(),
+                }
+                return true;
+            }
             if self.wifi_pass_ssid.is_some() {
                 self.wifi_pass_ssid = None;
                 self.wifi_pass_input.clear();
+                return true;
+            }
+            if self.weather_focus.is_some() {
+                self.weather_focus = None;
                 return true;
             }
             if self.ics_input_focused || self.eww_win_focused || self.wall_dir_focused {
@@ -3577,7 +3787,9 @@ impl XdgWindowApp for SettingsApp {
             }
             return false;
         }
-        if let Some(prompt) = self.bt_pair.as_ref().map(|pair| pair.prompt.clone()) {
+        if self.domain == DomainId::Bluetooth
+            && let Some(prompt) = self.bt_pair.as_ref().map(|pair| pair.prompt.clone())
+        {
             let numeric_only = matches!(prompt, BtPairPrompt::Passkey);
             match prompt {
                 BtPairPrompt::Waiting => {
@@ -4127,7 +4339,60 @@ fn discover_wallpapers(cfg: &SigvConfig) -> Vec<WallpaperThumb> {
     out
 }
 
-fn discover_displays() -> Vec<DisplayOutputInfo> {
+/// Parse persisted `variable-refresh-rate` directives per `output "<name>" { ... }` block
+/// from Niri's `config.kdl` so `on-demand` (which reports `vrr_enabled: false` while idle)
+/// and `on` survive reopening Settings and subsequent KDL saves.
+fn read_persisted_vrr_modes(kdl_path: &Path) -> std::collections::HashMap<String, String> {
+    let mut map = std::collections::HashMap::new();
+    let Ok(raw) = std::fs::read_to_string(kdl_path) else {
+        return map;
+    };
+    let mut current_output: Option<String> = None;
+    let mut current_vrr = "off".to_string();
+    let mut depth: i32 = 0;
+
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with("//") || trimmed.starts_with("/-") {
+            continue;
+        }
+        if current_output.is_none() {
+            if let Some(rest) = trimmed.strip_prefix("output ")
+                && let Some(q1) = rest.find('"')
+                && let Some(q2_rel) = rest[q1 + 1..].find('"')
+            {
+                let name = rest[q1 + 1..q1 + 1 + q2_rel].to_string();
+                let opens = trimmed.matches('{').count() as i32;
+                let closes = trimmed.matches('}').count() as i32;
+                if opens > closes {
+                    current_output = Some(name);
+                    current_vrr = "off".to_string();
+                    depth = opens - closes;
+                }
+            }
+        } else {
+            if trimmed.starts_with("variable-refresh-rate") {
+                if trimmed.contains("on-demand=true") {
+                    current_vrr = "on-demand".to_string();
+                } else {
+                    current_vrr = "on".to_string();
+                }
+            }
+            depth += trimmed.matches('{').count() as i32;
+            depth -= trimmed.matches('}').count() as i32;
+            if depth <= 0 {
+                if let Some(name) = current_output.take() {
+                    map.insert(name, current_vrr.clone());
+                }
+                depth = 0;
+            }
+        }
+    }
+    map
+}
+
+fn discover_displays(kdl_path: &Path) -> Vec<DisplayOutputInfo> {
+    let persisted_vrr = read_persisted_vrr_modes(kdl_path);
     if let Ok(out) = Command::new("niri").args(["msg", "--json", "outputs"]).output()
         && out.status.success()
         && let Ok(val) = serde_json::from_slice::<serde_json::Value>(&out.stdout)
@@ -4171,14 +4436,15 @@ fn discover_displays() -> Vec<DisplayOutputInfo> {
                 .get("vrr_supported")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
-            let vrr = if info
+            let vrr_enabled = info
                 .get("vrr_enabled")
                 .and_then(|v| v.as_bool())
-                .unwrap_or(false)
-            {
-                "on-demand".into()
-            } else {
-                "off".into()
+                .unwrap_or(false);
+            let vrr = match persisted_vrr.get(name).map(String::as_str) {
+                Some("on-demand") => "on-demand".into(),
+                Some("on") if vrr_enabled || vrr_supported => "on".into(),
+                _ if vrr_enabled => "on-demand".into(),
+                _ => "off".into(),
             };
             let make = info.get("make").and_then(|v| v.as_str()).unwrap_or("");
             let model = info.get("model").and_then(|v| v.as_str()).unwrap_or("");
@@ -4246,7 +4512,10 @@ fn discover_displays() -> Vec<DisplayOutputInfo> {
             pos_y: 0,
             scale: 1.25,
             transform: "normal".into(),
-            vrr_mode: "on-demand".into(),
+            vrr_mode: persisted_vrr
+                .get("eDP-1")
+                .cloned()
+                .unwrap_or_else(|| "on-demand".into()),
             vrr_supported: true,
             primary: true,
         },
@@ -4265,7 +4534,10 @@ fn discover_displays() -> Vec<DisplayOutputInfo> {
             pos_y: 0,
             scale: 1.0,
             transform: "normal".into(),
-            vrr_mode: "on-demand".into(),
+            vrr_mode: persisted_vrr
+                .get("DP-1")
+                .cloned()
+                .unwrap_or_else(|| "on-demand".into()),
             vrr_supported: true,
             primary: false,
         },

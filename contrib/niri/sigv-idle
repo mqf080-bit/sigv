@@ -15,14 +15,27 @@ set -euo pipefail
 
 CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/sigv"
 CONFIG="${SIGV_IDLE_CONFIG:-$CONFIG_DIR/power.toml}"
-SIGV="${SIGV_BIN:-$HOME/.local/bin/sigv}"
-BRIGHTNESS="${BRIGHTNESSCTL_BIN:-brightnessctl}"
 SELF="$(readlink -f "${BASH_SOURCE[0]}")"
+SELF_DIR="$(dirname "$SELF")"
+if [ -n "${SIGV_BIN:-}" ]; then
+    SIGV="$SIGV_BIN"
+elif [ -x "$SELF_DIR/sigv" ]; then
+    SIGV="$SELF_DIR/sigv"
+elif [ -x "$HOME/.local/bin/sigv" ]; then
+    SIGV="$HOME/.local/bin/sigv"
+else
+    SIGV="sigv"
+fi
+BRIGHTNESS="${BRIGHTNESSCTL_BIN:-brightnessctl}"
 SUSPEND_CMD="${SIGV_IDLE_SUSPEND_CMD:-systemctl suspend}"
+DIM_MARKER="${SIGV_IDLE_DIM_MARKER:-${XDG_RUNTIME_DIR:-/tmp/sigv-$(id -u)}/sigv-idle-dimmed}"
 
 read_secs() {
     local key="$1"
     awk -F= -v k="$key" '
+        {
+            sub(/#.*/, "")
+        }
         $1 ~ "^[[:space:]]*" k "[[:space:]]*$" {
             gsub(/[^0-9]/, "", $2)
             if ($2 != "") print $2 + 0
@@ -31,13 +44,33 @@ read_secs() {
     ' "$CONFIG" 2>/dev/null
 }
 
+read_bool() {
+    local key="$1" default="$2"
+    local val
+    val="$(awk -F= -v k="$key" '
+        {
+            sub(/#.*/, "")
+        }
+        $1 ~ "^[[:space:]]*" k "[[:space:]]*$" {
+            gsub(/^[[:space:]]+|[[:space:]]+$/, "", $2)
+            print tolower($2)
+            exit
+        }
+    ' "$CONFIG" 2>/dev/null)"
+    if [ -z "$val" ]; then
+        printf '%s\n' "$default"
+    else
+        printf '%s\n' "$val"
+    fi
+}
+
 read_true() {
-    local key="$1"
-    grep -Eq "^[[:space:]]*${key}[[:space:]]*=[[:space:]]*true([[:space:]]|$)" "$CONFIG" 2>/dev/null
+    local key="$1" default="${2:-false}"
+    [ "$(read_bool "$key" "$default")" = "true" ]
 }
 
 inhibited() {
-    read_true inhibit_idle_lock
+    read_true inhibit_idle_lock false
 }
 
 lid_closed() {
@@ -67,11 +100,33 @@ dim_now() {
 
     "$BRIGHTNESS" --save --class=backlight >/dev/null 2>&1 || true
     if "$BRIGHTNESS" --class=backlight set "${target}%" >/dev/null 2>&1; then
+        mkdir -p "$(dirname "$DIM_MARKER")" 2>/dev/null || true
+        printf '%s\n' "$target" > "$DIM_MARKER" 2>/dev/null || true
         echo "sigv-idle: dim ${current}% -> ${target}%" >&2
     fi
 }
 
 restore_now() {
+    # Only restore if dim_now actually dimmed the panel in this idle cycle;
+    # otherwise a skipped dim (e.g. at 1% brightness or under Keep Awake) would
+    # jump to whatever stale level brightnessctl saved hours earlier.
+    [ -f "$DIM_MARKER" ] || return 0
+    local dimmed_target current diff
+    dimmed_target="$(cat "$DIM_MARKER" 2>/dev/null || true)"
+    rm -f -- "$DIM_MARKER" 2>/dev/null || true
+
+    if [ -n "$dimmed_target" ]; then
+        current="$("$BRIGHTNESS" -m --class=backlight 2>/dev/null \
+            | awk -F, '{gsub(/[^0-9]/, "", $4); print $4; exit}')"
+        if [ -n "$current" ] 2>/dev/null; then
+            diff=$((current - dimmed_target))
+            [ "$diff" -lt 0 ] && diff=$((-diff))
+            # Respect manual brightness changes made while dimmed.
+            if [ "$diff" -gt 2 ]; then
+                return 0
+            fi
+        fi
+    fi
     "$BRIGHTNESS" --restore --class=backlight >/dev/null 2>&1 || true
 }
 
@@ -93,7 +148,7 @@ suspend_now() {
         echo "sigv-idle: lid closed; lid policy owns suspend" >&2
         return 0
     fi
-    if read_true lock_on_sleep; then
+    if read_true lock_on_sleep true; then
         lock_now
     fi
     sh -c "$SUSPEND_CMD"
@@ -119,7 +174,7 @@ case "${1:-}" in
         exit 0
         ;;
     --lock-sleep)
-        if read_true lock_on_sleep; then
+        if read_true lock_on_sleep true; then
             lock_now
         fi
         exit 0
@@ -131,24 +186,27 @@ command -v swayidle >/dev/null 2>&1 || {
     exit 1
 }
 
+# Match PowerConfig::default() (180s dim, 300s lock, lock_on_sleep=true) on fresh installs
+# where ~/.config/sigv/power.toml does not exist yet.
 DIM="${SIGV_IDLE_DIM_SECS:-$(read_secs idle_dim_secs)}"
 LOCK="${SIGV_IDLE_LOCK_SECS:-$(read_secs idle_lock_secs)}"
-DIM="${DIM:-0}"
-LOCK="${LOCK:-0}"
+DIM="${DIM:-180}"
+LOCK="${LOCK:-300}"
+SELF_Q="$(printf '%q' "$SELF")"
 
 args=(-w)
 
 if [ "$DIM" -gt 0 ]; then
-    args+=(timeout "$DIM" "'$SELF' --dim")
-    args+=(resume "'$SELF' --restore")
+    args+=(timeout "$DIM" "$SELF_Q --dim")
+    args+=(resume "$SELF_Q --restore")
 fi
 
 if [ "$LOCK" -gt 0 ]; then
-    args+=(timeout "$LOCK" "'$SELF' --lock")
+    args+=(timeout "$LOCK" "$SELF_Q --lock")
 fi
 
-if read_true lock_on_sleep; then
-    args+=(before-sleep "'$SELF' --lock-sleep")
+if read_true lock_on_sleep true; then
+    args+=(before-sleep "$SELF_Q --lock-sleep")
 fi
 
 exec swayidle "${args[@]}"

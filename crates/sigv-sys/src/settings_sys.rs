@@ -8,14 +8,17 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::io::Read;
+use std::io::{Read, Write};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitStatus, Stdio};
+use std::process::{Child, Command, ExitStatus, Output, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
+use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
 
 use crate::isolation::{HardwarePolicy, LiveDomain};
 
@@ -69,8 +72,9 @@ fn wait_with_deadline(child: &mut Child, timeout: Duration) -> Option<ExitStatus
     }
 }
 
-fn run_cmd_stdout_timeout(bin: &str, args: &[&str], timeout: Duration) -> Option<String> {
+pub(crate) fn run_cmd_stdout_timeout(bin: &str, args: &[&str], timeout: Duration) -> Option<String> {
     let mut child = Command::new(bin)
+        .env("LC_ALL", "C")
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -97,8 +101,9 @@ fn run_cmd_stdout(bin: &str, args: &[&str]) -> Option<String> {
     run_cmd_stdout_timeout(bin, args, CMD_TIMEOUT)
 }
 
-fn run_status_timeout(bin: &str, args: &[&str], timeout: Duration) -> bool {
+pub(crate) fn run_status_timeout(bin: &str, args: &[&str], timeout: Duration) -> bool {
     let Ok(mut child) = Command::new(bin)
+        .env("LC_ALL", "C")
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -108,6 +113,75 @@ fn run_status_timeout(bin: &str, args: &[&str], timeout: Duration) -> bool {
         return false;
     };
     wait_with_deadline(&mut child, timeout).is_some_and(|status| status.success())
+}
+
+fn run_cmd_output_timeout(bin: &str, args: &[&str], timeout: Duration) -> Result<Output, String> {
+    let mut child = Command::new(bin)
+        .env("LC_ALL", "C")
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("{bin} failed to start: {e}"))?;
+    let mut stdout = child.stdout.take();
+    let mut stderr = child.stderr.take();
+    let out_reader = thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(ref mut s) = stdout {
+            let _ = s.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let err_reader = thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(ref mut s) = stderr {
+            let _ = s.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let Some(status) = wait_with_deadline(&mut child, timeout) else {
+        let _ = out_reader.join();
+        let _ = err_reader.join();
+        return Err(format!("{bin} timed out after {}s", timeout.as_secs()));
+    };
+    Ok(Output {
+        status,
+        stdout: out_reader.join().unwrap_or_default(),
+        stderr: err_reader.join().unwrap_or_default(),
+    })
+}
+
+fn binary_in_path(bin: &str) -> bool {
+    let Some(path) = std::env::var_os("PATH") else {
+        return false;
+    };
+    std::env::split_paths(&path).any(|dir| dir.join(bin).is_file())
+}
+
+fn spawn_detached_reaped(mut cmd: Command) -> bool {
+    let Ok(mut child) = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return false;
+    };
+    let _ = thread::Builder::new()
+        .name("sigv-sys-reaper".into())
+        .spawn(move || {
+            let _ = child.wait();
+        });
+    true
+}
+
+fn is_valid_bt_mac(mac: &str) -> bool {
+    let parts: Vec<&str> = mac.split(':').collect();
+    parts.len() == 6
+        && parts
+            .iter()
+            .all(|p| p.len() == 2 && p.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
 /// Deterministic mock PipeWire topology for isolated dev sandboxes and tests.
@@ -180,20 +254,14 @@ pub fn set_default_audio_sink(name: &str) -> bool {
     if !HardwarePolicy::from_env().is_live(LiveDomain::Audio) || name.trim().is_empty() {
         return false;
     }
-    Command::new("pactl")
-        .args(["set-default-sink", name])
-        .status()
-        .is_ok_and(|s| s.success())
+    run_status_timeout("pactl", &["--", "set-default-sink", name], CMD_TIMEOUT)
 }
 
 pub fn set_default_audio_source(name: &str) -> bool {
     if !HardwarePolicy::from_env().is_live(LiveDomain::Audio) || name.trim().is_empty() {
         return false;
     }
-    Command::new("pactl")
-        .args(["set-default-source", name])
-        .status()
-        .is_ok_and(|s| s.success())
+    run_status_timeout("pactl", &["--", "set-default-source", name], CMD_TIMEOUT)
 }
 
 fn is_monitor_source(item: &JsonValue, name: &str) -> bool {
@@ -406,23 +474,264 @@ pub fn set_wifi_radio(enabled: bool) -> bool {
     if !HardwarePolicy::from_env().is_live(LiveDomain::Net) {
         return false;
     }
-    Command::new("nmcli")
-        .args(["radio", "wifi", if enabled { "on" } else { "off" }])
-        .status()
-        .is_ok_and(|s| s.success())
+    run_status_timeout(
+        "nmcli",
+        &["-w", "10", "--", "radio", "wifi", if enabled { "on" } else { "off" }],
+        CMD_TIMEOUT,
+    )
+}
+
+/// Ephemeral `0600` `nmcli passwd-file` in the user's runtime directory that overwrites
+/// its bytes with zeros and unlinks on drop so Wi-Fi PSKs never appear in `/proc/<pid>/cmdline`.
+struct TempPasswdFile {
+    path: PathBuf,
+    len: usize,
+}
+
+impl TempPasswdFile {
+    fn create(key: &str, secret: &str) -> Result<Self, String> {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::var_os("XDG_RUNTIME_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let path = dir.join(format!("sigv-nm-psk-{}-{seq}.tmp", std::process::id()));
+        let mut content = format!("{key}:{secret}\n");
+        let len = content.len();
+        let write_res = (|| -> std::io::Result<()> {
+            let mut f = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&path)?;
+            f.write_all(content.as_bytes())?;
+            f.flush()?;
+            Ok(())
+        })();
+        // Safe-Rust zeroization of secret copy in memory.
+        let mut bytes = std::mem::take(&mut content).into_bytes();
+        bytes.fill(0);
+        std::hint::black_box(&bytes);
+        if let Err(err) = write_res {
+            let _ = fs::remove_file(&path);
+            return Err(format!("failed to create ephemeral passwd-file: {err}"));
+        }
+        Ok(Self { path, len })
+    }
+}
+
+impl Drop for TempPasswdFile {
+    fn drop(&mut self) {
+        if let Ok(mut f) = fs::OpenOptions::new().write(true).open(&self.path) {
+            let zeros = vec![0u8; self.len.max(64)];
+            let _ = f.write_all(&zeros);
+            let _ = f.flush();
+        }
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+/// Connect to a Wi-Fi SSID via NetworkManager's system D-Bus (`AddAndActivateConnection`),
+/// keeping the passphrase strictly off process argv/env/disk and auto-selecting WPA3-SAE vs
+/// WPA2-PSK from the scanned AP's RSN flags.
+fn connect_wifi_dbus(ssid: &str, password: Option<&str>) -> Result<String, String> {
+    const NM_DEST: &str = "org.freedesktop.NetworkManager";
+    const NM_PATH: &str = "/org/freedesktop/NetworkManager";
+    const NM_IFACE: &str = "org.freedesktop.NetworkManager";
+    const NM_DEV_IFACE: &str = "org.freedesktop.NetworkManager.Device";
+    const NM_WIFI_IFACE: &str = "org.freedesktop.NetworkManager.Device.Wireless";
+    const NM_AP_IFACE: &str = "org.freedesktop.NetworkManager.AccessPoint";
+    const NM_DEVICE_TYPE_WIFI: u32 = 2;
+    const NM_AP_SEC_KEY_MGMT_PSK: u32 = 0x100;
+    const NM_AP_SEC_KEY_MGMT_SAE: u32 = 0x400;
+
+    futures_lite::future::block_on(async move {
+        let conn = zbus::Connection::system()
+            .await
+            .map_err(|e| format!("system D-Bus unavailable: {e}"))?;
+
+        let devices_reply = conn
+            .call_method(Some(NM_DEST), NM_PATH, Some(NM_IFACE), "GetDevices", &())
+            .await
+            .map_err(|e| format!("NetworkManager GetDevices failed: {e}"))?;
+        let devices: Vec<OwnedObjectPath> = devices_reply
+            .body()
+            .deserialize()
+            .map_err(|e| format!("NetworkManager devices decode failed: {e}"))?;
+
+        let mut wifi_dev: Option<OwnedObjectPath> = None;
+        for dev in devices {
+            if let Ok(reply) = conn
+                .call_method(
+                    Some(NM_DEST),
+                    dev.as_str(),
+                    Some("org.freedesktop.DBus.Properties"),
+                    "Get",
+                    &(NM_DEV_IFACE, "DeviceType"),
+                )
+                .await
+                && let Ok(val) = reply.body().deserialize::<OwnedValue>()
+                && u32::try_from(val).ok() == Some(NM_DEVICE_TYPE_WIFI)
+            {
+                wifi_dev = Some(dev);
+                break;
+            }
+        }
+        let Some(dev_path) = wifi_dev else {
+            return Err("No Wi-Fi device found".into());
+        };
+
+        // Locate the strongest matching AccessPoint for `ssid` to read its RSN/WPA key-mgmt flags.
+        let mut best_ap: Option<(u8, OwnedObjectPath, u32)> = None;
+        if let Ok(reply) = conn
+            .call_method(
+                Some(NM_DEST),
+                dev_path.as_str(),
+                Some(NM_WIFI_IFACE),
+                "GetAllAccessPoints",
+                &(),
+            )
+            .await
+            && let Ok(aps) = reply.body().deserialize::<Vec<OwnedObjectPath>>()
+        {
+            let target_bytes = ssid.as_bytes();
+            for ap in aps {
+                let Ok(props_reply) = conn
+                    .call_method(
+                        Some(NM_DEST),
+                        ap.as_str(),
+                        Some("org.freedesktop.DBus.Properties"),
+                        "GetAll",
+                        &(NM_AP_IFACE,),
+                    )
+                    .await
+                else {
+                    continue;
+                };
+                let Ok(props) = props_reply
+                    .body()
+                    .deserialize::<HashMap<String, OwnedValue>>()
+                else {
+                    continue;
+                };
+                let ap_ssid = props
+                    .get("Ssid")
+                    .and_then(|v| Vec::<u8>::try_from(v.clone()).ok())
+                    .unwrap_or_default();
+                if ap_ssid.as_slice() != target_bytes {
+                    continue;
+                }
+                let strength = props
+                    .get("Strength")
+                    .and_then(|v| u8::try_from(v.clone()).ok())
+                    .unwrap_or(0);
+                let rsn_flags = props
+                    .get("RsnFlags")
+                    .and_then(|v| u32::try_from(v.clone()).ok())
+                    .unwrap_or(0);
+                if best_ap.as_ref().is_none_or(|(best_s, _, _)| strength >= *best_s) {
+                    best_ap = Some((strength, ap, rsn_flags));
+                }
+            }
+        }
+
+        let (ap_path_str, rsn_flags) = match &best_ap {
+            Some((_, p, rsn)) => (p.as_str(), *rsn),
+            None => ("/", 0),
+        };
+        let specific_object = zbus::zvariant::ObjectPath::try_from(ap_path_str)
+            .map_err(|e| format!("invalid AP path: {e}"))?;
+
+        let mut settings: HashMap<&str, HashMap<&str, Value<'_>>> = HashMap::new();
+        let mut conn_sec: HashMap<&str, Value<'_>> = HashMap::new();
+        conn_sec.insert("id", Value::from(ssid));
+        conn_sec.insert("type", Value::from("802-11-wireless"));
+        settings.insert("connection", conn_sec);
+
+        let mut wifi_sec: HashMap<&str, Value<'_>> = HashMap::new();
+        wifi_sec.insert("ssid", Value::from(ssid.as_bytes().to_vec()));
+        wifi_sec.insert("mode", Value::from("infrastructure"));
+        settings.insert("802-11-wireless", wifi_sec);
+
+        if let Some(pw) = password.filter(|s| !s.is_empty()) {
+            let key_mgmt = if (rsn_flags & NM_AP_SEC_KEY_MGMT_SAE) != 0
+                && (rsn_flags & NM_AP_SEC_KEY_MGMT_PSK) == 0
+            {
+                "sae"
+            } else {
+                "wpa-psk"
+            };
+            let mut wsec: HashMap<&str, Value<'_>> = HashMap::new();
+            wsec.insert("key-mgmt", Value::from(key_mgmt));
+            wsec.insert("psk", Value::from(pw));
+            settings.insert("802-11-wireless-security", wsec);
+        }
+
+        let dev_obj = zbus::zvariant::ObjectPath::try_from(dev_path.as_str())
+            .map_err(|e| format!("invalid device path: {e}"))?;
+        conn.call_method(
+            Some(NM_DEST),
+            NM_PATH,
+            Some(NM_IFACE),
+            "AddAndActivateConnection",
+            &(settings, dev_obj, specific_object),
+        )
+        .await
+        .map_err(|e| format!("Failed to connect to {ssid}: {e}"))?;
+
+        Ok(format!("Connected to {ssid}"))
+    })
 }
 
 pub fn connect_wifi_network(ssid: &str, password: Option<&str>) -> Result<String, String> {
     if !HardwarePolicy::from_env().is_live(LiveDomain::Net) {
         return Ok(format!("Mock connected to {ssid} (isolated)"));
     }
-    let mut cmd = Command::new("nmcli");
-    if let Some(pw) = password.filter(|s| !s.is_empty()) {
-        cmd.args(["device", "wifi", "connect", ssid, "password", pw]);
-    } else {
-        cmd.args(["device", "wifi", "connect", ssid]);
+    if ssid.is_empty() || ssid.contains('\0') {
+        return Err("Invalid Wi-Fi SSID".into());
     }
-    let out = cmd.output().map_err(|e| e.to_string())?;
+
+    // When a password is supplied (or SSID starts with `-`), use NetworkManager D-Bus first
+    // so plaintext PSKs never appear in `/proc/<pid>/cmdline` and leading dashes cannot be
+    // parsed as CLI flags.
+    if let Some(pw) = password.filter(|s| !s.is_empty()) {
+        if pw.contains('\n') || pw.contains('\r') || pw.contains('\0') {
+            return Err("Invalid Wi-Fi password characters".into());
+        }
+        match connect_wifi_dbus(ssid, Some(pw)) {
+            Ok(msg) => return Ok(msg),
+            Err(dbus_err) => {
+                // Fallback for an existing saved profile using a 0600 ephemeral `passwd-file`
+                // (still never passing the PSK on argv).
+                let Ok(pw_file) = TempPasswdFile::create("802-11-wireless-security.psk", pw) else {
+                    return Err(dbus_err);
+                };
+                let pw_path = pw_file.path.to_string_lossy().into_owned();
+                let out = run_cmd_output_timeout(
+                    "nmcli",
+                    &["-w", "20", "--", "connection", "up", "id", ssid, "passwd-file", &pw_path],
+                    Duration::from_secs(25),
+                );
+                drop(pw_file);
+                if let Ok(out) = out
+                    && out.status.success()
+                {
+                    return Ok(format!("Connected to {ssid}"));
+                }
+                return Err(dbus_err);
+            }
+        }
+    }
+
+    if ssid.starts_with('-') {
+        return connect_wifi_dbus(ssid, None);
+    }
+
+    let out = run_cmd_output_timeout(
+        "nmcli",
+        &["-w", "20", "--", "device", "wifi", "connect", ssid],
+        Duration::from_secs(25),
+    )?;
     if out.status.success() {
         Ok(format!("Connected to {ssid}"))
     } else {
@@ -436,34 +745,37 @@ pub fn connect_wifi_network(ssid: &str, password: Option<&str>) -> Result<String
 }
 
 pub fn disconnect_wifi_network(ssid: &str) -> bool {
-    if !HardwarePolicy::from_env().is_live(LiveDomain::Net) {
+    if !HardwarePolicy::from_env().is_live(LiveDomain::Net) || ssid.is_empty() {
         return false;
     }
-    Command::new("nmcli")
-        .args(["connection", "down", "id", ssid])
-        .status()
-        .is_ok_and(|s| s.success())
+    run_status_timeout(
+        "nmcli",
+        &["-w", "15", "--", "connection", "down", "id", ssid],
+        CMD_TIMEOUT,
+    )
 }
 
 pub fn forget_wifi_network(ssid: &str) -> bool {
-    if !HardwarePolicy::from_env().is_live(LiveDomain::Net) {
+    if !HardwarePolicy::from_env().is_live(LiveDomain::Net) || ssid.is_empty() {
         return false;
     }
-    Command::new("nmcli")
-        .args(["connection", "delete", "id", ssid])
-        .status()
-        .is_ok_and(|s| s.success())
+    run_status_timeout(
+        "nmcli",
+        &["-w", "15", "--", "connection", "delete", "id", ssid],
+        CMD_TIMEOUT,
+    )
 }
 
 pub fn toggle_vpn_connection(name: &str, activate: bool) -> bool {
-    if !HardwarePolicy::from_env().is_live(LiveDomain::Net) {
+    if !HardwarePolicy::from_env().is_live(LiveDomain::Net) || name.is_empty() {
         return false;
     }
     let verb = if activate { "up" } else { "down" };
-    Command::new("nmcli")
-        .args(["connection", verb, "id", name])
-        .status()
-        .is_ok_and(|s| s.success())
+    run_status_timeout(
+        "nmcli",
+        &["-w", "20", "--", "connection", verb, "id", name],
+        Duration::from_secs(25),
+    )
 }
 
 /// Split an `nmcli -t` terse line where literal colons are backslash-escaped (`\:`).
@@ -768,7 +1080,7 @@ pub fn bt_scan_burst_secs(secs: u32) -> bool {
 }
 
 pub fn bt_device_action(mac: &str, action: &str) -> bool {
-    if !HardwarePolicy::from_env().is_live(LiveDomain::Bt) || mac.trim().is_empty() {
+    if !HardwarePolicy::from_env().is_live(LiveDomain::Bt) || !is_valid_bt_mac(mac) {
         return false;
     }
     if !matches!(
@@ -789,7 +1101,7 @@ pub fn set_bt_card_profile(card_name: &str, profile_id: &str) -> bool {
     }
     run_status_timeout(
         "pactl",
-        &["set-card-profile", card_name, profile_id],
+        &["--", "set-card-profile", card_name, profile_id],
         Duration::from_secs(8),
     )
 }
@@ -1019,10 +1331,45 @@ pub fn set_power_profile_sys(profile: &str) -> bool {
     if !matches!(profile, "power-saver" | "balanced" | "performance") {
         return false;
     }
-    Command::new("powerprofilesctl")
-        .args(["set", profile])
-        .status()
-        .is_ok_and(|s| s.success())
+    run_status_timeout("powerprofilesctl", &["set", profile], CMD_TIMEOUT)
+}
+
+/// Validate that `path` is a strict, non-traversing sysfs battery charge-threshold file.
+pub(crate) fn validate_battery_threshold_path(path: &str) -> Result<std::path::PathBuf, String> {
+    use std::path::{Component, Path};
+
+    let p = Path::new(path);
+    if !p.is_absolute()
+        || !path.starts_with("/sys/class/power_supply/")
+        || p.components().any(|c| matches!(c, Component::ParentDir))
+    {
+        return Err("Invalid sysfs battery threshold path".into());
+    }
+    let file_name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+    if !matches!(
+        file_name,
+        "charge_control_end_threshold" | "charge_stop_threshold"
+    ) {
+        return Err("Invalid sysfs battery threshold filename".into());
+    }
+    let parent = p
+        .parent()
+        .ok_or_else(|| "Invalid sysfs battery threshold parent".to_string())?;
+    let grand = parent
+        .parent()
+        .ok_or_else(|| "Invalid sysfs battery threshold hierarchy".to_string())?;
+    if grand != Path::new("/sys/class/power_supply") {
+        return Err("Invalid sysfs battery threshold depth".into());
+    }
+    let canonical = fs::canonicalize(p).map_err(|_| "Battery threshold path not found".to_string())?;
+    if !canonical.starts_with("/sys/devices/") && !canonical.starts_with("/sys/class/power_supply/") {
+        return Err("Sysfs battery threshold escapes /sys".into());
+    }
+    let canon_name = canonical.file_name().and_then(|s| s.to_str()).unwrap_or("");
+    if canon_name != file_name {
+        return Err("Sysfs battery threshold target mismatch".into());
+    }
+    Ok(canonical)
 }
 
 /// Write a battery charge end threshold (`60..=100`) to sysfs (direct write, then `pkexec` fallback).
@@ -1032,28 +1379,42 @@ pub fn set_battery_charge_threshold(path: &str, pct: u32) -> Result<String, Stri
     {
         return Ok(format!("Battery charge limit set to {pct}% (isolated mock)"));
     }
-    if !path.starts_with("/sys/class/power_supply/") {
-        return Err("Invalid sysfs battery threshold path".into());
-    }
+    let canonical = validate_battery_threshold_path(path)?;
+    let canon_str = canonical
+        .to_str()
+        .ok_or_else(|| "Non-UTF-8 sysfs battery threshold path".to_string())?;
     let val = pct.clamp(60, 100).to_string();
-    if fs::write(path, format!("{val}\n")).is_ok() {
+    if fs::write(&canonical, format!("{val}\n")).is_ok() {
         return Ok(format!("Applied hardware charge limit {val}%"));
     }
-    let out = Command::new("pkexec")
-        .args([
-            "sh",
-            "-c",
-            "printf '%s\\n' \"$1\" > \"$2\"",
-            "_",
-            &val,
-            path,
-        ])
-        .output()
+    let mut child = Command::new("pkexec")
+        .env("LC_ALL", "C")
+        .args(["tee", "--", canon_str])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
         .map_err(|e| format!("pkexec unavailable: {e}"))?;
-    if out.status.success() {
+    if let Some(mut stdin) = child.stdin.take() {
+        use std::io::Write;
+        let _ = writeln!(stdin, "{val}");
+    }
+    let mut stderr = child.stderr.take();
+    let err_reader = thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(ref mut s) = stderr {
+            let _ = s.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let Some(status) = wait_with_deadline(&mut child, Duration::from_secs(60)) else {
+        return Err("Charge threshold authentication timed out".into());
+    };
+    let stderr_bytes = err_reader.join().unwrap_or_default();
+    if status.success() {
         Ok(format!("Applied hardware charge limit {val}%"))
     } else {
-        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        let err = String::from_utf8_lossy(&stderr_bytes).trim().to_string();
         Err(if err.is_empty() {
             "Charge threshold update cancelled or denied".into()
         } else {
@@ -1159,10 +1520,7 @@ pub fn query_input_state() -> InputSysState {
     } else {
         "Not Running".into()
     };
-    let configtool_available = Command::new("which")
-        .arg("fcitx5-configtool")
-        .output()
-        .is_ok_and(|o| o.status.success());
+    let configtool_available = binary_in_path("fcitx5-configtool");
 
     InputSysState {
         fcitx5_running: running,
@@ -1177,14 +1535,11 @@ pub fn toggle_fcitx5_im() -> bool {
     if std::env::var("SIGV_ISOLATED").as_deref() == Ok("1") {
         return false;
     }
-    Command::new("fcitx5-remote")
-        .arg("-t")
-        .status()
-        .is_ok_and(|s| s.success())
+    run_status_timeout("fcitx5-remote", &["-t"], BT_CMD_TIMEOUT)
 }
 
 pub fn launch_fcitx5_configtool() -> bool {
-    Command::new("fcitx5-configtool").spawn().is_ok()
+    spawn_detached_reaped(Command::new("fcitx5-configtool"))
 }
 
 /* ---------------------------------------------------------------- Default Apps (xdg-mime + xdg-terminals) */
@@ -1568,7 +1923,10 @@ pub fn query_default_apps() -> DefaultAppsState {
 
 /// Apply a default application across all MIME types in a slot (or `xdg-terminals.list` for Terminal).
 pub fn set_default_app_slot(desktop_id: &str, slot: &DefaultAppSlot) -> bool {
-    if std::env::var("SIGV_ISOLATED").as_deref() == Ok("1") || desktop_id.trim().is_empty() {
+    if std::env::var("SIGV_ISOLATED").as_deref() == Ok("1")
+        || desktop_id.trim().is_empty()
+        || desktop_id.starts_with('-')
+    {
         return false;
     }
     if slot.is_terminal {
@@ -1580,25 +1938,17 @@ pub fn set_default_app_slot(desktop_id: &str, slot: &DefaultAppSlot) -> bool {
         }
         return fs::write(&path, format!("# Managed by SIGV Settings\n{desktop_id}\n")).is_ok();
     }
-    let mut ok = Command::new("xdg-mime")
-        .args(["default", desktop_id, slot.mime])
-        .status()
-        .is_ok_and(|s| s.success());
+    let mut ok = run_status_timeout("xdg-mime", &["default", desktop_id, slot.mime], CMD_TIMEOUT);
     for extra in slot.extra_mimes {
-        ok &= Command::new("xdg-mime")
-            .args(["default", desktop_id, extra])
-            .status()
-            .is_ok_and(|s| s.success());
+        ok &= run_status_timeout("xdg-mime", &["default", desktop_id, extra], CMD_TIMEOUT);
     }
     if ok {
         // Keep Dolphin's KDE Service Cache synchronized with updated MIME defaults.
-        let _ = Command::new("kbuildsycoca6")
-            .arg("--noincremental")
-            .env("XDG_MENU_PREFIX", "plasma-")
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn();
+        let mut cmd = Command::new("kbuildsycoca6");
+        cmd.arg("--noincremental")
+            .env("LC_ALL", "C")
+            .env("XDG_MENU_PREFIX", "plasma-");
+        let _ = spawn_detached_reaped(cmd);
     }
     ok
 }
@@ -1842,5 +2192,35 @@ mod tests {
 
         let ok = run_cmd_stdout_timeout("sh", &["-c", "printf hello"], Duration::from_secs(2));
         assert_eq!(ok.as_deref(), Some("hello"));
+    }
+
+    #[test]
+    fn battery_threshold_path_validator_blocks_traversal_and_arbitrary_files() {
+        assert!(validate_battery_threshold_path("/sys/class/power_supply/../../../etc/passwd").is_err());
+        assert!(validate_battery_threshold_path("/sys/class/power_supply/BAT0/status").is_err());
+        assert!(validate_battery_threshold_path("/sys/class/power_supply/BAT0/sub/charge_control_end_threshold").is_err());
+        assert!(validate_battery_threshold_path("/etc/shadow").is_err());
+        assert!(validate_battery_threshold_path("charge_control_end_threshold").is_err());
+    }
+
+    #[test]
+    fn validates_bt_mac_and_temp_passwd_file_cleans_up() {
+        use std::os::unix::fs::PermissionsExt;
+
+        assert!(is_valid_bt_mac("AA:BB:CC:DD:EE:FF"));
+        assert!(is_valid_bt_mac("01:23:45:67:89:ab"));
+        assert!(!is_valid_bt_mac("--help"));
+        assert!(!is_valid_bt_mac("AA:BB:CC:DD:EE"));
+        assert!(!is_valid_bt_mac("GG:BB:CC:DD:EE:FF"));
+
+        let f = TempPasswdFile::create("802-11-wireless-security.psk", "s3cr3t-pass")
+            .expect("create ephemeral passwd file");
+        let path = f.path.clone();
+        let mode = fs::metadata(&path).expect("stat").permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        let raw = fs::read_to_string(&path).expect("read");
+        assert_eq!(raw, "802-11-wireless-security.psk:s3cr3t-pass\n");
+        drop(f);
+        assert!(!path.exists(), "ephemeral passwd file must be unlinked on drop");
     }
 }

@@ -86,8 +86,41 @@ pub struct MediaSnapshot {
     /// Monotonic counter incremented whenever `position_us` is freshly read from D-Bus.
     #[serde(default)]
     pub position_seq: u64,
+    /// `true` when MPRIS2 explicitly reports `Rate <= 0.01` (stalled/buffering/unplayable).
+    #[serde(default)]
+    pub rate_stalled: bool,
+    /// MPRIS2 playback speed scaled by 1000 (`1000` = `1.0x`, `1500` = `1.5x`, `0` = default/unset).
+    #[serde(default)]
+    pub rate_milli: u32,
+    /// `true` when a playing track's non-zero `Position` failed to advance across a live refresh.
+    #[serde(default)]
+    pub position_frozen: bool,
+    /// Result of an on-demand PipeWire audio liveness probe while lid-closed sleep is deferred.
+    #[serde(default)]
+    pub audio_active: Option<bool>,
+    /// Monotonic counter incremented on every on-demand media liveness probe.
+    #[serde(default)]
+    pub probe_seq: u64,
     #[serde(default)]
     pub players: Vec<MprisPlayerInfo>,
+}
+
+impl MediaSnapshot {
+    /// Returns `true` when MPRIS2 indicates an active, non-stalled playback session.
+    pub fn is_actively_playing(&self) -> bool {
+        self.status == PlaybackStatus::Playing && !self.rate_stalled
+    }
+
+    /// Effective playback speed multiplier (`0.0` when stalled, `1.0` when unspecified).
+    pub fn playback_rate(&self) -> f64 {
+        if self.rate_stalled {
+            0.0
+        } else if self.rate_milli == 0 {
+            1.0
+        } else {
+            f64::from(self.rate_milli) / 1000.0
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -273,6 +306,11 @@ pub enum SystemPowerAction {
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct SystemSnapshot {
     pub hydrated: bool,
+    /// Monotonic counter incremented on every `logind PrepareForSleep(true)` pre-sleep signal
+    /// when a `sleep` `delay` inhibitor FD is held, so the daemon can lock before suspend.
+    pub sleep_prepare_seq: u64,
+    /// Monotonic counter incremented on every `logind PrepareForSleep(false)` resume event.
+    pub resume_seq: u64,
     pub media: MediaSnapshot,
     pub battery: BatterySnapshot,
     pub network: NetworkSnapshot,

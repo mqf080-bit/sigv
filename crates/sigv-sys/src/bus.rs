@@ -9,16 +9,17 @@
 //! (matching `dev/mock-bus/mock_bus.py`), and uses standard system + session buses on real Linux.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use futures_lite::StreamExt;
 use zbus::names::{BusName, InterfaceName};
 use zbus::zvariant::{OwnedFd, OwnedObjectPath, OwnedValue, Value};
 use zbus::{Connection, MatchRule, MessageStream};
 
-use crate::dbusmenu::{TrayMenuSnapshot, fetch_dbus_menu, trigger_dbus_menu_item};
+use crate::dbusmenu::{TrayMenuEntry, TrayMenuSnapshot, fetch_dbus_menu, trigger_dbus_menu_item};
 use crate::isolation::{HardwarePolicy, LiveDomain};
 use crate::sni::{
     activate_sni_item, maybe_host_sni_watcher, prune_vanished_sni_owner, read_all_sni_items,
@@ -48,6 +49,8 @@ pub enum SysCommand {
     SystemSuspend,
     SetInhibitLock(bool),
     SetLidInhibit(bool),
+    SetSleepDelayInhibit(bool),
+    ReleaseSleepDelay,
     TrayActivate {
         service: String,
         object_path: String,
@@ -72,6 +75,10 @@ pub enum SysCommand {
     },
     RefreshNetwork,
     RefreshBluetooth,
+    RefreshBattery,
+    RefreshHardware,
+    RefreshMedia,
+    ProbeMediaLiveness,
     RefreshAll,
 }
 
@@ -80,6 +87,7 @@ struct RefreshMask {
     media: bool,
     tray: bool,
     battery: bool,
+    lid: bool,
     network: bool,
     bluetooth: bool,
     power_profile: bool,
@@ -90,6 +98,7 @@ impl RefreshMask {
         media: true,
         tray: true,
         battery: true,
+        lid: true,
         network: true,
         bluetooth: true,
         power_profile: true,
@@ -99,6 +108,7 @@ impl RefreshMask {
         self.media
             || self.tray
             || self.battery
+            || self.lid
             || self.network
             || self.bluetooth
             || self.power_profile
@@ -108,6 +118,7 @@ impl RefreshMask {
         self.media |= other.media;
         self.tray |= other.tray;
         self.battery |= other.battery;
+        self.lid |= other.lid;
         self.network |= other.network;
         self.bluetooth |= other.bluetooth;
         self.power_profile |= other.power_profile;
@@ -163,9 +174,93 @@ struct BusRoutes {
     preferred_player: Mutex<Option<String>>,
     idle_inhibit_fd: Mutex<Option<OwnedFd>>,
     lid_inhibit_fd: Mutex<Option<OwnedFd>>,
+    sleep_delay_fd: Mutex<Option<OwnedFd>>,
+    want_sleep_delay: Mutex<bool>,
+    resume_grace_until: Mutex<Option<Instant>>,
+    battery_retry_budget: Mutex<u8>,
+    last_media_pos_check: Mutex<Option<(String, String, u64, Instant)>>,
+    media_len_retry: Mutex<Option<(String, String, u8)>>,
 }
 
 impl BusRoutes {
+    fn take_media_len_retry(
+        &self,
+        player: &str,
+        title: &str,
+        length_us: u64,
+        status: PlaybackStatus,
+    ) -> bool {
+        let Ok(mut slot) = self.media_len_retry.lock() else {
+            return false;
+        };
+        if status != PlaybackStatus::Playing || title.is_empty() || length_us > 0 {
+            *slot = None;
+            return false;
+        }
+        match slot.as_mut() {
+            Some((p, t, attempts)) if p == player && t == title => {
+                if *attempts < 2 {
+                    *attempts += 1;
+                    true
+                } else {
+                    false
+                }
+            }
+            _ => {
+                *slot = Some((player.to_string(), title.to_string(), 1));
+                true
+            }
+        }
+    }
+
+    fn observe_media_position(
+        &self,
+        player: &str,
+        title: &str,
+        status: PlaybackStatus,
+        rate_stalled: bool,
+        position_us: u64,
+        now: Instant,
+    ) -> bool {
+        let Ok(mut slot) = self.last_media_pos_check.lock() else {
+            return false;
+        };
+        detect_frozen_media_position(&mut slot, player, title, status, rate_stalled, position_us, now)
+    }
+
+    fn in_resume_grace(&self) -> bool {
+        self.resume_grace_until
+            .lock()
+            .ok()
+            .and_then(|g| *g)
+            .is_some_and(|until| Instant::now() < until)
+    }
+
+    fn mark_resumed(&self) {
+        if let Ok(mut g) = self.resume_grace_until.lock() {
+            *g = Some(Instant::now() + Duration::from_secs(6));
+        }
+        if let Ok(mut b) = self.battery_retry_budget.lock() {
+            *b = 3;
+        }
+    }
+
+    fn take_battery_retry(&self) -> bool {
+        if let Ok(mut b) = self.battery_retry_budget.lock()
+            && *b > 0
+        {
+            *b -= 1;
+            return true;
+        }
+        false
+    }
+
+    fn reset_battery_retry(&self) {
+        if let Ok(mut b) = self.battery_retry_budget.lock() {
+            *b = 2;
+        }
+    }
+
     fn session_for(&self, domain: LiveDomain) -> &Connection {
         if self.policy.is_live(domain)
             && let Some(host) = &self.host_session
@@ -184,6 +279,144 @@ impl BusRoutes {
         } else {
             &self.private_session
         }
+    }
+}
+
+#[derive(Default)]
+struct PendingSignals {
+    mask: RefreshMask,
+    going_to_sleep: bool,
+    resumed: bool,
+}
+
+struct SignalDrainerSpec {
+    label: &'static str,
+    conn: Connection,
+    subscribe_session: bool,
+    subscribe_system: bool,
+    local_sni_watcher: Option<Arc<Mutex<Vec<String>>>>,
+    snapshot: Arc<Mutex<SystemSnapshot>>,
+    pending: Arc<Mutex<PendingSignals>>,
+    wake_tx: async_channel::Sender<()>,
+    err_mask: RefreshMask,
+}
+
+fn spawn_signal_drainer(spec: SignalDrainerSpec) {
+    let SignalDrainerSpec {
+        label,
+        conn,
+        subscribe_session,
+        subscribe_system,
+        local_sni_watcher,
+        snapshot,
+        pending,
+        wake_tx,
+        err_mask,
+    } = spec;
+    let _ = thread::Builder::new()
+        .name(format!("sigv-dbus-sig-{label}"))
+        .spawn(move || {
+            futures_lite::future::block_on(async move {
+                // Subscribe BEFORE attaching MessageStream so AddMatch MethodReturn replies
+                // never occupy the stream queue; after this point `conn` performs ZERO RPCs,
+                // completely eliminating zbus's 64-slot MessageStream <-> call_method deadlock.
+                if subscribe_session {
+                    subscribe_session_signals(&conn).await;
+                }
+                if subscribe_system {
+                    subscribe_system_signals(&conn).await;
+                }
+                let mut stream = MessageStream::from(&conn);
+                while let Some(res) = stream.next().await {
+                    if wake_tx.is_closed() {
+                        break;
+                    }
+                    match res {
+                        Ok(msg) => {
+                            let going_to_sleep = is_prepare_for_sleep_start(&msg);
+                            let resumed = is_prepare_for_sleep_resume(&msg);
+                            let mask = classify_signal_for_sni(
+                                local_sni_watcher.as_ref(),
+                                &snapshot,
+                                &msg,
+                            );
+                            if going_to_sleep || resumed || mask.any() {
+                                if let Ok(mut p) = pending.lock() {
+                                    p.mask.merge(mask);
+                                    p.going_to_sleep |= going_to_sleep;
+                                    p.resumed |= resumed;
+                                }
+                                let _ = wake_tx.try_send(());
+                            }
+                        }
+                        Err(err) => {
+                            eprintln!("[sigv-sys] {label} D-Bus signal stream error ({err})");
+                            if let Ok(mut p) = pending.lock() {
+                                p.mask.merge(err_mask);
+                            }
+                            let _ = wake_tx.try_send(());
+                        }
+                    }
+                }
+                eprintln!("[sigv-sys] {label} D-Bus signal stream closed");
+            });
+        });
+}
+
+async fn apply_pending_signals(
+    routes: &BusRoutes,
+    snapshot: &Arc<Mutex<SystemSnapshot>>,
+    cmd_tx: &async_channel::Sender<SysCommand>,
+    pending: &Arc<Mutex<PendingSignals>>,
+    on_change: &Arc<dyn Fn() + Send + Sync>,
+) {
+    let batch = match pending.lock() {
+        Ok(mut p) => std::mem::take(&mut *p),
+        Err(_) => return,
+    };
+    let mut mask = batch.mask;
+    if !batch.going_to_sleep && !batch.resumed && !mask.any() {
+        return;
+    }
+
+    let mut sleep_notified = false;
+    if batch.going_to_sleep && !batch.resumed {
+        let holding_delay = routes
+            .sleep_delay_fd
+            .lock()
+            .ok()
+            .is_some_and(|g| g.is_some());
+        if holding_delay {
+            if let Ok(mut guard) = snapshot.lock() {
+                guard.sleep_prepare_seq = guard.sleep_prepare_seq.wrapping_add(1);
+            }
+            sleep_notified = true;
+            // Hard safety cap so suspend can never hang even if lock ack fails.
+            schedule_delayed_cmd(cmd_tx, 1500, SysCommand::ReleaseSleepDelay);
+        }
+    }
+    if batch.resumed {
+        routes.mark_resumed();
+        if let Ok(mut guard) = snapshot.lock() {
+            guard.resume_seq = guard.resume_seq.wrapping_add(1);
+        }
+        mask = RefreshMask::ALL;
+        // Re-arm the `sleep` delay inhibitor FD for the next suspend cycle.
+        if routes.want_sleep_delay.lock().ok().is_some_and(|w| *w) {
+            acquire_sleep_delay_inhibit(routes).await;
+        }
+        // Bounded one-shot reconciles after suspend resume so ACPI EC / UPower /
+        // NetworkManager / BlueZ have time to finish waking without any idle polling.
+        schedule_delayed_cmd(cmd_tx, 1200, SysCommand::RefreshAll);
+        schedule_delayed_cmd(cmd_tx, 3500, SysCommand::RefreshAll);
+    }
+    let refreshed = if mask.any() {
+        refresh_masked(routes, snapshot, cmd_tx, mask).await
+    } else {
+        false
+    };
+    if sleep_notified || batch.resumed || refreshed {
+        on_change();
     }
 }
 
@@ -269,10 +502,16 @@ async fn run_bus_loop(
         preferred_player: Mutex::new(None),
         idle_inhibit_fd: Mutex::new(None),
         lid_inhibit_fd: Mutex::new(None),
+        sleep_delay_fd: Mutex::new(None),
+        want_sleep_delay: Mutex::new(false),
+        resume_grace_until: Mutex::new(None),
+        battery_retry_budget: Mutex::new(2),
+        last_media_pos_check: Mutex::new(None),
+        media_len_retry: Mutex::new(None),
     };
 
     // Initial one-shot hydration of all system services
-    let init_changed = refresh_masked(&routes, &snapshot, RefreshMask::ALL).await;
+    let init_changed = refresh_masked(&routes, &snapshot, &cmd_tx, RefreshMask::ALL).await;
     if let Ok(mut guard) = snapshot.lock() {
         guard.hydrated = true;
     }
@@ -280,32 +519,132 @@ async fn run_bus_loop(
         on_change();
     }
 
-    // Subscribe strictly to target signals on dedicated connection streams (NEVER self-replies!)
-    let mut sess_stream = MessageStream::from(&routes.private_session);
-    subscribe_session_signals(&routes.private_session).await;
+    // Open dedicated signal-only D-Bus connections separate from the RPC connections in `routes`.
+    // In zbus 5, MessageStream uses a 64-slot backpressured broadcast channel: sharing a
+    // Connection between MessageStream and call_method causes socket_reader to freeze once
+    // 64 signals queue (e.g. BLE RSSI / NM bursts), deadlocking every subsequent call_method!
+    let pending_signals = Arc::new(Mutex::new(PendingSignals::default()));
+    let (sig_wake_tx, sig_wake_rx) = async_channel::bounded::<()>(1);
 
-    let mut host_sess_stream = if let Some(hs) = &routes.host_session {
-        subscribe_session_signals(hs).await;
-        Some(MessageStream::from(hs))
-    } else {
-        None
+    let sess_err_mask = RefreshMask {
+        media: true,
+        tray: true,
+        ..RefreshMask::default()
     };
+    if let Ok(b) = zbus::connection::Builder::session()
+        && let Ok(conn) = b.method_timeout(DBUS_METHOD_TIMEOUT).build().await
+    {
+        spawn_signal_drainer(SignalDrainerSpec {
+            label: "session",
+            conn,
+            subscribe_session: true,
+            subscribe_system: routes.real_system.is_none(),
+            local_sni_watcher: routes.local_sni_watcher.clone(),
+            snapshot: Arc::clone(&snapshot),
+            pending: Arc::clone(&pending_signals),
+            wake_tx: sig_wake_tx.clone(),
+            err_mask: if routes.real_system.is_none() {
+                RefreshMask::ALL
+            } else {
+                sess_err_mask
+            },
+        });
+    }
 
-    let mut hw_stream = if let Some(sys) = &routes.real_system {
-        subscribe_system_signals(sys).await;
-        Some(MessageStream::from(sys))
-    } else {
-        None
-    };
+    if routes.host_session.is_some()
+        && let Some(addr) = routes.policy.host_session_bus.as_deref()
+        && let Ok(b) = zbus::connection::Builder::address(addr)
+        && let Ok(conn) = b.method_timeout(DBUS_METHOD_TIMEOUT).build().await
+    {
+        spawn_signal_drainer(SignalDrainerSpec {
+            label: "host-sess",
+            conn,
+            subscribe_session: true,
+            subscribe_system: false,
+            local_sni_watcher: routes.local_sni_watcher.clone(),
+            snapshot: Arc::clone(&snapshot),
+            pending: Arc::clone(&pending_signals),
+            wake_tx: sig_wake_tx.clone(),
+            err_mask: sess_err_mask,
+        });
+    }
+
+    if routes.real_system.is_some() {
+        match zbus::connection::Builder::system() {
+            Ok(b) => match b.method_timeout(DBUS_METHOD_TIMEOUT).build().await {
+                Ok(conn) => {
+                    spawn_signal_drainer(SignalDrainerSpec {
+                        label: "system",
+                        conn,
+                        subscribe_session: false,
+                        subscribe_system: true,
+                        local_sni_watcher: None,
+                        snapshot: Arc::clone(&snapshot),
+                        pending: Arc::clone(&pending_signals),
+                        wake_tx: sig_wake_tx.clone(),
+                        err_mask: RefreshMask::ALL,
+                    });
+                }
+                Err(err) => {
+                    eprintln!("[sigv-sys] system signal D-Bus connect failed: {err}");
+                }
+            },
+            Err(err) => {
+                eprintln!("[sigv-sys] system signal D-Bus builder failed: {err}");
+            }
+        }
+    }
+
+    let (tray_tx, tray_rx) = async_channel::bounded::<AsyncTrayResult>(16);
+    let tray_menu_req_seq = Arc::new(AtomicU64::new(0));
 
     loop {
-        // Prioritize user UI commands ahead of any queued D-Bus signal burst so toggle clicks
-        // are never starved by rapid NetworkManager/BlueZ/tray signal floods.
+        // Apply any finished off-thread dbusmenu fetches/activations first.
+        while let Ok(res) = tray_rx.try_recv() {
+            match res {
+                AsyncTrayResult::MenuFetched {
+                    req_seq,
+                    item_id,
+                    service,
+                    menu_path,
+                    entries,
+                } => {
+                    if req_seq == tray_menu_req_seq.load(Ordering::Acquire) {
+                        if let Ok(mut guard) = snapshot.lock() {
+                            let next_rev = guard
+                                .tray_menu
+                                .as_ref()
+                                .map_or(1, |m| m.revision.wrapping_add(1));
+                            guard.tray_menu = Some(TrayMenuSnapshot {
+                                item_id,
+                                service,
+                                menu_path,
+                                entries,
+                                revision: next_rev,
+                            });
+                        }
+                        on_change();
+                    }
+                }
+                AsyncTrayResult::RefreshTray => {
+                    let tray_mask = RefreshMask {
+                        tray: true,
+                        ..RefreshMask::default()
+                    };
+                    if refresh_masked(&routes, &snapshot, &cmd_tx, tray_mask).await {
+                        on_change();
+                    }
+                }
+            }
+        }
+
+        // Prioritize user UI commands ahead of coalesced D-Bus signal sweeps.
         while let Ok(cmd) = cmd_rx.try_recv() {
             let (direct_changed, mask) =
-                handle_command(&routes, &snapshot, &cmd_tx, cmd).await;
+                handle_command(&routes, &snapshot, &cmd_tx, &tray_tx, &tray_menu_req_seq, cmd)
+                    .await;
             let refreshed = if mask.any() {
-                refresh_masked(&routes, &snapshot, mask).await
+                refresh_masked(&routes, &snapshot, &cmd_tx, mask).await
             } else {
                 false
             };
@@ -314,9 +653,15 @@ async fn run_bus_loop(
             }
         }
 
+        // Drain any coalesced signal wakeups accumulated while handling commands.
+        if sig_wake_rx.try_recv().is_ok() {
+            apply_pending_signals(&routes, &snapshot, &cmd_tx, &pending_signals, &on_change).await;
+        }
+
         enum Wake {
             Cmd(SysCommand),
-            Signal(zbus::Message),
+            TrayAsync(AsyncTrayResult),
+            Signals,
             Closed,
         }
 
@@ -329,44 +674,64 @@ async fn run_bus_loop(
             },
             futures_lite::future::race(
                 async {
-                    match sess_stream.next().await {
-                        Some(Ok(msg)) => Wake::Signal(msg),
-                        Some(Err(_)) | None => Wake::Closed,
+                    match tray_rx.recv().await {
+                        Ok(r) => Wake::TrayAsync(r),
+                        Err(_) => futures_lite::future::pending::<Wake>().await,
                     }
                 },
-                futures_lite::future::race(
-                    async {
-                        if let Some(s) = &mut host_sess_stream {
-                            match s.next().await {
-                                Some(Ok(msg)) => Wake::Signal(msg),
-                                Some(Err(_)) | None => futures_lite::future::pending::<Wake>().await,
-                            }
-                        } else {
-                            futures_lite::future::pending::<Wake>().await
-                        }
-                    },
-                    async {
-                        if let Some(s) = &mut hw_stream {
-                            match s.next().await {
-                                Some(Ok(msg)) => Wake::Signal(msg),
-                                Some(Err(_)) | None => futures_lite::future::pending::<Wake>().await,
-                            }
-                        } else {
-                            futures_lite::future::pending::<Wake>().await
-                        }
-                    },
-                ),
+                async {
+                    match sig_wake_rx.recv().await {
+                        Ok(()) => Wake::Signals,
+                        Err(_) => futures_lite::future::pending::<Wake>().await,
+                    }
+                },
             ),
         )
         .await;
 
         match wake {
             Wake::Closed => break,
+            Wake::TrayAsync(res) => match res {
+                AsyncTrayResult::MenuFetched {
+                    req_seq,
+                    item_id,
+                    service,
+                    menu_path,
+                    entries,
+                } => {
+                    if req_seq == tray_menu_req_seq.load(Ordering::Acquire) {
+                        if let Ok(mut guard) = snapshot.lock() {
+                            let next_rev = guard
+                                .tray_menu
+                                .as_ref()
+                                .map_or(1, |m| m.revision.wrapping_add(1));
+                            guard.tray_menu = Some(TrayMenuSnapshot {
+                                item_id,
+                                service,
+                                menu_path,
+                                entries,
+                                revision: next_rev,
+                            });
+                        }
+                        on_change();
+                    }
+                }
+                AsyncTrayResult::RefreshTray => {
+                    let tray_mask = RefreshMask {
+                        tray: true,
+                        ..RefreshMask::default()
+                    };
+                    if refresh_masked(&routes, &snapshot, &cmd_tx, tray_mask).await {
+                        on_change();
+                    }
+                }
+            },
             Wake::Cmd(cmd) => {
                 let (direct_changed, mask) =
-                    handle_command(&routes, &snapshot, &cmd_tx, cmd).await;
+                    handle_command(&routes, &snapshot, &cmd_tx, &tray_tx, &tray_menu_req_seq, cmd)
+                        .await;
                 let refreshed = if mask.any() {
-                    refresh_masked(&routes, &snapshot, mask).await
+                    refresh_masked(&routes, &snapshot, &cmd_tx, mask).await
                 } else {
                     false
                 };
@@ -374,41 +739,75 @@ async fn run_bus_loop(
                     on_change();
                 }
             }
-            Wake::Signal(msg) => {
-                // CRITICAL: Ignore MethodReturn replies produced by our own queries to prevent
-                // self-wakeup storms, and only refresh the exact domain(s) matching the signal.
-                if let Some(store) = &routes.local_sni_watcher {
-                    maybe_prune_from_signal(store, &msg);
-                }
-                let mut mask = classify_signal_mask(&msg);
-                while let Some(Some(Ok(queued))) =
-                    futures_lite::future::poll_once(sess_stream.next()).await
-                {
-                    if let Some(store) = &routes.local_sni_watcher {
-                        maybe_prune_from_signal(store, &queued);
-                    }
-                    mask.merge(classify_signal_mask(&queued));
-                }
-                if let Some(s) = &mut host_sess_stream {
-                    while let Some(Some(Ok(queued))) =
-                        futures_lite::future::poll_once(s.next()).await
-                    {
-                        mask.merge(classify_signal_mask(&queued));
-                    }
-                }
-                if let Some(s) = &mut hw_stream {
-                    while let Some(Some(Ok(queued))) =
-                        futures_lite::future::poll_once(s.next()).await
-                    {
-                        mask.merge(classify_signal_mask(&queued));
-                    }
-                }
-                if mask.any() && refresh_masked(&routes, &snapshot, mask).await {
-                    on_change();
-                }
+            Wake::Signals => {
+                apply_pending_signals(&routes, &snapshot, &cmd_tx, &pending_signals, &on_change)
+                    .await;
             }
         }
     }
+}
+
+fn is_prepare_for_sleep_start(msg: &zbus::Message) -> bool {
+    msg.message_type() == zbus::message::Type::Signal
+        && msg.header().member().map(|m| m.as_str()) == Some("PrepareForSleep")
+        && msg.body().deserialize::<bool>().ok() == Some(true)
+}
+
+fn is_prepare_for_sleep_resume(msg: &zbus::Message) -> bool {
+    msg.message_type() == zbus::message::Type::Signal
+        && msg.header().member().map(|m| m.as_str()) == Some("PrepareForSleep")
+        && msg.body().deserialize::<bool>().ok() == Some(false)
+}
+
+async fn acquire_sleep_delay_inhibit(routes: &BusRoutes) {
+    if !routes.policy.is_live(LiveDomain::Power) || std::env::var_os("SIGV_ISOLATED").is_some() {
+        return;
+    }
+    let Some(sys_bus) = &routes.real_system else {
+        return;
+    };
+    let already = routes
+        .sleep_delay_fd
+        .lock()
+        .ok()
+        .is_some_and(|g| g.is_some());
+    if already {
+        return;
+    }
+    if let Ok(reply) = sys_bus
+        .call_method(
+            Some("org.freedesktop.login1"),
+            "/org/freedesktop/login1",
+            Some("org.freedesktop.login1.Manager"),
+            "Inhibit",
+            &(
+                "sleep",
+                "SIGV",
+                "Lock screen before system sleep",
+                "delay",
+            ),
+        )
+        .await
+        && let Ok(fd) = reply.body().deserialize::<OwnedFd>()
+        && let Ok(mut guard) = routes.sleep_delay_fd.lock()
+    {
+        *guard = Some(fd);
+    }
+}
+
+/// Filter noisy BlueZ BLE beacon `PropertiesChanged` signals (`RSSI`, `TxPower`,
+/// `ManufacturerData`, `ServiceData`, `Discovering`) so nearby BLE devices never wake the shell
+/// unless `Powered`, `Connected`, `Alias`, or `Name` actually changes.
+fn is_relevant_bluez_properties_changed(msg: &zbus::Message) -> bool {
+    let Ok((_iface, changed, invalidated)) = msg
+        .body()
+        .deserialize::<(String, HashMap<String, OwnedValue>, Vec<String>)>()
+    else {
+        return true;
+    };
+    const RELEVANT: [&str; 4] = ["Powered", "Connected", "Alias", "Name"];
+    changed.keys().any(|k| RELEVANT.contains(&k.as_str()))
+        || invalidated.iter().any(|k| RELEVANT.contains(&k.as_str()))
 }
 
 fn classify_signal_mask(msg: &zbus::Message) -> RefreshMask {
@@ -422,10 +821,20 @@ fn classify_signal_mask(msg: &zbus::Message) -> RefreshMask {
 
     match member {
         "Seeked" => mask.media = true,
-        // logind emits this immediately before suspend and again after resume.
-        // Re-read every system domain on resume so stale UPower/lid/network state
-        // cannot survive a suspend-resume cycle.
-        "PrepareForSleep" => mask = RefreshMask::ALL,
+        // logind emits `PrepareForSleep(true)` right before freezing and `PrepareForSleep(false)`
+        // after waking. Only refresh on resume (`false`) so we never run a serial D-Bus sweep
+        // across kernel freeze/thaw and mistaking a freeze timeout for an absent battery.
+        "PrepareForSleep" => {
+            if msg.body().deserialize::<bool>().ok() == Some(false) {
+                mask = RefreshMask::ALL;
+            }
+        }
+        "DeviceAdded" | "DeviceRemoved" => {
+            if path.starts_with("/org/freedesktop/UPower") {
+                mask.battery = true;
+                mask.lid = true;
+            }
+        }
         "StatusNotifierItemRegistered"
         | "StatusNotifierItemUnregistered"
         | "NewIcon"
@@ -440,15 +849,23 @@ fn classify_signal_mask(msg: &zbus::Message) -> RefreshMask {
         }
         "PropertiesChanged" => {
             if path.starts_with("/org/freedesktop/NetworkManager") {
-                mask.network = true;
+                // Ignore high-frequency AP signal strength beacon updates.
+                if !path.starts_with("/org/freedesktop/NetworkManager/AccessPoint/") {
+                    mask.network = true;
+                }
             } else if path.starts_with("/org/bluez") {
-                mask.bluetooth = true;
+                if is_relevant_bluez_properties_changed(msg) {
+                    mask.bluetooth = true;
+                }
             } else if path.starts_with("/org/freedesktop/UPower/PowerProfiles")
                 || path.starts_with("/net/hadess/PowerProfiles")
             {
                 mask.power_profile = true;
             } else if path.starts_with("/org/freedesktop/UPower") {
                 mask.battery = true;
+                mask.lid = true;
+            } else if path.starts_with("/org/freedesktop/login1") {
+                mask.lid = true;
             } else if path.starts_with("/org/mpris/MediaPlayer2") {
                 mask.media = true;
             } else if path.contains("StatusNotifier") || path.starts_with("/org/ayatana") {
@@ -459,12 +876,50 @@ fn classify_signal_mask(msg: &zbus::Message) -> RefreshMask {
             if let Ok((name, _, _)) = msg.body().deserialize::<(String, String, String)>() {
                 if name.starts_with("org.mpris.MediaPlayer2.") {
                     mask.media = true;
-                } else if name.contains("StatusNotifier") || name.starts_with(':') {
+                } else if name == "org.freedesktop.UPower" {
+                    mask.battery = true;
+                    mask.lid = true;
+                } else if name == "org.freedesktop.login1" {
+                    mask.lid = true;
+                } else if name == "org.freedesktop.NetworkManager" {
+                    mask.network = true;
+                } else if name == "org.bluez" {
+                    mask.bluetooth = true;
+                } else if name == "org.freedesktop.UPower.PowerProfiles"
+                    || name == "net.hadess.PowerProfiles"
+                {
+                    mask.power_profile = true;
+                } else if name.contains("StatusNotifier") {
                     mask.tray = true;
                 }
             }
         }
         _ => {}
+    }
+    mask
+}
+
+fn classify_signal_for_sni(
+    local_sni_watcher: Option<&Arc<Mutex<Vec<String>>>>,
+    snapshot: &Arc<Mutex<SystemSnapshot>>,
+    msg: &zbus::Message,
+) -> RefreshMask {
+    let mut mask = classify_signal_mask(msg);
+    if msg.message_type() == zbus::message::Type::Signal
+        && msg.header().member().map(|m| m.as_str()) == Some("NameOwnerChanged")
+        && let Ok((name, _old_owner, new_owner)) =
+            msg.body().deserialize::<(String, String, String)>()
+        && new_owner.is_empty()
+    {
+        let pruned_local = local_sni_watcher
+            .is_some_and(|store| prune_vanished_sni_owner(store, &name));
+        let tracked_tray = snapshot
+            .lock()
+            .ok()
+            .is_some_and(|g| g.tray_items.iter().any(|it| it.service == name));
+        if pruned_local || tracked_tray {
+            mask.tray = true;
+        }
     }
     mask
 }
@@ -492,6 +947,16 @@ async fn subscribe_system_signals(conn: &Connection) {
             "PropertiesChanged",
         ),
         (
+            "org.freedesktop.UPower",
+            "org.freedesktop.UPower",
+            "DeviceAdded",
+        ),
+        (
+            "org.freedesktop.UPower",
+            "org.freedesktop.UPower",
+            "DeviceRemoved",
+        ),
+        (
             "org.freedesktop.UPower.PowerProfiles",
             "org.freedesktop.DBus.Properties",
             "PropertiesChanged",
@@ -506,8 +971,62 @@ async fn subscribe_system_signals(conn: &Connection) {
             "org.freedesktop.login1.Manager",
             "PrepareForSleep",
         ),
+        (
+            "org.freedesktop.login1",
+            "org.freedesktop.DBus.Properties",
+            "PropertiesChanged",
+        ),
     ] {
-        let _ = add_sender_signal_match(conn, sender, iface, member).await;
+        if let Err(err) = add_sender_signal_match(conn, sender, iface, member).await {
+            eprintln!("[sigv-sys] system match ({sender}/{iface}.{member}) failed: {err}");
+        }
+    }
+    // Redundant arg0-scoped PropertiesChanged rules guarantee delivery across service restarts
+    // and dbus-broker sender resolution edge cases without letting unrelated system chatter in.
+    for arg0 in [
+        "org.freedesktop.NetworkManager",
+        "org.freedesktop.NetworkManager.Device",
+        "org.freedesktop.NetworkManager.Device.Wireless",
+        "org.freedesktop.NetworkManager.Connection.Active",
+        "org.bluez.Adapter1",
+        "org.bluez.Device1",
+        "org.freedesktop.UPower",
+        "org.freedesktop.UPower.Device",
+        "org.freedesktop.login1.Manager",
+        "org.freedesktop.UPower.PowerProfiles",
+        "net.hadess.PowerProfiles",
+    ] {
+        if let Err(err) = add_arg0_signal_match(
+            conn,
+            "org.freedesktop.DBus.Properties",
+            "PropertiesChanged",
+            arg0,
+        )
+        .await
+        {
+            eprintln!("[sigv-sys] system arg0 match ({arg0}) failed: {err}");
+        }
+    }
+    // Scope NameOwnerChanged strictly to the 6 system daemons we track so short-lived CLI
+    // connections (`nmcli`, `bluetoothctl`, `busctl`) cannot flood the 64-slot MessageStream.
+    for service in [
+        "org.freedesktop.NetworkManager",
+        "org.bluez",
+        "org.freedesktop.UPower",
+        "org.freedesktop.login1",
+        "org.freedesktop.UPower.PowerProfiles",
+        "net.hadess.PowerProfiles",
+    ] {
+        if let Err(err) = add_arg0_signal_match(
+            conn,
+            "org.freedesktop.DBus",
+            "NameOwnerChanged",
+            service,
+        )
+        .await
+        {
+            eprintln!("[sigv-sys] system NameOwnerChanged match ({service}) failed: {err}");
+        }
     }
 }
 
@@ -530,19 +1049,31 @@ async fn add_sender_signal_match(
     Ok(())
 }
 
-fn maybe_prune_from_signal(store: &Arc<Mutex<Vec<String>>>, msg: &zbus::Message) {
-    if msg.message_type() == zbus::message::Type::Signal
-        && msg.header().member().map(|m| m.as_str()) == Some("NameOwnerChanged")
-        && let Ok((name, _old_owner, new_owner)) =
-            msg.body().deserialize::<(String, String, String)>()
-        && new_owner.is_empty()
-    {
-        let _ = prune_vanished_sni_owner(store, &name);
-    }
-}
-
 async fn subscribe_session_signals(conn: &Connection) {
-    let _ = add_signal_match(conn, "org.freedesktop.DBus.Properties", "PropertiesChanged").await;
+    // Match MPRIS2 & SNI `PropertiesChanged` narrowly so unrelated desktop/portal/GTK
+    // session traffic cannot flood `sess_stream` and drop media playback transitions.
+    let _ = add_path_signal_match(
+        conn,
+        "/org/mpris/MediaPlayer2",
+        "org.freedesktop.DBus.Properties",
+        "PropertiesChanged",
+    )
+    .await;
+    for arg0 in [
+        "org.mpris.MediaPlayer2.Player",
+        "org.mpris.MediaPlayer2",
+        "org.kde.StatusNotifierItem",
+        "org.freedesktop.StatusNotifierItem",
+        "org.ayatana.StatusNotifierItem",
+    ] {
+        let _ = add_arg0_signal_match(
+            conn,
+            "org.freedesktop.DBus.Properties",
+            "PropertiesChanged",
+            arg0,
+        )
+        .await;
+    }
     let _ = add_signal_match(conn, "org.mpris.MediaPlayer2.Player", "Seeked").await;
     let _ = add_signal_match(
         conn,
@@ -556,7 +1087,7 @@ async fn subscribe_session_signals(conn: &Connection) {
         "StatusNotifierItemUnregistered",
     )
     .await;
-    for member in ["NewIcon", "NewAttentionIcon", "NewTitle", "NewStatus"] {
+    for member in ["NewIcon", "NewAttentionIcon", "NewTitle", "NewStatus", "NewToolTip"] {
         let _ = add_signal_match(conn, "org.kde.StatusNotifierItem", member).await;
     }
     let _ = add_signal_match(conn, "org.freedesktop.DBus", "NameOwnerChanged").await;
@@ -568,6 +1099,42 @@ async fn add_signal_match(conn: &Connection, iface: &str, member: &str) -> zbus:
         .msg_type(zbus::message::Type::Signal)
         .interface(iface_name)?
         .member(member)?
+        .build();
+    let proxy = zbus::fdo::DBusProxy::new(conn).await?;
+    proxy.add_match_rule(rule).await?;
+    Ok(())
+}
+
+async fn add_path_signal_match(
+    conn: &Connection,
+    path: &str,
+    iface: &str,
+    member: &str,
+) -> zbus::Result<()> {
+    let iface_name = InterfaceName::try_from(iface)?;
+    let rule = MatchRule::builder()
+        .msg_type(zbus::message::Type::Signal)
+        .path(path)?
+        .interface(iface_name)?
+        .member(member)?
+        .build();
+    let proxy = zbus::fdo::DBusProxy::new(conn).await?;
+    proxy.add_match_rule(rule).await?;
+    Ok(())
+}
+
+async fn add_arg0_signal_match(
+    conn: &Connection,
+    iface: &str,
+    member: &str,
+    arg0: &str,
+) -> zbus::Result<()> {
+    let iface_name = InterfaceName::try_from(iface)?;
+    let rule = MatchRule::builder()
+        .msg_type(zbus::message::Type::Signal)
+        .interface(iface_name)?
+        .member(member)?
+        .arg(0, arg0)?
         .build();
     let proxy = zbus::fdo::DBusProxy::new(conn).await?;
     proxy.add_match_rule(rule).await?;
@@ -624,10 +1191,23 @@ async fn find_bluez_adapter_path(bt_bus: &Connection) -> String {
     "/org/bluez/hci0".into()
 }
 
+enum AsyncTrayResult {
+    MenuFetched {
+        req_seq: u64,
+        item_id: String,
+        service: String,
+        menu_path: String,
+        entries: Vec<TrayMenuEntry>,
+    },
+    RefreshTray,
+}
+
 async fn handle_command(
     routes: &BusRoutes,
     snapshot: &Arc<Mutex<SystemSnapshot>>,
     cmd_tx: &async_channel::Sender<SysCommand>,
+    tray_tx: &async_channel::Sender<AsyncTrayResult>,
+    tray_menu_req_seq: &Arc<AtomicU64>,
     cmd: SysCommand,
 ) -> (bool, RefreshMask) {
     let mut mask = RefreshMask::default();
@@ -660,6 +1240,11 @@ async fn handle_command(
                         &(),
                     )
                     .await;
+                // Browsers (Zen/Firefox/Chromium) process MPRIS transport commands asynchronously
+                // across parent<->content IPC; schedule bounded one-shot reconciles so we never
+                // stay stuck on the pre-action PlaybackStatus read at t=0ms.
+                schedule_delayed_cmd(cmd_tx, 250, SysCommand::RefreshMedia);
+                schedule_delayed_cmd(cmd_tx, 850, SysCommand::RefreshMedia);
             }
             mask.media = true;
         }
@@ -699,7 +1284,11 @@ async fn handle_command(
                         .is_ok();
                 }
                 if !sought {
-                    let delta = clamped - cur_pos;
+                    let live_pos = get_mpris_position_us(media_bus, &dest)
+                        .await
+                        .map(|p| p as i64)
+                        .unwrap_or(cur_pos);
+                    let delta = clamped - live_pos;
                     let _ = media_bus
                         .call_method(
                             Some(dest.as_str()),
@@ -710,6 +1299,8 @@ async fn handle_command(
                         )
                         .await;
                 }
+                schedule_delayed_cmd(cmd_tx, 250, SysCommand::RefreshMedia);
+                schedule_delayed_cmd(cmd_tx, 850, SysCommand::RefreshMedia);
             }
             mask.media = true;
         }
@@ -734,6 +1325,7 @@ async fn handle_command(
                         ),
                     )
                     .await;
+                schedule_delayed_cmd(cmd_tx, 250, SysCommand::RefreshMedia);
             }
             mask.media = true;
         }
@@ -758,6 +1350,7 @@ async fn handle_command(
                         ),
                     )
                     .await;
+                schedule_delayed_cmd(cmd_tx, 250, SysCommand::RefreshMedia);
             }
             mask.media = true;
         }
@@ -785,7 +1378,14 @@ async fn handle_command(
             if let Err(err) = res {
                 eprintln!("[sigv-sys] SetWifiEnabled({enabled}) D-Bus error: {err}");
                 if routes.policy.is_live(LiveDomain::Net) {
-                    let _ = crate::settings_sys::set_wifi_radio(enabled);
+                    // Never block `run_bus_loop` on a 10s+ `nmcli` subprocess fallback.
+                    let tx = cmd_tx.clone();
+                    let _ = thread::Builder::new()
+                        .name("sigv-wifi-fallback".into())
+                        .spawn(move || {
+                            let _ = crate::settings_sys::set_wifi_radio(enabled);
+                            let _ = tx.try_send(SysCommand::RefreshNetwork);
+                        });
                 }
             }
             // Optimistically apply the toggle immediately so the Control Center UI flips
@@ -829,7 +1429,14 @@ async fn handle_command(
             if let Err(err) = res {
                 eprintln!("[sigv-sys] SetBluetoothPowered({powered}) D-Bus error: {err}");
                 if routes.policy.is_live(LiveDomain::Bt) {
-                    let _ = crate::settings_sys::set_bt_powered(powered);
+                    // Never block `run_bus_loop` on a 12s `bluetoothctl` subprocess fallback.
+                    let tx = cmd_tx.clone();
+                    let _ = thread::Builder::new()
+                        .name("sigv-bt-fallback".into())
+                        .spawn(move || {
+                            let _ = crate::settings_sys::set_bt_powered(powered);
+                            let _ = tx.try_send(SysCommand::RefreshBluetooth);
+                        });
                 }
             }
             if let Ok(mut guard) = snapshot.lock() {
@@ -921,9 +1528,7 @@ async fn handle_command(
                     }
                 }
                 if !set_ok {
-                    let _ = std::process::Command::new("powerprofilesctl")
-                        .args(["set", profile.as_dbus_str()])
-                        .status();
+                    let _ = crate::settings_sys::set_power_profile_sys(profile.as_dbus_str());
                 }
             }
             if let Ok(mut guard) = snapshot.lock()
@@ -991,8 +1596,8 @@ async fn handle_command(
                 eprintln!("[sigv-sys] blocked SystemSuspend in isolated session");
                 return (false, mask);
             }
-            if let Some(sys_bus) = &routes.real_system {
-                let _ = sys_bus
+            if let Some(sys_bus) = &routes.real_system
+                && let Err(err) = sys_bus
                     .call_method(
                         Some("org.freedesktop.login1"),
                         "/org/freedesktop/login1",
@@ -1000,7 +1605,9 @@ async fn handle_command(
                         "Suspend",
                         &(false,),
                     )
-                    .await;
+                    .await
+            {
+                eprintln!("[sigv-sys] login1 Suspend(false) failed: {err}");
             }
         }
         SysCommand::SetInhibitLock(enabled) => {
@@ -1079,6 +1686,23 @@ async fn handle_command(
                 }
             }
         }
+        SysCommand::SetSleepDelayInhibit(enabled) => {
+            if let Ok(mut w) = routes.want_sleep_delay.lock() {
+                *w = enabled;
+            }
+            if !enabled {
+                if let Ok(mut guard) = routes.sleep_delay_fd.lock() {
+                    *guard = None;
+                }
+            } else {
+                acquire_sleep_delay_inhibit(routes).await;
+            }
+        }
+        SysCommand::ReleaseSleepDelay => {
+            if let Ok(mut guard) = routes.sleep_delay_fd.lock() {
+                *guard = None;
+            }
+        }
         SysCommand::TrayActivate {
             service,
             object_path,
@@ -1118,45 +1742,106 @@ async fn handle_command(
             service,
             menu_path,
         } => {
-            let entries = if menu_path.is_empty() {
-                Vec::new()
-            } else {
-                fetch_dbus_menu(routes.session_for(LiveDomain::Tray), &service, &menu_path).await
-            };
-            if let Ok(mut guard) = snapshot.lock() {
-                let next_rev = guard
-                    .tray_menu
-                    .as_ref()
-                    .map_or(1, |m| m.revision.wrapping_add(1));
-                guard.tray_menu = Some(TrayMenuSnapshot {
-                    item_id,
-                    service,
-                    menu_path,
-                    entries,
-                    revision: next_rev,
-                });
+            let req_seq = tray_menu_req_seq.fetch_add(1, Ordering::AcqRel) + 1;
+            if menu_path.is_empty() {
+                if let Ok(mut guard) = snapshot.lock() {
+                    let next_rev = guard
+                        .tray_menu
+                        .as_ref()
+                        .map_or(1, |m| m.revision.wrapping_add(1));
+                    guard.tray_menu = Some(TrayMenuSnapshot {
+                        item_id,
+                        service,
+                        menu_path,
+                        entries: Vec::new(),
+                        revision: next_rev,
+                    });
+                }
+                return (true, mask);
             }
-            return (true, mask);
+            // Offload dbusmenu IPC off the serial bus loop so a slow or wedged third-party tray
+            // app can never delay battery, lid, sleep-inhibit, or media signals.
+            let conn = routes.session_for(LiveDomain::Tray).clone();
+            let tx = tray_tx.clone();
+            let _ = thread::Builder::new()
+                .name("sigv-dbusmenu-fetch".into())
+                .spawn(move || {
+                    let entries =
+                        futures_lite::future::block_on(fetch_dbus_menu(&conn, &service, &menu_path));
+                    let _ = tx.try_send(AsyncTrayResult::MenuFetched {
+                        req_seq,
+                        item_id,
+                        service,
+                        menu_path,
+                        entries,
+                    });
+                });
+            return (false, mask);
         }
         SysCommand::TrayMenuEvent {
             service,
             menu_path,
             menu_item_id,
         } => {
-            trigger_dbus_menu_item(
-                routes.session_for(LiveDomain::Tray),
-                &service,
-                &menu_path,
-                menu_item_id,
-            )
-            .await;
-            mask.tray = true;
+            let conn = routes.session_for(LiveDomain::Tray).clone();
+            let tx = tray_tx.clone();
+            let _ = thread::Builder::new()
+                .name("sigv-dbusmenu-event".into())
+                .spawn(move || {
+                    futures_lite::future::block_on(trigger_dbus_menu_item(
+                        &conn,
+                        &service,
+                        &menu_path,
+                        menu_item_id,
+                    ));
+                    let _ = tx.try_send(AsyncTrayResult::RefreshTray);
+                });
         }
         SysCommand::RefreshNetwork => {
             mask.network = true;
         }
         SysCommand::RefreshBluetooth => {
             mask.bluetooth = true;
+        }
+        SysCommand::RefreshBattery => {
+            mask.battery = true;
+            mask.lid = true;
+        }
+        SysCommand::RefreshHardware => {
+            mask.network = true;
+            mask.bluetooth = true;
+            mask.battery = true;
+            mask.lid = true;
+            mask.power_profile = true;
+        }
+        SysCommand::RefreshMedia => {
+            mask.media = true;
+        }
+        SysCommand::ProbeMediaLiveness => {
+            let preferred = routes
+                .preferred_player
+                .lock()
+                .ok()
+                .and_then(|g| g.clone());
+            let prev_media = snapshot.lock().ok().map(|g| g.media.clone());
+            let mut media = read_mpris(
+                routes,
+                routes.session_for(LiveDomain::Media),
+                preferred.as_deref(),
+                prev_media.as_ref(),
+            )
+            .await
+            .unwrap_or_else(|| prev_media.unwrap_or_default());
+            media.audio_active = if media.is_actively_playing() {
+                crate::audio::has_active_audio_playback()
+            } else {
+                Some(false)
+            };
+            if let Ok(mut guard) = snapshot.lock() {
+                media.probe_seq = guard.media.probe_seq.wrapping_add(1);
+                guard.media = media;
+            }
+            return (true, mask);
         }
         SysCommand::RefreshAll => {
             mask = RefreshMask::ALL;
@@ -1168,6 +1853,7 @@ async fn handle_command(
 async fn refresh_masked(
     routes: &BusRoutes,
     snapshot: &Arc<Mutex<SystemSnapshot>>,
+    cmd_tx: &async_channel::Sender<SysCommand>,
     mask: RefreshMask,
 ) -> bool {
     let media = if mask.media {
@@ -1178,6 +1864,7 @@ async fn refresh_masked(
             .and_then(|g| g.clone());
         let prev_media = snapshot.lock().ok().map(|g| g.media.clone());
         read_mpris(
+            routes,
             routes.session_for(LiveDomain::Media),
             preferred.as_deref(),
             prev_media.as_ref(),
@@ -1195,17 +1882,18 @@ async fn refresh_masked(
     } else {
         None
     };
-    let battery = if mask.battery {
-        // A missing DisplayDevice (desktop / battery-less VM) must clear the previous
-        // percentage, never keep a stale or fabricated value.
-        Some(
-            read_upower(
-                routes.hw_for(LiveDomain::Battery),
-                routes.policy.is_live(LiveDomain::Power),
-            )
-            .await
-                .unwrap_or_else(crate::BatterySnapshot::absent),
+    let lid_read = if mask.lid || mask.battery {
+        read_lid_closed(
+            routes.hw_for(LiveDomain::Power),
+            routes.policy.is_live(LiveDomain::Power),
+            routes.real_system.is_some(),
         )
+        .await
+    } else {
+        None
+    };
+    let battery_read = if mask.battery {
+        Some(read_upower_battery(routes.hw_for(LiveDomain::Battery)).await)
     } else {
         None
     };
@@ -1229,16 +1917,33 @@ async fn refresh_masked(
         None
     };
 
-    if let Ok(mut guard) = snapshot.lock() {
+    let mut schedule_bat_retry = false;
+    let mut schedule_media_len_retry = false;
+    let changed = if let Ok(mut guard) = snapshot.lock() {
         let mut next = guard.clone();
         if let Some(m) = media {
+            schedule_media_len_retry =
+                routes.take_media_len_retry(&m.player, &m.title, m.length_us, m.status);
             next.media = m;
         }
         if let Some(t) = tray {
             next.tray_items = t;
         }
-        if let Some(b) = battery {
-            next.battery = b;
+        if let Some(bat_res) = battery_read {
+            let (reconciled, want_retry) = reconcile_battery_snapshot(
+                &guard.battery,
+                bat_res,
+                lid_read,
+                routes.in_resume_grace(),
+            );
+            next.battery = reconciled;
+            if want_retry {
+                schedule_bat_retry = routes.take_battery_retry();
+            } else if next.battery.present {
+                routes.reset_battery_retry();
+            }
+        } else if let Some(closed) = lid_read {
+            next.battery.lid_closed = closed;
         }
         if let Some(n) = network {
             next.network = n;
@@ -1251,10 +1956,21 @@ async fn refresh_masked(
         }
         if next != *guard {
             *guard = next;
-            return true;
+            true
+        } else {
+            false
         }
+    } else {
+        false
+    };
+
+    if schedule_bat_retry {
+        schedule_delayed_cmd(cmd_tx, 1500, SysCommand::RefreshBattery);
     }
-    false
+    if schedule_media_len_retry {
+        schedule_delayed_cmd(cmd_tx, 1200, SysCommand::RefreshMedia);
+    }
+    changed
 }
 
 async fn get_prop(
@@ -1315,13 +2031,104 @@ async fn find_mpris_player(session: &Connection) -> Option<String> {
     list_mpris_bus_names(session).await?.into_iter().next()
 }
 
+fn owned_value_to_u64_us(v: &OwnedValue) -> Option<u64> {
+    if let Ok(c) = v.try_clone()
+        && let Ok(x) = i64::try_from(c)
+    {
+        return Some(x.max(0) as u64);
+    }
+    if let Ok(c) = v.try_clone()
+        && let Ok(x) = u64::try_from(c)
+    {
+        return Some(x);
+    }
+    if let Ok(c) = v.try_clone()
+        && let Ok(x) = i32::try_from(c)
+    {
+        return Some(x.max(0) as u64);
+    }
+    if let Ok(c) = v.try_clone()
+        && let Ok(x) = u32::try_from(c)
+    {
+        return Some(u64::from(x));
+    }
+    if let Ok(c) = v.try_clone()
+        && let Ok(x) = f64::try_from(c)
+        && x.is_finite()
+        && x >= 0.0
+    {
+        return Some(x.round() as u64);
+    }
+    None
+}
+
+fn preserve_known_track_length(snap: &mut MediaSnapshot, prev: Option<&MediaSnapshot>) {
+    if snap.length_us > 0 || snap.title.is_empty() {
+        return;
+    }
+    let Some(p) = prev else {
+        return;
+    };
+    if p.length_us == 0
+        || p.player != snap.player
+        || p.title != snap.title
+        || p.artist != snap.artist
+    {
+        return;
+    }
+    if let (Some(prev_tid), Some(cur_tid)) = (p.track_id.as_deref(), snap.track_id.as_deref())
+        && prev_tid != cur_tid
+    {
+        return;
+    }
+    snap.length_us = p.length_us;
+}
+
+async fn get_mpris_position_us(session: &Connection, dest: &str) -> Option<u64> {
+    let v = get_prop(
+        session,
+        dest,
+        "/org/mpris/MediaPlayer2",
+        "org.mpris.MediaPlayer2.Player",
+        "Position",
+    )
+    .await?;
+    owned_value_to_u64_us(&v)
+}
+
+fn detect_frozen_media_position(
+    slot: &mut Option<(String, String, u64, Instant)>,
+    player: &str,
+    title: &str,
+    status: PlaybackStatus,
+    rate_stalled: bool,
+    position_us: u64,
+    now: Instant,
+) -> bool {
+    if status != PlaybackStatus::Playing || rate_stalled || position_us == 0 {
+        *slot = None;
+        return false;
+    }
+    if let Some((prev_player, prev_title, prev_pos, since)) = slot.as_ref()
+        && prev_player == player
+        && prev_title == title
+        && *prev_pos == position_us
+    {
+        return now.saturating_duration_since(*since) >= Duration::from_millis(1500);
+    }
+    *slot = Some((player.to_string(), title.to_string(), position_us, now));
+    false
+}
+
 async fn read_mpris(
+    routes: &BusRoutes,
     session: &Connection,
     preferred_player: Option<&str>,
     prev: Option<&MediaSnapshot>,
 ) -> Option<MediaSnapshot> {
     let bus_names = list_mpris_bus_names(session).await?;
     if bus_names.is_empty() {
+        routes.observe_media_position("", "", PlaybackStatus::Stopped, false, 0, Instant::now());
         return Some(MediaSnapshot::default());
     }
 
@@ -1359,11 +2166,7 @@ async fn read_mpris(
         .clone();
 
     let player = active_info.bus_name.clone();
-    let position_us = get_prop(session, &player, path, iface, "Position")
-        .await
-        .and_then(|v| i64::try_from(v).ok())
-        .unwrap_or(0)
-        .max(0) as u64;
+    let position_us = get_mpris_position_us(session, &player).await.unwrap_or(0);
     let shuffle = get_prop(session, &player, path, iface, "Shuffle")
         .await
         .and_then(|v| bool::try_from(v).ok())
@@ -1381,6 +2184,15 @@ async fn read_mpris(
         .await
         .and_then(|v| bool::try_from(v).ok())
         .unwrap_or(true);
+    let rate_val = get_prop(session, &player, path, iface, "Rate")
+        .await
+        .and_then(|v| f64::try_from(v).ok());
+    let rate_stalled = rate_val.is_some_and(|r| !r.is_finite() || r <= 0.01);
+    let rate_milli = match rate_val {
+        Some(r) if r.is_finite() && r > 0.01 => (r.clamp(0.1, 8.0) * 1000.0).round() as u32,
+        Some(_) => 0,
+        None => 1000,
+    };
 
     let mut snap = MediaSnapshot {
         player: player.clone(),
@@ -1390,6 +2202,15 @@ async fn read_mpris(
         shuffle,
         loop_status,
         can_seek,
+        rate_stalled,
+        rate_milli,
+        position_frozen: false,
+        audio_active: if active_info.status == PlaybackStatus::Playing && !rate_stalled {
+            prev.and_then(|p| p.audio_active)
+        } else {
+            None
+        },
+        probe_seq: prev.map_or(0, |p| p.probe_seq),
         players,
         ..Default::default()
     };
@@ -1425,12 +2246,7 @@ async fn read_mpris(
             snap.track_url = Some(s);
         }
         if let Some(v) = map.get("mpris:length") {
-            let len = i64::try_from(v.try_clone().ok()?)
-                .ok()
-                .map(|x| x.max(0) as u64)
-                .or_else(|| u64::try_from(v.try_clone().ok()?).ok())
-                .unwrap_or(0);
-            snap.length_us = len;
+            snap.length_us = owned_value_to_u64_us(v).unwrap_or(0);
         }
         if let Some(v) = map.get("mpris:trackid")
             && let Ok(cloned) = v.try_clone()
@@ -1443,13 +2259,30 @@ async fn read_mpris(
         }
     }
 
+    // Browsers (notably YouTube under Firefox/Zen) can transiently omit `mpris:length`
+    // while seeking or re-buffering the exact same video; keep the known duration instead
+    // of collapsing the seekbar back to `00:00`.
+    preserve_known_track_length(&mut snap, prev);
+
+    snap.position_frozen = routes.observe_media_position(
+        &snap.player,
+        &snap.title,
+        snap.status,
+        snap.rate_stalled,
+        snap.position_us,
+        Instant::now(),
+    );
+
     // Only bump `position_seq` when playback state/position/track actually updated (Zero-Idle diff).
     snap.position_seq = match prev {
         Some(p)
             if p.player == snap.player
                 && p.title == snap.title
                 && p.status == snap.status
-                && p.position_us == snap.position_us =>
+                && p.position_us == snap.position_us
+                && p.length_us == snap.length_us
+                && p.rate_stalled == snap.rate_stalled
+                && p.position_frozen == snap.position_frozen =>
         {
             p.position_seq
         }
@@ -1460,28 +2293,167 @@ async fn read_mpris(
     Some(snap)
 }
 
-async fn read_upower(hw_bus: &Connection, read_lid: bool) -> Option<crate::BatterySnapshot> {
+#[derive(Debug, Clone, PartialEq)]
+struct BatteryFields {
+    percentage: f64,
+    charging: bool,
+    time_to_empty_secs: i64,
+    on_battery: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum UpowerBatteryRead {
+    Present(BatteryFields),
+    Absent { on_battery: Option<bool> },
+    TransientError,
+}
+
+fn is_dbus_missing_object_error(err: &zbus::Error) -> bool {
+    if let zbus::Error::MethodError(name, _, _) = err {
+        let s = name.as_str();
+        matches!(
+            s,
+            "org.freedesktop.DBus.Error.UnknownObject"
+                | "org.freedesktop.DBus.Error.UnknownInterface"
+                | "org.freedesktop.DBus.Error.UnknownProperty"
+        )
+    } else {
+        false
+    }
+}
+
+fn parse_acpi_lid_state(raw: &str) -> Option<bool> {
+    let val = raw
+        .lines()
+        .find_map(|l| l.split_once(':').map(|(_, v)| v.trim()))
+        .unwrap_or_else(|| raw.trim());
+    if val.eq_ignore_ascii_case("closed") {
+        Some(true)
+    } else if val.eq_ignore_ascii_case("open") {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+fn read_acpi_lid_closed() -> Option<bool> {
+    let entries = std::fs::read_dir("/proc/acpi/button/lid").ok()?;
+    for entry in entries.flatten() {
+        let state_path = entry.path().join("state");
+        if let Ok(raw) = std::fs::read_to_string(state_path)
+            && let Some(closed) = parse_acpi_lid_state(&raw)
+        {
+            return Some(closed);
+        }
+    }
+    None
+}
+
+/// Read laptop lid switch state independently of UPower `DisplayDevice`.
+/// Prefers kernel ACPI `/proc/acpi/button/lid/*/state` on live hosts (zero lag between UPower
+/// and logind evdev updates), then falls back to `login1.LidClosed` and `UPower.LidIsClosed`.
+/// Returns `None` on transient D-Bus error so callers preserve the previous state.
+async fn read_lid_closed(
+    hw_bus: &Connection,
+    read_lid: bool,
+    live_host_acpi: bool,
+) -> Option<bool> {
+    if !read_lid {
+        // `battery` is a read-only passthrough; never let host lid events drive sleep policy.
+        return Some(false);
+    }
+    if live_host_acpi
+        && std::env::var_os("SIGV_ISOLATED").is_none()
+        && let Some(closed) = read_acpi_lid_closed()
+    {
+        return Some(closed);
+    }
+    let login1 = get_prop(
+        hw_bus,
+        "org.freedesktop.login1",
+        "/org/freedesktop/login1",
+        "org.freedesktop.login1.Manager",
+        "LidClosed",
+    )
+    .await
+    .and_then(|v| bool::try_from(v).ok());
+    let upower = get_prop(
+        hw_bus,
+        "org.freedesktop.UPower",
+        "/org/freedesktop/UPower",
+        "org.freedesktop.UPower",
+        "LidIsClosed",
+    )
+    .await
+    .and_then(|v| bool::try_from(v).ok());
+    match (login1, upower) {
+        (Some(a), Some(b)) => Some(a || b),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
+}
+
+async fn read_upower_battery(hw_bus: &Connection) -> UpowerBatteryRead {
     let dest = "org.freedesktop.UPower";
     let path = "/org/freedesktop/UPower/devices/DisplayDevice";
     let iface = "org.freedesktop.UPower.Device";
 
-    let pct = get_prop(hw_bus, dest, path, iface, "Percentage")
+    let props_map: Option<HashMap<String, OwnedValue>> = match hw_bus
+        .call_method(
+            Some(dest),
+            path,
+            Some("org.freedesktop.DBus.Properties"),
+            "GetAll",
+            &(iface,),
+        )
         .await
-        .and_then(|v| f64::try_from(v).ok())?;
-    let present = get_prop(hw_bus, dest, path, iface, "IsPresent")
-        .await
-        .and_then(|v| bool::try_from(v).ok())
-        .unwrap_or(true);
-    let state = get_prop(hw_bus, dest, path, iface, "State")
-        .await
-        .and_then(|v| u32::try_from(v).ok())
-        .unwrap_or(2);
-    let tte = get_prop(hw_bus, dest, path, iface, "TimeToEmpty")
-        .await
-        .and_then(|v| i64::try_from(v).ok())
-        .unwrap_or(0);
-    let charging = matches!(state, 1 | 4);
-    let on_battery = get_prop(
+    {
+        Ok(reply) => reply
+            .body()
+            .deserialize::<HashMap<String, OwnedValue>>()
+            .ok(),
+        Err(err) if is_dbus_missing_object_error(&err) => {
+            let on_battery = get_prop(
+                hw_bus,
+                dest,
+                "/org/freedesktop/UPower",
+                "org.freedesktop.UPower",
+                "OnBattery",
+            )
+            .await
+            .and_then(|v| bool::try_from(v).ok());
+            return UpowerBatteryRead::Absent { on_battery };
+        }
+        Err(_) => return UpowerBatteryRead::TransientError,
+    };
+
+    let Some(map) = props_map else {
+        return UpowerBatteryRead::TransientError;
+    };
+
+    let get_f64 = |k: &str| {
+        map.get(k)
+            .and_then(|v| v.try_clone().ok())
+            .and_then(|v| f64::try_from(v).ok())
+    };
+    let get_bool = |k: &str| {
+        map.get(k)
+            .and_then(|v| v.try_clone().ok())
+            .and_then(|v| bool::try_from(v).ok())
+    };
+    let get_u32 = |k: &str| {
+        map.get(k)
+            .and_then(|v| v.try_clone().ok())
+            .and_then(|v| u32::try_from(v).ok())
+    };
+    let get_i64 = |k: &str| {
+        map.get(k)
+            .and_then(|v| v.try_clone().ok())
+            .and_then(|v| i64::try_from(v).ok())
+    };
+
+    let on_battery_prop = get_prop(
         hw_bus,
         dest,
         "/org/freedesktop/UPower",
@@ -1489,32 +2461,86 @@ async fn read_upower(hw_bus: &Connection, read_lid: bool) -> Option<crate::Batte
         "OnBattery",
     )
     .await
-    .and_then(|v| bool::try_from(v).ok())
-    .unwrap_or(!charging);
-    let lid_closed = if read_lid {
-        get_prop(
-            hw_bus,
-            dest,
-            "/org/freedesktop/UPower",
-            "org.freedesktop.UPower",
-            "LidIsClosed",
-        )
-        .await
-        .and_then(|v| bool::try_from(v).ok())
-        .unwrap_or(false)
-    } else {
-        // `battery` is a read-only passthrough; never let host lid events drive sleep policy.
-        false
-    };
+    .and_then(|v| bool::try_from(v).ok());
 
-    Some(crate::BatterySnapshot {
-        present,
-        percentage: if present { pct.clamp(0.0, 100.0) } else { 0.0 },
+    let present = get_bool("IsPresent").unwrap_or(true);
+    let dev_type = get_u32("Type");
+    // UPower DisplayDevice reports `Type == 0` (Unknown) or `IsPresent == false` when no battery exists.
+    if !present || dev_type == Some(0) {
+        return UpowerBatteryRead::Absent {
+            on_battery: on_battery_prop,
+        };
+    }
+
+    let Some(pct) = get_f64("Percentage") else {
+        return UpowerBatteryRead::TransientError;
+    };
+    let state = get_u32("State").unwrap_or(2);
+    let tte = get_i64("TimeToEmpty").unwrap_or(0);
+    let charging = matches!(state, 1 | 4);
+    let on_battery = on_battery_prop.unwrap_or(!charging);
+
+    UpowerBatteryRead::Present(BatteryFields {
+        percentage: pct.clamp(0.0, 100.0),
         charging,
         time_to_empty_secs: tte,
         on_battery,
-        lid_closed,
     })
+}
+
+/// Pure reconciliation of battery + lid snapshots.
+/// - Transient D-Bus errors NEVER erase a known battery or flip `on_battery` / `lid_closed`.
+/// - During the post-resume grace window, a transient `Absent` reading while ACPI EC re-probes
+///   preserves the previous battery reading and schedules a bounded retry.
+/// - Outside resume grace (desktop / battery-less VM), `Absent` clears cleanly to `present = false`
+///   while still updating `lid_closed` independently.
+fn reconcile_battery_snapshot(
+    prev: &crate::BatterySnapshot,
+    bat_read: UpowerBatteryRead,
+    lid_read: Option<bool>,
+    in_resume_grace: bool,
+) -> (crate::BatterySnapshot, bool) {
+    let lid_closed = lid_read.unwrap_or(prev.lid_closed);
+    match bat_read {
+        UpowerBatteryRead::Present(f) => (
+            crate::BatterySnapshot {
+                present: true,
+                percentage: f.percentage,
+                charging: f.charging,
+                time_to_empty_secs: f.time_to_empty_secs,
+                on_battery: f.on_battery,
+                lid_closed,
+            },
+            false,
+        ),
+        UpowerBatteryRead::Absent { on_battery } => {
+            if prev.present && in_resume_grace {
+                let mut kept = prev.clone();
+                kept.lid_closed = lid_closed;
+                if let Some(ob) = on_battery {
+                    kept.on_battery = ob;
+                }
+                (kept, true)
+            } else {
+                (
+                    crate::BatterySnapshot {
+                        present: false,
+                        percentage: 0.0,
+                        charging: false,
+                        time_to_empty_secs: 0,
+                        on_battery: on_battery.unwrap_or(false),
+                        lid_closed,
+                    },
+                    false,
+                )
+            }
+        }
+        UpowerBatteryRead::TransientError => {
+            let mut kept = prev.clone();
+            kept.lid_closed = lid_closed;
+            (kept, true)
+        }
+    }
 }
 
 async fn read_network_manager(hw_bus: &Connection) -> Option<NetworkSnapshot> {
@@ -1609,8 +2635,8 @@ async fn read_bluez(hw_bus: &Connection) -> Option<BluetoothSnapshot> {
     // Collect ALL actively connected BlueZ devices deterministically (sorted + deduplicated)
     // so multi-device setups never flap across randomized HashMap iteration order.
     let mut connected_devices: Vec<String> = Vec::new();
-    if powered
-        && let Ok(reply) = hw_bus
+    if powered {
+        match hw_bus
             .call_method(
                 Some(dest),
                 "/",
@@ -1619,26 +2645,37 @@ async fn read_bluez(hw_bus: &Connection) -> Option<BluetoothSnapshot> {
                 &(),
             )
             .await
-        && let Ok(objects) = reply.body().deserialize::<HashMap<
-            OwnedObjectPath,
-            HashMap<String, HashMap<String, OwnedValue>>,
-        >>()
-    {
-        for ifaces in objects.values() {
-            if let Some(dev) = ifaces.get("org.bluez.Device1")
-                && let Some(conn_val) = dev.get("Connected").and_then(|v| v.try_clone().ok())
-                && bool::try_from(conn_val).unwrap_or(false)
-            {
-                let name = dev
-                    .get("Alias")
-                    .or_else(|| dev.get("Name"))
-                    .and_then(|v| v.try_clone().ok())
-                    .and_then(|v| String::try_from(v).ok())
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty());
-                if let Some(n) = name {
-                    connected_devices.push(n);
+        {
+            Ok(reply) => match reply.body().deserialize::<HashMap<
+                OwnedObjectPath,
+                HashMap<String, HashMap<String, OwnedValue>>,
+            >>() {
+                Ok(objects) => {
+                    for ifaces in objects.values() {
+                        if let Some(dev) = ifaces.get("org.bluez.Device1")
+                            && let Some(conn_val) =
+                                dev.get("Connected").and_then(|v| v.try_clone().ok())
+                            && bool::try_from(conn_val).unwrap_or(false)
+                        {
+                            let name = dev
+                                .get("Alias")
+                                .or_else(|| dev.get("Name"))
+                                .and_then(|v| v.try_clone().ok())
+                                .and_then(|v| String::try_from(v).ok())
+                                .map(|s| s.trim().to_string())
+                                .filter(|s| !s.is_empty());
+                            if let Some(n) = name {
+                                connected_devices.push(n);
+                            }
+                        }
+                    }
                 }
+                Err(err) => {
+                    eprintln!("[sigv-sys] bluez GetManagedObjects deserialize error: {err}");
+                }
+            },
+            Err(err) => {
+                eprintln!("[sigv-sys] bluez GetManagedObjects call error: {err}");
             }
         }
     }
@@ -1686,13 +2723,404 @@ async fn read_power_profile(hw_bus: &Connection, is_live: bool) -> Option<PowerP
         }
     }
     if is_live
-        && let Ok(out) = std::process::Command::new("powerprofilesctl")
-            .arg("get")
-            .output()
-        && out.status.success()
+        && let Some(s) = crate::settings_sys::run_cmd_stdout_timeout(
+            "powerprofilesctl",
+            &["get"],
+            Duration::from_secs(2),
+        )
     {
-        let s = String::from_utf8_lossy(&out.stdout);
         return Some(PowerProfile::parse(&s));
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::BatterySnapshot;
+
+    #[test]
+    fn transient_upower_error_preserves_battery_and_still_updates_lid() {
+        let prev = BatterySnapshot {
+            present: true,
+            percentage: 74.0,
+            charging: false,
+            time_to_empty_secs: 9000,
+            on_battery: true,
+            lid_closed: false,
+        };
+        let (next, retry) = reconcile_battery_snapshot(
+            &prev,
+            UpowerBatteryRead::TransientError,
+            Some(true),
+            false,
+        );
+        assert!(retry);
+        assert!(next.present);
+        assert_eq!(next.percentage, 74.0);
+        assert!(next.on_battery);
+        assert!(next.lid_closed, "lid state must still update even when DisplayDevice fails");
+    }
+
+    #[test]
+    fn resume_grace_absorbs_transient_absent_and_clears_after_grace() {
+        let prev = BatterySnapshot {
+            present: true,
+            percentage: 62.0,
+            charging: false,
+            time_to_empty_secs: 5400,
+            on_battery: true,
+            lid_closed: true,
+        };
+        // During resume grace, transient IsPresent=false keeps battery & requests retry while updating lid.
+        let (during, retry) = reconcile_battery_snapshot(
+            &prev,
+            UpowerBatteryRead::Absent {
+                on_battery: Some(true),
+            },
+            Some(false),
+            true,
+        );
+        assert!(retry);
+        assert!(during.present);
+        assert_eq!(during.percentage, 62.0);
+        assert!(during.on_battery);
+        assert!(!during.lid_closed);
+
+        // Outside resume grace (desktop / battery-less VM), Absent clears honestly to present=false.
+        let (after, retry_after) = reconcile_battery_snapshot(
+            &prev,
+            UpowerBatteryRead::Absent {
+                on_battery: Some(false),
+            },
+            Some(true),
+            false,
+        );
+        assert!(!retry_after);
+        assert!(!after.present);
+        assert_eq!(after.percentage, 0.0);
+        assert!(after.lid_closed);
+    }
+
+    #[test]
+    fn prepare_for_sleep_only_triggers_refresh_on_resume_false() {
+        let pre_sleep = zbus::Message::signal(
+            "/org/freedesktop/login1",
+            "org.freedesktop.login1.Manager",
+            "PrepareForSleep",
+        )
+        .unwrap()
+        .build(&(true,))
+        .unwrap();
+        assert!(!is_prepare_for_sleep_resume(&pre_sleep));
+        assert!(!classify_signal_mask(&pre_sleep).any());
+
+        let post_resume = zbus::Message::signal(
+            "/org/freedesktop/login1",
+            "org.freedesktop.login1.Manager",
+            "PrepareForSleep",
+        )
+        .unwrap()
+        .build(&(false,))
+        .unwrap();
+        assert!(is_prepare_for_sleep_resume(&post_resume));
+        let mask = classify_signal_mask(&post_resume);
+        assert!(mask.battery && mask.lid && mask.network && mask.bluetooth);
+    }
+
+    #[test]
+    fn login1_properties_changed_marks_lid_independently() {
+        let sig = zbus::Message::signal(
+            "/org/freedesktop/login1",
+            "org.freedesktop.DBus.Properties",
+            "PropertiesChanged",
+        )
+        .unwrap()
+        .build(&("org.freedesktop.login1.Manager",))
+        .unwrap();
+        let mask = classify_signal_mask(&sig);
+        assert!(mask.lid);
+        assert!(!mask.battery);
+    }
+
+    #[test]
+    fn ephemeral_unique_bus_name_does_not_trigger_tray_storm() {
+        let ephemeral = zbus::Message::signal(
+            "/org/freedesktop/DBus",
+            "org.freedesktop.DBus",
+            "NameOwnerChanged",
+        )
+        .unwrap()
+        .build(&(":1.4242", "", ":1.4242"))
+        .unwrap();
+        assert!(!classify_signal_mask(&ephemeral).any());
+
+        let mpris = zbus::Message::signal(
+            "/org/mpris/MediaPlayer2",
+            "org.freedesktop.DBus.Properties",
+            "PropertiesChanged",
+        )
+        .unwrap()
+        .build(&("org.mpris.MediaPlayer2.Player",))
+        .unwrap();
+        let mask = classify_signal_mask(&mpris);
+        assert!(mask.media);
+        assert!(!mask.tray);
+    }
+
+    #[test]
+    fn detect_frozen_media_position_requires_elapsed_stall_and_nonzero_pos() {
+        let mut slot = None;
+        let t0 = Instant::now();
+        // Initial read is never frozen.
+        assert!(!detect_frozen_media_position(
+            &mut slot,
+            "org.mpris.MediaPlayer2.zen",
+            "Jellyfish",
+            PlaybackStatus::Playing,
+            false,
+            202_000_000,
+            t0,
+        ));
+        // Rapid back-to-back signal (< 1500ms) must not falsely trip frozen.
+        assert!(!detect_frozen_media_position(
+            &mut slot,
+            "org.mpris.MediaPlayer2.zen",
+            "Jellyfish",
+            PlaybackStatus::Playing,
+            false,
+            202_000_000,
+            t0 + Duration::from_millis(400),
+        ));
+        // Same non-zero position after >= 1500ms while still Playing -> frozen!
+        assert!(detect_frozen_media_position(
+            &mut slot,
+            "org.mpris.MediaPlayer2.zen",
+            "Jellyfish",
+            PlaybackStatus::Playing,
+            false,
+            202_000_000,
+            t0 + Duration::from_millis(1800),
+        ));
+        // Once position advances, immediately unfreezes.
+        assert!(!detect_frozen_media_position(
+            &mut slot,
+            "org.mpris.MediaPlayer2.zen",
+            "Jellyfish",
+            PlaybackStatus::Playing,
+            false,
+            204_000_000,
+            t0 + Duration::from_millis(2500),
+        ));
+        // Players that omit Position (0us) never trigger frozen.
+        assert!(!detect_frozen_media_position(
+            &mut slot,
+            "org.mpris.MediaPlayer2.mpv",
+            "Stream",
+            PlaybackStatus::Playing,
+            false,
+            0,
+            t0 + Duration::from_secs(5),
+        ));
+        assert!(!detect_frozen_media_position(
+            &mut slot,
+            "org.mpris.MediaPlayer2.mpv",
+            "Stream",
+            PlaybackStatus::Playing,
+            false,
+            0,
+            t0 + Duration::from_secs(10),
+        ));
+    }
+
+    #[test]
+    fn preserve_known_track_length_guards_same_track_but_clears_on_track_change() {
+        let prev = MediaSnapshot {
+            player: "org.mpris.MediaPlayer2.zen.instance1".into(),
+            title: "Gentle Whispering".into(),
+            artist: "Seraph ASMR".into(),
+            length_us: 1_901_000_000,
+            ..Default::default()
+        };
+        let mut same_track_missing_len = MediaSnapshot {
+            player: "org.mpris.MediaPlayer2.zen.instance1".into(),
+            title: "Gentle Whispering".into(),
+            artist: "Seraph ASMR".into(),
+            length_us: 0,
+            ..Default::default()
+        };
+        preserve_known_track_length(&mut same_track_missing_len, Some(&prev));
+        assert_eq!(same_track_missing_len.length_us, 1_901_000_000);
+
+        let mut next_video = MediaSnapshot {
+            player: "org.mpris.MediaPlayer2.zen.instance1".into(),
+            title: "Different Video".into(),
+            artist: "Seraph ASMR".into(),
+            length_us: 0,
+            ..Default::default()
+        };
+        preserve_known_track_length(&mut next_video, Some(&prev));
+        assert_eq!(next_video.length_us, 0);
+    }
+
+    #[test]
+    fn owned_value_to_u64_us_handles_all_dbus_numeric_types() {
+        assert_eq!(owned_value_to_u64_us(&OwnedValue::from(1_901_000_000_i64)), Some(1_901_000_000));
+        assert_eq!(owned_value_to_u64_us(&OwnedValue::from(1_901_000_000_u64)), Some(1_901_000_000));
+        assert_eq!(owned_value_to_u64_us(&OwnedValue::from(-5_i64)), Some(0));
+        assert_eq!(owned_value_to_u64_us(&OwnedValue::from(500_000_i32)), Some(500_000));
+        assert_eq!(owned_value_to_u64_us(&OwnedValue::from(500_000_u32)), Some(500_000));
+        assert_eq!(owned_value_to_u64_us(&OwnedValue::from(782_000_000.0_f64)), Some(782_000_000));
+    }
+
+    #[test]
+    fn parse_acpi_lid_state_handles_open_and_closed() {
+        assert_eq!(parse_acpi_lid_state("state:      closed\n"), Some(true));
+        assert_eq!(parse_acpi_lid_state("state:      open\n"), Some(false));
+        assert_eq!(parse_acpi_lid_state("state: unknown\n"), None);
+        assert_eq!(parse_acpi_lid_state(""), None);
+    }
+
+    #[test]
+    fn bluez_and_nm_signal_filters_ignore_high_frequency_rssi_and_ap_beacons() {
+        let mut rssi_map: HashMap<&str, Value<'_>> = HashMap::new();
+        rssi_map.insert("RSSI", Value::from(-62_i16));
+        let empty_inv: Vec<&str> = Vec::new();
+        let ble_rssi = zbus::Message::signal(
+            "/org/bluez/hci0/dev_D3_97_E1_95_E6_AD",
+            "org.freedesktop.DBus.Properties",
+            "PropertiesChanged",
+        )
+        .unwrap()
+        .build(&("org.bluez.Device1", rssi_map, empty_inv.clone()))
+        .unwrap();
+        assert!(!classify_signal_mask(&ble_rssi).bluetooth);
+
+        let mut conn_map: HashMap<&str, Value<'_>> = HashMap::new();
+        conn_map.insert("Connected", Value::from(true));
+        let ble_conn = zbus::Message::signal(
+            "/org/bluez/hci0/dev_D3_97_E1_95_E6_AD",
+            "org.freedesktop.DBus.Properties",
+            "PropertiesChanged",
+        )
+        .unwrap()
+        .build(&("org.bluez.Device1", conn_map, empty_inv.clone()))
+        .unwrap();
+        assert!(classify_signal_mask(&ble_conn).bluetooth);
+
+        let mut ap_map: HashMap<&str, Value<'_>> = HashMap::new();
+        ap_map.insert("Strength", Value::from(72_u8));
+        let nm_ap = zbus::Message::signal(
+            "/org/freedesktop/NetworkManager/AccessPoint/42",
+            "org.freedesktop.DBus.Properties",
+            "PropertiesChanged",
+        )
+        .unwrap()
+        .build(&("org.freedesktop.NetworkManager.AccessPoint", ap_map, empty_inv.clone()))
+        .unwrap();
+        assert!(!classify_signal_mask(&nm_ap).network);
+
+        let mut nm_map: HashMap<&str, Value<'_>> = HashMap::new();
+        nm_map.insert("WirelessEnabled", Value::from(true));
+        let nm_root = zbus::Message::signal(
+            "/org/freedesktop/NetworkManager",
+            "org.freedesktop.DBus.Properties",
+            "PropertiesChanged",
+        )
+        .unwrap()
+        .build(&("org.freedesktop.NetworkManager", nm_map, empty_inv))
+        .unwrap();
+        assert!(classify_signal_mask(&nm_root).network);
+    }
+
+    #[test]
+    fn separate_signal_drainer_keeps_rpc_connection_unblocked_under_signal_burst() {
+        if std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_none() {
+            return;
+        }
+        futures_lite::future::block_on(async {
+            let rpc_conn = zbus::connection::Builder::session()
+                .unwrap()
+                .method_timeout(Duration::from_millis(500))
+                .build()
+                .await
+                .unwrap();
+            let sig_conn = zbus::connection::Builder::session()
+                .unwrap()
+                .method_timeout(Duration::from_millis(500))
+                .build()
+                .await
+                .unwrap();
+            let pub_conn = zbus::connection::Builder::session()
+                .unwrap()
+                .name("org.sigv.TestSysService")
+                .unwrap()
+                .build()
+                .await
+                .unwrap();
+
+            add_sender_signal_match(
+                &sig_conn,
+                "org.sigv.TestSysService",
+                "org.freedesktop.DBus.Properties",
+                "PropertiesChanged",
+            )
+            .await
+            .expect("add_sender_signal_match");
+
+            let pending = Arc::new(Mutex::new(PendingSignals::default()));
+            let snapshot = Arc::new(Mutex::new(SystemSnapshot::default()));
+            let (wake_tx, wake_rx) = async_channel::bounded::<()>(1);
+            spawn_signal_drainer(SignalDrainerSpec {
+                label: "test",
+                conn: sig_conn,
+                subscribe_session: false,
+                subscribe_system: false,
+                local_sni_watcher: None,
+                snapshot,
+                pending: Arc::clone(&pending),
+                wake_tx,
+                err_mask: RefreshMask::ALL,
+            });
+            // Brief settle for drainer thread to attach MessageStream.
+            std::thread::sleep(Duration::from_millis(30));
+
+            // Burst 120 signals (> 64-slot MessageStream capacity) without waking the consumer.
+            for i in 0..120u32 {
+                let mut changed: HashMap<&str, Value<'_>> = HashMap::new();
+                changed.insert("Powered", Value::from(i % 2 == 0));
+                let invalidated: Vec<&str> = Vec::new();
+                pub_conn
+                    .emit_signal(
+                        None::<&str>,
+                        "/org/bluez/hci0",
+                        "org.freedesktop.DBus.Properties",
+                        "PropertiesChanged",
+                        &("org.bluez.Adapter1", changed, invalidated),
+                    )
+                    .await
+                    .unwrap();
+            }
+
+            // RPC on the dedicated RPC connection succeeds immediately without deadlock.
+            let rpc_ok = rpc_conn
+                .call_method(
+                    Some("org.freedesktop.DBus"),
+                    "/org/freedesktop/DBus",
+                    Some("org.freedesktop.DBus"),
+                    "GetId",
+                    &(),
+                )
+                .await
+                .is_ok();
+            assert!(rpc_ok, "RPC connection must never deadlock under signal bursts");
+
+            let woke = crate::dbusmenu::timeout_future(Duration::from_secs(1), wake_rx.recv())
+                .await
+                .is_some();
+            assert!(woke, "dedicated signal drainer must wake bus loop");
+            let mask = pending.lock().unwrap().mask;
+            assert!(mask.bluetooth, "bluetooth mask must be coalesced from burst");
+        });
+    }
 }

@@ -252,6 +252,8 @@ pub struct TextAndAtlasEngine {
     pending_color_uploads: Vec<PendingUpload>,
     mask_cleared: bool,
     color_cleared: bool,
+    mask_epoch: u64,
+    color_epoch: u64,
 }
 
 impl Default for TextAndAtlasEngine {
@@ -275,7 +277,34 @@ impl TextAndAtlasEngine {
             pending_color_uploads: Vec::new(),
             mask_cleared: false,
             color_cleared: false,
+            mask_epoch: 0,
+            color_epoch: 0,
         }
+    }
+
+    /// Monotonic `(mask_epoch, color_epoch)` incremented whenever an atlas resets mid-frame.
+    pub fn atlas_epochs(&self) -> (u64, u64) {
+        (self.mask_epoch, self.color_epoch)
+    }
+
+    fn reset_color_atlas(&mut self) {
+        self.color_packer.reset();
+        self.icon_cache.clear();
+        self.image_cache.clear();
+        self.glyph_cache
+            .retain(|_, v| !matches!(v, Some(g) if g.is_color));
+        self.pending_color_uploads.clear();
+        self.color_cleared = true;
+        self.color_epoch = self.color_epoch.wrapping_add(1);
+    }
+
+    fn reset_mask_atlas(&mut self) {
+        self.mask_packer.reset();
+        self.glyph_cache
+            .retain(|_, v| matches!(v, Some(g) if g.is_color));
+        self.pending_mask_uploads.clear();
+        self.mask_cleared = true;
+        self.mask_epoch = self.mask_epoch.wrapping_add(1);
     }
 
     /// Shape a text run into a cached `Arc<cosmic_text::Buffer>` sized at physical pixels (`scale`)
@@ -351,11 +380,7 @@ impl TextAndAtlasEngine {
         let is_color = matches!(img.content, SwashContent::Color);
         let entry = if is_color {
             let slot = self.color_packer.alloc(w, h).or_else(|| {
-                self.color_packer.reset();
-                self.icon_cache.clear();
-                self.image_cache.clear();
-                self.glyph_cache.retain(|_, v| !matches!(v, Some(g) if g.is_color));
-                self.color_cleared = true;
+                self.reset_color_atlas();
                 self.color_packer.alloc(w, h)
             })?;
             self.pending_color_uploads.push(PendingUpload {
@@ -384,9 +409,7 @@ impl TextAndAtlasEngine {
                 SwashContent::Color => unreachable!(),
             };
             let slot = self.mask_packer.alloc(w, h).or_else(|| {
-                self.mask_packer.reset();
-                self.glyph_cache.retain(|_, v| matches!(v, Some(g) if g.is_color));
-                self.mask_cleared = true;
+                self.reset_mask_atlas();
                 self.mask_packer.alloc(w, h)
             })?;
             self.pending_mask_uploads.push(PendingUpload {
@@ -448,10 +471,7 @@ impl TextAndAtlasEngine {
         }
 
         let slot = self.color_packer.alloc(size_px, size_px).or_else(|| {
-            self.color_packer.reset();
-            self.icon_cache.clear();
-            self.image_cache.clear();
-            self.color_cleared = true;
+            self.reset_color_atlas();
             self.color_packer.alloc(size_px, size_px)
         })?;
 
@@ -548,10 +568,7 @@ impl TextAndAtlasEngine {
         };
 
         let slot = self.color_packer.alloc(upload_w, upload_h).or_else(|| {
-            self.color_packer.reset();
-            self.icon_cache.clear();
-            self.image_cache.clear();
-            self.color_cleared = true;
+            self.reset_color_atlas();
             self.color_packer.alloc(upload_w, upload_h)
         })?;
 

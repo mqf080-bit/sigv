@@ -6,12 +6,15 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use sigv_config::{SigvConfig, config_dir, niri_kdl};
+use sigv_ipc::{CliRequest, CliResponse};
 use wayland_client::globals::{GlobalListContents, registry_queue_init};
 use wayland_client::protocol::wl_registry;
 use wayland_client::{Connection, Dispatch, QueueHandle};
+
+use crate::send_request_with_timeout;
 
 pub fn run(fix: bool, config_dir_override: Option<PathBuf>) -> i32 {
     let cfg_dir = config_dir_override.unwrap_or_else(config_dir);
@@ -242,6 +245,39 @@ fn backup_and_fix_include(path: &Path, src: &str) -> Result<PathBuf, String> {
     Ok(backup)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BusServiceState {
+    Active,
+    Activatable,
+    Missing,
+}
+
+/// Parse `busctl list --no-legend` output by exact column-0 bus name and distinguish actively
+/// owned services (numeric PID in column 1) from unstarted `(activatable)` unit rows.
+fn parse_busctl_service_state(output: &str, service: &str) -> BusServiceState {
+    let mut found_activatable = false;
+    for line in output.lines() {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        let Some(&name) = cols.first() else {
+            continue;
+        };
+        if name != service {
+            continue;
+        }
+        let pid = cols.get(1).copied().unwrap_or("-");
+        let conn = cols.get(4).copied().unwrap_or("");
+        if pid != "-" && conn != "(activatable)" {
+            return BusServiceState::Active;
+        }
+        found_activatable = true;
+    }
+    if found_activatable {
+        BusServiceState::Activatable
+    } else {
+        BusServiceState::Missing
+    }
+}
+
 fn check_dbus(report: &mut Report) {
     report.section("D-Bus services");
     let Some(user) = run_command("busctl", &["--user", "list", "--no-legend"]) else {
@@ -254,12 +290,25 @@ fn check_dbus(report: &mut Report) {
         ("org.kde.StatusNotifierWatcher", true),
         ("org.freedesktop.portal.Desktop", false),
     ] {
-        if user_names.contains(name) {
-            report.ok(format!("user {name}"), "present");
-        } else if required {
-            report.warn(format!("user {name}"), "not owned (SIGV may own it after startup)");
-        } else {
-            report.warn(format!("user {name}"), "not running (optional)");
+        match parse_busctl_service_state(&user_names, name) {
+            BusServiceState::Active => {
+                report.ok(format!("user {name}"), "active");
+            }
+            BusServiceState::Activatable if required => {
+                report.warn(
+                    format!("user {name}"),
+                    "activatable only (not currently owned; SIGV may own it after startup)",
+                );
+            }
+            BusServiceState::Activatable => {
+                report.warn(format!("user {name}"), "activatable only (not currently running)");
+            }
+            BusServiceState::Missing if required => {
+                report.warn(format!("user {name}"), "not owned (SIGV may own it after startup)");
+            }
+            BusServiceState::Missing => {
+                report.warn(format!("user {name}"), "not running (optional)");
+            }
         }
     }
 
@@ -272,10 +321,19 @@ fn check_dbus(report: &mut Report) {
         ("org.bluez", "Bluetooth"),
         ("org.freedesktop.NetworkManager", "Network"),
     ] {
-        if system_names.contains(name) {
-            report.ok(format!("system {name}"), "present");
-        } else {
-            report.warn(format!("system {name}"), format!("{what} backend unavailable"));
+        match parse_busctl_service_state(&system_names, name) {
+            BusServiceState::Active => {
+                report.ok(format!("system {name}"), "active");
+            }
+            BusServiceState::Activatable => {
+                report.warn(
+                    format!("system {name}"),
+                    format!("activatable only ({what} daemon not currently running)"),
+                );
+            }
+            BusServiceState::Missing => {
+                report.warn(format!("system {name}"), format!("{what} backend unavailable"));
+            }
         }
     }
 }
@@ -309,10 +367,29 @@ fn check_daemon(report: &mut Report) {
         .map(PathBuf::from)
         .unwrap_or_else(sigv_config::runtime_dir);
     let sock = rt.join(sigv_ipc::CLI_SOCKET_NAME);
-    if sock.exists() {
-        report.ok("daemon socket", sock.display().to_string());
-    } else {
-        report.warn("daemon socket", format!("missing at {}; daemon not running", sock.display()));
+    if !sock.exists() {
+        report.warn(
+            "daemon socket",
+            format!("missing at {}; daemon not running", sock.display()),
+        );
+        return;
+    }
+    match send_request_with_timeout(&sock, &CliRequest::Ping, Duration::from_millis(500)) {
+        Ok(CliResponse::Ok { .. }) => {
+            report.ok("daemon socket", format!("live ({})", sock.display()));
+        }
+        Ok(CliResponse::Error { message }) => {
+            report.warn(
+                "daemon socket",
+                format!("unexpected error at {}: {message}", sock.display()),
+            );
+        }
+        Err(err) => {
+            report.warn(
+                "daemon socket",
+                format!("stale or unresponsive socket at {} ({err})", sock.display()),
+            );
+        }
     }
 }
 
@@ -328,7 +405,11 @@ fn which(bin: &str) -> Option<PathBuf> {
 }
 
 fn run_command(bin: &str, args: &[&str]) -> Option<std::process::Output> {
-    let out = Command::new(bin).args(args).output().ok()?;
+    let out = Command::new(bin)
+        .env("LC_ALL", "C")
+        .args(args)
+        .output()
+        .ok()?;
     Some(out)
 }
 
@@ -343,5 +424,36 @@ impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for DoctorState {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_busctl_active_vs_activatable_and_exact_match() {
+        let sample = "\
+org.freedesktop.UPower                     912 upowerd        root  :1.18         upower.service    - -
+org.bluez                                    - -              -     (activatable) -                 - -
+org.freedesktop.Notifications.Extra       1234 helper         user  :1.99         helper.service    - -
+org.freedesktop.NetworkManager             701 NetworkManager root  :1.5          NetworkManager.service - -
+";
+        assert_eq!(
+            parse_busctl_service_state(sample, "org.freedesktop.UPower"),
+            BusServiceState::Active
+        );
+        assert_eq!(
+            parse_busctl_service_state(sample, "org.bluez"),
+            BusServiceState::Activatable
+        );
+        assert_eq!(
+            parse_busctl_service_state(sample, "org.freedesktop.Notifications"),
+            BusServiceState::Missing
+        );
+        assert_eq!(
+            parse_busctl_service_state(sample, "org.freedesktop.NetworkManager"),
+            BusServiceState::Active
+        );
     }
 }

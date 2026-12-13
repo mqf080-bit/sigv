@@ -25,11 +25,14 @@ var grain_tile: texture_2d<f32>;
 @group(0) @binding(5)
 var grain_sampler: sampler;
 
+@group(0) @binding(6)
+var backdrop_tex: texture_2d<f32>;
+
 struct InstanceInput {
     @location(0) rect: vec4<f32>,  // x, y, w, h in physical pixels
     @location(1) uv: vec4<f32>,    // u0, v0, u1, v1
     @location(2) color: vec4<f32>, // sRGB RGBA (non-premultiplied)
-    @location(3) mode: u32,        // 0 = solid, 1 = R8 glyph, 2 = RGBA image, 3 = mineral grain
+    @location(3) mode: u32,        // 0 = solid, 1 = R8 glyph, 2 = RGBA atlas, 3 = grain, 4 = backdrop
 };
 
 struct VertexOutput {
@@ -73,6 +76,11 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     } else if (in.mode == 2u) {
         // Full-color RGBA icon / image modulated by instance tint
         let tex = textureSample(color_atlas, atlas_sampler, in.uv);
+        let a = tex.a * in.color.a;
+        return vec4<f32>(tex.rgb * in.color.rgb * a, a);
+    } else if (in.mode == 4u) {
+        // Dedicated full-screen lock-screen backdrop texture (isolated from shared 2048x2048 atlas)
+        let tex = textureSample(backdrop_tex, atlas_sampler, in.uv);
         let a = tex.a * in.color.a;
         return vec4<f32>(tex.rgb * in.color.rgb * a, a);
     } else {

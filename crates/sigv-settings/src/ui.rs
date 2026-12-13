@@ -4027,7 +4027,14 @@ fn build_inspector_config_diff(app: &SettingsApp, v2: &V2Tokens) -> Element {
             (format!("output \"{name}\" {{"), false),
             (format!("  mode \"{mode}\""), false),
             (format!("  scale {scale:.2}"), (scale - 1.0).abs() > 0.01),
-            (format!("  variable-refresh-rate \"{vrr}\""), vrr != "off"),
+            (
+                match vrr {
+                    "on-demand" => "  variable-refresh-rate on-demand=true".into(),
+                    "on" => "  variable-refresh-rate".into(),
+                    _ => "  // variable-refresh-rate off".into(),
+                },
+                vrr != "off",
+            ),
             ("}".into(), false),
             ("input {".into(), false),
             (format!("  mouse {{ accel-profile \"{}\" }}", app.accel_profile), app.accel_profile != "flat"),

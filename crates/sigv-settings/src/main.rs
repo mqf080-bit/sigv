@@ -20,7 +20,7 @@ use std::path::PathBuf;
 use std::thread;
 
 use clap::Parser;
-use sigv_config::{config_dir, runtime_dir};
+use sigv_config::{ConfigWatcher, config_dir, runtime_dir};
 use sigv_render::xdg_window::{XdgWindowConfig, channel as xdg_channel, run_xdg_window_with_channel};
 
 use crate::state::{DomainId, InspectorMode, SettingsApp};
@@ -86,19 +86,34 @@ fn main() {
     // `$SIGV_RUNTIME_DIR/settings.sock`, forward the requested domain and exit cleanly.
     let sock_path = runtime_dir().join("settings.sock");
     if let Ok(mut stream) = UnixStream::connect(&sock_path) {
+        let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(2)));
         let target = cli.domain.as_deref().unwrap_or("appearance");
         let _ = writeln!(stream, "{target}");
         let _ = stream.flush();
         return;
     }
 
+    let watch_dir = app.config_dir.clone();
     let _ = fs::create_dir_all(runtime_dir());
     let _ = fs::remove_file(&sock_path);
     let (ext_tx, ext_rx) = xdg_channel::<String>();
     app.set_wakeup_sender(ext_tx.clone());
+    if let Ok(mut watcher) = ConfigWatcher::new(&watch_dir) {
+        let cfg_tx = ext_tx.clone();
+        let _ = thread::Builder::new()
+            .name("sigv-settings-cfg-watch".into())
+            .spawn(move || {
+                while watcher.wait_for_toml_change().is_ok() {
+                    if cfg_tx.send("__config_changed".to_string()).is_err() {
+                        break;
+                    }
+                }
+            });
+    }
     if let Ok(listener) = UnixListener::bind(&sock_path) {
         thread::spawn(move || {
             for stream in listener.incoming().flatten() {
+                let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
                 let mut line = String::new();
                 let mut reader = BufReader::new(stream);
                 if reader.read_line(&mut line).is_ok() {
@@ -350,6 +365,91 @@ mod tests {
         assert!(app.on_click(WidgetId::Custom("disp:scale:1.5".into()), now));
         let kdl = std::fs::read_to_string(niri.join("config.kdl")).expect("read kdl");
         assert!(kdl.contains("scale 1.5"), "KDL missing scale: {kdl}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn display_vrr_persists_to_niri_kdl_and_survives_reload() {
+        let root = temp_config_dir("vrr-kdl");
+        let niri = root.join("niri");
+        std::fs::create_dir_all(&niri).expect("niri dir");
+        std::fs::write(niri.join("config.kdl"), "layout {}\n").expect("seed kdl");
+        let now = Instant::now();
+        let mut app = SettingsApp::load(root.join("sigv"), Some(DomainId::Displays), None);
+        app.niri_bin = PathBuf::from("/bin/false");
+
+        assert!(app.on_click(WidgetId::Custom("disp:vrr:on-demand".into()), now));
+        let kdl = std::fs::read_to_string(niri.join("config.kdl")).expect("read kdl");
+        assert!(
+            kdl.contains("variable-refresh-rate on-demand=true"),
+            "KDL missing on-demand VRR: {kdl}"
+        );
+
+        assert!(app.on_click(WidgetId::Custom("disp:vrr:on".into()), now));
+        let kdl_on = std::fs::read_to_string(niri.join("config.kdl")).expect("read kdl");
+        assert!(
+            kdl_on.contains("    variable-refresh-rate\n"),
+            "KDL missing always-on VRR: {kdl_on}"
+        );
+
+        // Reloading Settings must preserve persisted VRR mode instead of resetting to off.
+        let reloaded = SettingsApp::load(root.join("sigv"), Some(DomainId::Displays), None);
+        assert_eq!(reloaded.displays[0].vrr_mode, "on");
+
+        assert!(app.on_click(WidgetId::Custom("disp:vrr:off".into()), now));
+        let kdl_off = std::fs::read_to_string(niri.join("config.kdl")).expect("read kdl");
+        assert!(
+            !kdl_off.contains("variable-refresh-rate\n")
+                || kdl_off.contains("variable-refresh-rate on-demand=true"),
+            "selected output VRR off should drop its directive: {kdl_off}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn bt_pair_escape_cancels_and_does_not_hijack_other_domains() {
+        use sigv_render::wayland::{Keysym, ShellKeyEvent};
+        use crate::btpair::BtPairPrompt;
+        use crate::state::BtPairUi;
+
+        let now = Instant::now();
+        let root = temp_config_dir("bt-esc");
+        let mut app = SettingsApp::load(root.join("sigv"), Some(DomainId::Bluetooth), None);
+        app.bt_pair = Some(BtPairUi {
+            name: "HHKB".into(),
+            prompt: BtPairPrompt::DisplayPasskey("123456".into()),
+        });
+
+        let esc = ShellKeyEvent {
+            keysym: Keysym::Escape,
+            utf8: None,
+            ctrl: false,
+            alt: false,
+            shift: false,
+        };
+        assert!(app.on_key(esc, now));
+        assert!(
+            app.bt_pair.is_none(),
+            "Escape on Bluetooth tab must cancel active bt_pair prompt"
+        );
+
+        // Switching away from Bluetooth must not let bt_pair swallow keys on another domain.
+        app.bt_pair = Some(BtPairUi {
+            name: "HHKB".into(),
+            prompt: BtPairPrompt::Confirm("123456".into()),
+        });
+        app.domain = DomainId::Network;
+        let y_key = ShellKeyEvent {
+            keysym: Keysym::y,
+            utf8: Some("y".into()),
+            ctrl: false,
+            alt: false,
+            shift: false,
+        };
+        assert!(
+            !app.on_key(y_key, now),
+            "bt_pair must not hijack keystrokes while viewing another domain"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 

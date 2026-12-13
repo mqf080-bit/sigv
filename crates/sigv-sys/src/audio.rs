@@ -5,11 +5,14 @@
 
 use std::fs;
 use std::path::Path;
-use std::process::Command;
 use std::sync::{Condvar, Mutex, OnceLock};
 use std::thread;
+use std::time::Duration;
 
 use crate::isolation::{HardwarePolicy, LiveDomain};
+use crate::settings_sys::{run_cmd_stdout_timeout, run_status_timeout};
+
+const AUDIO_CMD_TIMEOUT: Duration = Duration::from_secs(3);
 
 #[derive(Default)]
 struct PendingAudioOps {
@@ -35,6 +38,9 @@ fn audio_worker() -> &'static AudioWorker {
         let _ = thread::Builder::new()
             .name("sigv-audio-wpctl".into())
             .spawn(move || {
+                // Reuse a single system D-Bus connection across backlight slider drags instead of
+                // opening a fresh handshake on every pointer step.
+                let mut sys_conn: Option<zbus::Connection> = None;
                 loop {
                     let ops = {
                         let Ok(mut guard) = worker.state.lock() else {
@@ -54,37 +60,47 @@ fn audio_worker() -> &'static AudioWorker {
                         std::mem::take(&mut *guard)
                     };
                     if let Some(muted) = ops.sink_mute {
-                        let _ = Command::new("wpctl")
-                            .args([
+                        let _ = run_status_timeout(
+                            "wpctl",
+                            &[
                                 "set-mute",
                                 "@DEFAULT_AUDIO_SINK@",
                                 if muted { "1" } else { "0" },
-                            ])
-                            .status();
+                            ],
+                            AUDIO_CMD_TIMEOUT,
+                        );
                     }
                     if let Some(pct) = ops.sink_vol {
                         let clamped = pct.min(120);
-                        let _ = Command::new("wpctl")
-                            .args(["set-volume", "@DEFAULT_AUDIO_SINK@", &format!("{clamped}%")])
-                            .status();
+                        let arg = format!("{clamped}%");
+                        let _ = run_status_timeout(
+                            "wpctl",
+                            &["set-volume", "@DEFAULT_AUDIO_SINK@", &arg],
+                            AUDIO_CMD_TIMEOUT,
+                        );
                     }
                     if let Some(muted) = ops.source_mute {
-                        let _ = Command::new("wpctl")
-                            .args([
+                        let _ = run_status_timeout(
+                            "wpctl",
+                            &[
                                 "set-mute",
                                 "@DEFAULT_AUDIO_SOURCE@",
                                 if muted { "1" } else { "0" },
-                            ])
-                            .status();
+                            ],
+                            AUDIO_CMD_TIMEOUT,
+                        );
                     }
                     if let Some(pct) = ops.source_vol {
                         let clamped = pct.min(100);
-                        let _ = Command::new("wpctl")
-                            .args(["set-volume", "@DEFAULT_AUDIO_SOURCE@", &format!("{clamped}%")])
-                            .status();
+                        let arg = format!("{clamped}%");
+                        let _ = run_status_timeout(
+                            "wpctl",
+                            &["set-volume", "@DEFAULT_AUDIO_SOURCE@", &arg],
+                            AUDIO_CMD_TIMEOUT,
+                        );
                     }
                     if let Some(pct) = ops.backlight_pct {
-                        apply_backlight_sync(pct);
+                        apply_backlight_sync(pct, &mut sys_conn);
                     }
                 }
             });
@@ -92,32 +108,44 @@ fn audio_worker() -> &'static AudioWorker {
     })
 }
 
-fn apply_backlight_sync(pct: u32) {
+fn apply_backlight_sync(pct: u32, sys_conn: &mut Option<zbus::Connection>) {
     let clamped = pct.clamp(1, 100);
     if let Some((dev, _, max_raw)) = find_backlight_device() {
         let raw_val = ((f64::from(max_raw) * f64::from(clamped)) / 100.0)
             .round()
             .clamp(1.0, f64::from(max_raw)) as u32;
         let dbus_ok = futures_lite::future::block_on(async {
-            let conn = zbus::Connection::system().await.ok()?;
-            conn.call_method(
-                Some("org.freedesktop.login1"),
-                "/org/freedesktop/login1/session/auto",
-                Some("org.freedesktop.login1.Session"),
-                "SetBrightness",
-                &("backlight", dev.as_str(), raw_val),
-            )
-            .await
-            .ok()
-        })
-        .is_some();
+            for _attempt in 0..2 {
+                if sys_conn.is_none() {
+                    *sys_conn = zbus::Connection::system().await.ok();
+                }
+                let Some(conn) = sys_conn.as_ref() else {
+                    return false;
+                };
+                if conn
+                    .call_method(
+                        Some("org.freedesktop.login1"),
+                        "/org/freedesktop/login1/session/auto",
+                        Some("org.freedesktop.login1.Session"),
+                        "SetBrightness",
+                        &("backlight", dev.as_str(), raw_val),
+                    )
+                    .await
+                    .is_ok()
+                {
+                    return true;
+                }
+                // Drop stale connection and retry once on D-Bus reconnect.
+                *sys_conn = None;
+            }
+            false
+        });
         if dbus_ok {
             return;
         }
     }
-    let _ = Command::new("brightnessctl")
-        .args(["set", &format!("{clamped}%")])
-        .status();
+    let arg = format!("{clamped}%");
+    let _ = run_status_timeout("brightnessctl", &["set", &arg], AUDIO_CMD_TIMEOUT);
 }
 
 /// Read current default audio sink volume (`0..=150`) and mute state.
@@ -125,14 +153,11 @@ pub fn read_audio_volume() -> Option<(u32, bool)> {
     if !HardwarePolicy::from_env().is_live(LiveDomain::Audio) {
         return None;
     }
-    let out = Command::new("wpctl")
-        .args(["get-volume", "@DEFAULT_AUDIO_SINK@"])
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let text = String::from_utf8_lossy(&out.stdout);
+    let text = run_cmd_stdout_timeout(
+        "wpctl",
+        &["get-volume", "@DEFAULT_AUDIO_SINK@"],
+        AUDIO_CMD_TIMEOUT,
+    )?;
     parse_wpctl_volume(&text)
 }
 
@@ -166,14 +191,11 @@ pub fn read_mic_volume() -> Option<(u32, bool)> {
     if !HardwarePolicy::from_env().is_live(LiveDomain::Audio) {
         return None;
     }
-    let out = Command::new("wpctl")
-        .args(["get-volume", "@DEFAULT_AUDIO_SOURCE@"])
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let text = String::from_utf8_lossy(&out.stdout);
+    let text = run_cmd_stdout_timeout(
+        "wpctl",
+        &["get-volume", "@DEFAULT_AUDIO_SOURCE@"],
+        AUDIO_CMD_TIMEOUT,
+    )?;
     parse_wpctl_volume(&text)
 }
 
@@ -252,10 +274,51 @@ pub fn set_backlight_pct(pct: u32) {
     }
 }
 
+/// Probe whether PipeWire/PulseAudio currently has at least one uncorked, unmuted audio playback stream.
+/// Returns `None` when the Audio domain is isolated or `pactl` is unavailable.
+pub fn has_active_audio_playback() -> Option<bool> {
+    if !HardwarePolicy::from_env().is_live(LiveDomain::Audio) {
+        return None;
+    }
+    let out = crate::settings_sys::run_cmd_stdout_timeout(
+        "pactl",
+        &["list", "sink-inputs"],
+        std::time::Duration::from_millis(1500),
+    )?;
+    Some(parse_pactl_sink_inputs_active(&out))
+}
+
+fn parse_pactl_sink_inputs_active(raw: &str) -> bool {
+    let mut in_block = false;
+    let mut corked = false;
+    let mut muted = false;
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("Sink Input #") {
+            if in_block && !corked && !muted {
+                return true;
+            }
+            in_block = true;
+            corked = false;
+            muted = false;
+            continue;
+        }
+        if !in_block {
+            continue;
+        }
+        if let Some(val) = trimmed.strip_prefix("Corked:") {
+            corked = val.trim().eq_ignore_ascii_case("yes");
+        } else if let Some(val) = trimmed.strip_prefix("Mute:") {
+            muted = val.trim().eq_ignore_ascii_case("yes");
+        }
+    }
+    in_block && !corked && !muted
+}
+
 fn parse_wpctl_volume(raw: &str) -> Option<(u32, bool)> {
     // Example: "Volume: 0.68" or "Volume: 0.68 [MUTED]"
     let muted = raw.contains("[MUTED]");
-    let num_str = raw.split_whitespace().nth(1)?;
+    let num_str = raw.split_whitespace().nth(1)?.replace(',', ".");
     let v = num_str.parse::<f32>().ok()?;
     Some(((v * 100.0).round().clamp(0.0, 150.0) as u32, muted))
 }
@@ -267,9 +330,39 @@ mod tests {
     #[test]
     fn parses_wpctl_volume_output() {
         assert_eq!(parse_wpctl_volume("Volume: 0.68\n"), Some((68, false)));
+        assert_eq!(parse_wpctl_volume("Volume: 0,68\n"), Some((68, false)));
         assert_eq!(
             parse_wpctl_volume("Volume: 1.05 [MUTED]\n"),
             Some((105, true))
         );
+    }
+
+    #[test]
+    fn parses_pactl_sink_inputs_liveness() {
+        assert!(!parse_pactl_sink_inputs_active(""));
+        let corked_only = "\
+Sink Input #42
+\tDriver: PipeWire
+\tCorked: yes
+\tMute: no
+";
+        assert!(!parse_pactl_sink_inputs_active(corked_only));
+
+        let muted_only = "\
+Sink Input #43
+\tCorked: no
+\tMute: yes
+";
+        assert!(!parse_pactl_sink_inputs_active(muted_only));
+
+        let playing = "\
+Sink Input #42
+\tCorked: yes
+\tMute: no
+Sink Input #44
+\tCorked: no
+\tMute: no
+";
+        assert!(parse_pactl_sink_inputs_active(playing));
     }
 }

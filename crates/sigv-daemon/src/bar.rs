@@ -43,11 +43,128 @@ const ICON_VOL_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="
   <line x1="14.2" y1="4.2" x2="14.2" y2="11.8"/>
 </svg>"##;
 
-const ICON_BAT_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="#ffffff" stroke-width="1.5" stroke-linecap="square" stroke-linejoin="miter">
-  <rect x="1.5" y="4" width="11.5" height="8"/>
-  <rect x="13.5" y="6.2" width="1.5" height="3.6" fill="#ffffff" stroke="none"/>
-  <rect x="3.5" y="6" width="6" height="4" fill="#ffffff" stroke="none"/>
+const ICON_MUTE_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="#ffffff" stroke-width="1.5" stroke-linecap="square" stroke-linejoin="miter">
+  <path d="M2.5 6 H5.5 L9.5 3 V13 L5.5 10 H2.5 Z"/>
+  <line x1="11.5" y1="6" x2="14.5" y2="10"/>
+  <line x1="14.5" y1="6" x2="11.5" y2="10"/>
 </svg>"##;
+
+const ICON_ETH_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="#ffffff" stroke-width="1.5" stroke-linecap="square" stroke-linejoin="miter">
+  <rect x="2" y="3" width="12" height="7"/>
+  <line x1="8" y1="10" x2="8" y2="13"/>
+  <line x1="4.5" y1="13" x2="11.5" y2="13"/>
+</svg>"##;
+
+/// Pure-Quad 0px dynamic battery indicator (zero SVG atlas churn, pixel-snapped at any scale).
+/// Reflects exact `0..=100%` fill level, charging state (accented shell/fill + live terminal),
+/// and low-battery warning (`<= 20%` while discharging).
+pub(crate) fn dynamic_battery_icon(
+    pct: u32,
+    charging: bool,
+    on_battery: bool,
+    size_px: f32,
+    v2: &V2Tokens,
+) -> Element {
+    let pct_clamped = pct.min(100);
+    let low_alert = !charging && on_battery && pct_clamped <= 20;
+    let (shell_col, fill_col, cap_col) = if charging {
+        (v2.sig_vivid, v2.sig_vivid, v2.sig_vivid)
+    } else if low_alert {
+        (v2.sig_tertiary, v2.sig_tertiary, v2.sig_tertiary)
+    } else if !on_battery {
+        (v2.text_secondary, v2.text_secondary, v2.text_secondary)
+    } else {
+        (v2.text_secondary, v2.text_primary, v2.text_secondary)
+    };
+
+    canvas(Arc::new(move |rect, scale, cmds| {
+        let phys = rect.snap_physical(scale);
+        if phys.w < 6 || phys.h < 4 {
+            return;
+        }
+        let stroke = snap_hairline_px(1.25, scale);
+        let cap_w = snap_hairline_px(1.5, scale);
+        let gap = (0.5 * scale).round() as i32;
+        let body_h = (9.0 * scale).round().max((stroke * 4) as f32) as i32;
+        let body_h = body_h.min(phys.h);
+        let body_y = phys.y + (phys.h - body_h) / 2;
+        let body_x = phys.x;
+        let body_w = (phys.w - cap_w - gap).max(stroke * 4);
+
+        // 0px rectangular outer shell (4 crisp axis-aligned quads)
+        cmds.push(PaintCmd::SolidQuad {
+            rect: PhysicalRect {
+                x: body_x,
+                y: body_y,
+                w: body_w,
+                h: stroke,
+            },
+            color: shell_col,
+        });
+        cmds.push(PaintCmd::SolidQuad {
+            rect: PhysicalRect {
+                x: body_x,
+                y: body_y + body_h - stroke,
+                w: body_w,
+                h: stroke,
+            },
+            color: shell_col,
+        });
+        cmds.push(PaintCmd::SolidQuad {
+            rect: PhysicalRect {
+                x: body_x,
+                y: body_y,
+                w: stroke,
+                h: body_h,
+            },
+            color: shell_col,
+        });
+        cmds.push(PaintCmd::SolidQuad {
+            rect: PhysicalRect {
+                x: body_x + body_w - stroke,
+                y: body_y,
+                w: stroke,
+                h: body_h,
+            },
+            color: shell_col,
+        });
+
+        // Positive terminal cap
+        let cap_h = ((body_h as f32) * 0.44).round().max(2.0) as i32;
+        let cap_y = body_y + (body_h - cap_h) / 2;
+        cmds.push(PaintCmd::SolidQuad {
+            rect: PhysicalRect {
+                x: body_x + body_w + gap,
+                y: cap_y,
+                w: cap_w,
+                h: cap_h,
+            },
+            color: cap_col,
+        });
+
+        // Proportional internal charge fill
+        let pad = snap_hairline_px(1.0, scale);
+        let inset = stroke + pad;
+        let inner_w = (body_w - inset * 2).max(0);
+        let inner_h = (body_h - inset * 2).max(0);
+        if inner_w > 0 && inner_h > 0 && pct_clamped > 0 {
+            let fill_w = ((inner_w as f32) * (pct_clamped as f32 / 100.0))
+                .round()
+                .clamp(1.0, inner_w as f32) as i32;
+            cmds.push(PaintCmd::SolidQuad {
+                rect: PhysicalRect {
+                    x: body_x + inset,
+                    y: body_y + inset,
+                    w: fill_w,
+                    h: inner_h,
+                },
+                color: fill_col,
+            });
+        }
+    }))
+    .w(size_px + 2.0)
+    .h(size_px)
+}
 
 const MEDIA_TEXT_VIEWPORT_W: f32 = 248.0;
 const MARQUEE_GAP_PX: f32 = 44.0;
@@ -486,7 +603,7 @@ pub fn build_sigv_bar(
 
     let has_media = !sys.media.title.is_empty() && sys.media.status != PlaybackStatus::Stopped;
     let show_media = config.bar.show_media_pill && (has_media || media_open);
-    let media_playing = sys.media.status == PlaybackStatus::Playing;
+    let media_playing = sys.media.is_actively_playing();
     let media_frac = if sys.media.length_us > 0 {
         (sys.media.position_us as f64 / sys.media.length_us as f64).clamp(0.0, 1.0) as f32
     } else {
@@ -835,6 +952,20 @@ pub fn build_sigv_bar(
             media_vert = apply_active_trigger(media_vert, config.bar.edge, album_tint, album_v);
         }
 
+        let is_wired =
+            sys.network.connected && sys.network.primary_type.contains("ethernet");
+        let (net_icon_key, net_icon_svg, net_icon_col) = if is_wired {
+            ("eth", ICON_ETH_SVG, v2.text_secondary)
+        } else if sys.network.wifi_enabled && sys.network.connected {
+            ("wifi", ICON_WIFI_SVG, v2.text_secondary)
+        } else {
+            ("wifi", ICON_WIFI_SVG, v2.text_muted)
+        };
+        let (vol_icon_key, vol_icon_svg, vol_icon_col) = if muted || volume_pct == 0 {
+            ("vol-mute", ICON_MUTE_SVG, v2.sig_tertiary)
+        } else {
+            ("vol", ICON_VOL_SVG, v2.text_secondary)
+        };
         let mut ctrl_col = col()
             .w(logical_w)
             .py(9.0)
@@ -843,11 +974,17 @@ pub fn build_sigv_bar(
             .hover_bg(v2.elev_sub)
             .id(WidgetId::StatusCluster)
             .children([
-                svg_icon("wifi", ICON_WIFI_SVG, 14.0, v2.text_secondary),
-                svg_icon("vol", ICON_VOL_SVG, 14.0, v2.text_secondary),
+                svg_icon(net_icon_key, net_icon_svg, 14.0, net_icon_col),
+                svg_icon(vol_icon_key, vol_icon_svg, 14.0, vol_icon_col),
             ]);
-        if bat_pct.is_some() {
-            ctrl_col = ctrl_col.child(svg_icon("bat", ICON_BAT_SVG, 14.0, v2.text_secondary));
+        if let Some(pct) = bat_pct {
+            ctrl_col = ctrl_col.child(dynamic_battery_icon(
+                pct,
+                sys.battery.charging,
+                sys.battery.on_battery,
+                14.0,
+                &v2,
+            ));
         }
         if control_open {
             ctrl_col = apply_active_trigger(ctrl_col, config.bar.edge, v2.tint, v2.sig_vivid);
@@ -1225,6 +1362,19 @@ pub fn build_sigv_bar(
     } else {
         v2.text_primary
     };
+    let is_wired = sys.network.connected && sys.network.primary_type.contains("ethernet");
+    let (net_icon_key, net_icon_svg, net_icon_col) = if is_wired {
+        ("eth", ICON_ETH_SVG, v2.text_secondary)
+    } else if sys.network.wifi_enabled && sys.network.connected {
+        ("wifi", ICON_WIFI_SVG, v2.text_secondary)
+    } else {
+        ("wifi", ICON_WIFI_SVG, v2.text_muted)
+    };
+    let (vol_icon_key, vol_icon_svg, vol_icon_col) = if muted || volume_pct == 0 {
+        ("vol-mute", ICON_MUTE_SVG, v2.sig_tertiary)
+    } else {
+        ("vol", ICON_VOL_SVG, v2.text_secondary)
+    };
     let mut ctrl_zone = row()
         .h(logical_h)
         .px(12.0)
@@ -1233,24 +1383,27 @@ pub fn build_sigv_bar(
         .hover_bg(v2.elev_sub)
         .id(WidgetId::StatusCluster)
         .children([
-            svg_icon(
-                "wifi",
-                ICON_WIFI_SVG,
-                14.0,
-                if sys.network.wifi_enabled {
-                    v2.text_secondary
-                } else {
-                    v2.text_muted
-                },
-            ),
+            svg_icon(net_icon_key, net_icon_svg, 14.0, net_icon_col),
             row().align_center().gap(5.0).children([
-                svg_icon("vol", ICON_VOL_SVG, 14.0, v2.text_secondary),
+                svg_icon(vol_icon_key, vol_icon_svg, 14.0, vol_icon_col),
                 text(vol_str, FontRole::Mono, 11.5, vol_col),
             ]),
         ]);
     if let Some(pct) = bat_pct {
+        let low_alert = !sys.battery.charging && sys.battery.on_battery && pct <= 20;
+        let bat_text_col = if low_alert {
+            v2.sig_tertiary
+        } else {
+            v2.text_primary
+        };
         ctrl_zone = ctrl_zone.child(row().align_center().gap(5.0).children([
-            svg_icon("bat", ICON_BAT_SVG, 14.0, v2.text_secondary),
+            dynamic_battery_icon(
+                pct,
+                sys.battery.charging,
+                sys.battery.on_battery,
+                14.0,
+                &v2,
+            ),
             text(
                 if sys.battery.charging {
                     format!("+{pct}%")
@@ -1259,7 +1412,7 @@ pub fn build_sigv_bar(
                 },
                 FontRole::Mono,
                 11.5,
-                v2.text_primary,
+                bat_text_col,
             ),
         ]));
     }
@@ -1659,5 +1812,47 @@ mod tests {
         w4.observe_media(long_jp, "Sound Art of Nature", false, BarEdge::Bottom, t_mid);
         assert!(!w4.is_marquee_scrolling(motion, t_mid + Duration::from_secs(1)));
         assert!(w4.marquee_wake_ms(motion, t_mid + Duration::from_secs(1)).is_none());
+    }
+
+    #[test]
+    fn dynamic_battery_icon_scales_fill_width_and_applies_semantic_colors() {
+        let tokens = static_preset(ChromaScheme::Obsidian)
+            .for_polarity(ChromaPolarity::Dark)
+            .clone();
+        let cfg = SigvConfig::default();
+        let v2 = V2Tokens::from_polarity(
+            &tokens,
+            cfg.theme.polarity,
+            cfg.theme.material,
+            cfg.theme.grain_opacity,
+        );
+        let mut engine = sigv_render::atlas::TextAndAtlasEngine::new();
+        let extract_fill = |pct: u32, charging: bool, on_battery: bool, engine: &mut sigv_render::atlas::TextAndAtlasEngine| {
+            let el = dynamic_battery_icon(pct, charging, on_battery, 14.0, &v2);
+            let scene = sigv_render::layout::compute_scene(el, Some(16.0), Some(14.0), 2.0, None, engine);
+            let quads: Vec<(i32, Rgba8)> = scene
+                .commands
+                .iter()
+                .filter_map(|cmd| match cmd {
+                    PaintCmd::SolidQuad { rect, color } => Some((rect.w, *color)),
+                    _ => None,
+                })
+                .collect();
+            quads
+        };
+
+        let q0 = extract_fill(0, false, true, &mut engine);
+        let q15 = extract_fill(15, false, true, &mut engine);
+        let q50 = extract_fill(50, false, true, &mut engine);
+        let q100 = extract_fill(100, false, true, &mut engine);
+        let q_chg = extract_fill(60, true, false, &mut engine);
+
+        assert_eq!(q0.len(), 5, "0% draws shell + cap only (no fill quad)");
+        assert_eq!(q15.len(), 6);
+        assert_eq!(q50.len(), 6);
+        assert_eq!(q100.len(), 6);
+        assert!(q15[5].0 < q50[5].0 && q50[5].0 < q100[5].0);
+        assert_eq!(q15[5].1, v2.sig_tertiary, "low battery uses alert color");
+        assert_eq!(q_chg[5].1, v2.sig_vivid, "charging uses vivid accent");
     }
 }

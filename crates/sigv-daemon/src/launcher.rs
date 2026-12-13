@@ -2246,20 +2246,139 @@ impl LauncherController {
     }
 }
 
-/// Spawn a desktop application command detached from `sigv-daemon`.
+/// Tokenize a Freedesktop Desktop Entry `Exec=` string safely without invoking a shell.
+///
+/// Honors double quotes (with `\"`, `` \` ``, `\$`, `\\` unescaping), single quotes,
+/// backslash escapes outside quotes, and strips Freedesktop field codes (`%u`, `%U`, `%f`,
+/// `%F`, `%i`, `%c`, `%k`, `%d`, `%D`, `%n`, `%N`, `%v`, `%m`, unescaping `%%` -> `%`).
+pub fn parse_desktop_exec(raw_exec: &str) -> Vec<String> {
+    let mut raw_tokens: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut in_token = false;
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut chars = raw_exec.chars().peekable();
+
+    while let Some(ch) = chars.next() {
+        if in_double {
+            match ch {
+                '"' => in_double = false,
+                '\\' => {
+                    if let Some(next) = chars.next() {
+                        cur.push(next);
+                    }
+                }
+                _ => cur.push(ch),
+            }
+        } else if in_single {
+            if ch == '\'' {
+                in_single = false;
+            } else {
+                cur.push(ch);
+            }
+        } else {
+            match ch {
+                '"' => {
+                    in_double = true;
+                    in_token = true;
+                }
+                '\'' => {
+                    in_single = true;
+                    in_token = true;
+                }
+                '\\' => {
+                    in_token = true;
+                    if let Some(next) = chars.next() {
+                        cur.push(next);
+                    }
+                }
+                c if c.is_whitespace() => {
+                    if in_token {
+                        raw_tokens.push(std::mem::take(&mut cur));
+                        in_token = false;
+                    }
+                }
+                _ => {
+                    in_token = true;
+                    cur.push(ch);
+                }
+            }
+        }
+    }
+    if in_token {
+        raw_tokens.push(cur);
+    }
+
+    let mut out = Vec::with_capacity(raw_tokens.len());
+    for tok in raw_tokens {
+        if matches!(
+            tok.as_str(),
+            "%u" | "%U" | "%f" | "%F" | "%i" | "%c" | "%k" | "%d" | "%D" | "%n" | "%N" | "%v"
+                | "%m"
+        ) {
+            continue;
+        }
+        // Strip embedded field codes inside compound args (e.g. `--url=%u`) and unescape `%%`.
+        let mut cleaned = String::with_capacity(tok.len());
+        let mut it = tok.chars().peekable();
+        while let Some(ch) = it.next() {
+            if ch == '%'
+                && let Some(&next) = it.peek()
+            {
+                if next == '%' {
+                    cleaned.push('%');
+                    it.next();
+                    continue;
+                }
+                if matches!(
+                    next,
+                    'u' | 'U' | 'f' | 'F' | 'i' | 'c' | 'k' | 'd' | 'D' | 'n' | 'N' | 'v' | 'm'
+                ) {
+                    it.next();
+                    continue;
+                }
+            }
+            cleaned.push(ch);
+        }
+        if !cleaned.is_empty() {
+            out.push(cleaned);
+        }
+    }
+    out
+}
+
+/// Spawn a desktop application command directly (no `sh -c` shell injection, reaped off-thread).
 pub fn spawn_detached_exec(raw_exec: &str) {
-    let cleaned: Vec<&str> = raw_exec
-        .split_whitespace()
-        .filter(|tok| !matches!(*tok, "%u" | "%U" | "%f" | "%F" | "%i" | "%c" | "%k"))
-        .collect();
-    if cleaned.is_empty() {
+    let tokens = parse_desktop_exec(raw_exec);
+    if tokens.is_empty() {
+        return;
+    }
+
+    // Handle standard desktop entries prefixed with `env KEY=VAL ... <bin> <args>`.
+    let mut env_pairs: Vec<(String, String)> = Vec::new();
+    let mut idx = 0_usize;
+    if tokens[0] == "env" {
+        idx = 1;
+        while idx < tokens.len() {
+            if let Some((k, v)) = tokens[idx].split_once('=')
+                && !k.is_empty()
+                && !k.starts_with('-')
+            {
+                env_pairs.push((k.to_string(), v.to_string()));
+                idx += 1;
+            } else {
+                break;
+            }
+        }
+    }
+    if idx >= tokens.len() {
         return;
     }
 
     // Resolve sibling `sigv-settings` binary (or `$SIGV_SETTINGS_BIN`) so both dev builds
     // under `target/` and installed `/usr/bin/sigv-settings` launch identically.
-    if cleaned[0] == "sigv-settings" {
-        let bin = std::env::var_os("SIGV_SETTINGS_BIN")
+    let bin = if tokens[idx] == "sigv-settings" {
+        std::env::var_os("SIGV_SETTINGS_BIN")
             .map(PathBuf::from)
             .filter(|p| p.exists())
             .or_else(|| {
@@ -2268,21 +2387,26 @@ pub fn spawn_detached_exec(raw_exec: &str) {
                     .and_then(|exe| exe.parent().map(|d| d.join("sigv-settings")))
                     .filter(|p| p.exists())
             })
-            .unwrap_or_else(|| PathBuf::from("sigv-settings"));
-        let _ = Command::new(bin)
-            .args(&cleaned[1..])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn();
-        return;
-    }
+            .unwrap_or_else(|| PathBuf::from("sigv-settings"))
+    } else {
+        PathBuf::from(&tokens[idx])
+    };
 
-    let cmd_str = cleaned.join(" ");
-    let _ = Command::new("sh")
-        .arg("-c")
-        .arg(format!("nohup {cmd_str} >/dev/null 2>&1 &"))
-        .spawn();
+    let mut cmd = Command::new(bin);
+    cmd.args(&tokens[idx + 1..])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    for (k, v) in env_pairs {
+        cmd.env(k, v);
+    }
+    if let Ok(mut child) = cmd.spawn() {
+        let _ = std::thread::Builder::new()
+            .name("sigv-app-reaper".into())
+            .spawn(move || {
+                let _ = child.wait();
+            });
+    }
 }
 
 /// Copy a text result to the Wayland clipboard using `wl-copy` without blocking.
@@ -3518,5 +3642,22 @@ mod tests {
             lc.activate_pin_jump(0, motion, now),
             LauncherAction::FocusWindow(101)
         ));
+    }
+
+    #[test]
+    fn parses_freedesktop_exec_quotes_escapes_env_and_field_codes() {
+        assert_eq!(
+            parse_desktop_exec("env GTK_THEME=Adwaita \"/opt/My App/bin/app\" --flag 'a b' %U"),
+            vec!["env", "GTK_THEME=Adwaita", "/opt/My App/bin/app", "--flag", "a b"]
+        );
+        assert_eq!(
+            parse_desktop_exec("firefox --name \"Hello \\\"World\\\"\" %% %u %F"),
+            vec!["firefox", "--name", "Hello \"World\"", "%"]
+        );
+        // Shell metacharacters stay literal argv tokens instead of executing in `/bin/sh`.
+        assert_eq!(
+            parse_desktop_exec("kitty -e echo $(id);rm -rf /"),
+            vec!["kitty", "-e", "echo", "$(id);rm", "-rf", "/"]
+        );
     }
 }

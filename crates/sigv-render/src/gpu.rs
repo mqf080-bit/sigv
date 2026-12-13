@@ -1,6 +1,7 @@
 //! Minimal `wgpu` 0px Instanced Quad GPU pipeline (`quad.wgsl`) with premultiplied Wayland alpha.
 
 use std::ptr::NonNull;
+use std::sync::Mutex;
 
 use bytemuck::{Pod, Zeroable};
 use raw_window_handle::{
@@ -104,6 +105,12 @@ fn generate_mineral_grain_r8() -> Vec<u8> {
     buf
 }
 
+struct BackdropState {
+    key: String,
+    _texture: wgpu::Texture,
+    bind_group: wgpu::BindGroup,
+}
+
 /// Shared GPU context, atlas textures, and single 0px Instanced Quad render pipeline.
 pub struct GpuContext {
     instance: wgpu::Instance,
@@ -112,11 +119,15 @@ pub struct GpuContext {
     pub queue: wgpu::Queue,
     surface_format: wgpu::TextureFormat,
     pipeline: wgpu::RenderPipeline,
+    bind_group_layout: wgpu::BindGroupLayout,
+    sampler: wgpu::Sampler,
+    grain_sampler: wgpu::Sampler,
     globals_buffer: wgpu::Buffer,
+    instance_buffer: Mutex<Option<(wgpu::Buffer, u64)>>,
     mask_texture: wgpu::Texture,
     color_texture: wgpu::Texture,
-    _grain_texture: wgpu::Texture,
-    bind_group: wgpu::BindGroup,
+    grain_texture: wgpu::Texture,
+    backdrop: Mutex<BackdropState>,
 }
 
 impl GpuContext {
@@ -135,6 +146,11 @@ impl GpuContext {
             ..Default::default()
         }))
         .map_err(|_| GpuError::NoAdapter)?;
+        let adapter_info = adapter.get_info();
+        eprintln!(
+            "[sigv-render] GPU adapter: {} ({:?}, {:?}, {})",
+            adapter_info.name, adapter_info.device_type, adapter_info.backend, adapter_info.driver
+        );
 
         let (device, queue) =
             pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
@@ -359,45 +375,60 @@ impl GpuContext {
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 6,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
             ],
         });
 
-        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("sigv-quad-bg"),
-            layout: &bind_group_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: globals_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::Sampler(&sampler),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::TextureView(
-                        &mask_texture.create_view(&wgpu::TextureViewDescriptor::default()),
-                    ),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: wgpu::BindingResource::TextureView(
-                        &color_texture.create_view(&wgpu::TextureViewDescriptor::default()),
-                    ),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: wgpu::BindingResource::TextureView(
-                        &grain_texture.create_view(&wgpu::TextureViewDescriptor::default()),
-                    ),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 5,
-                    resource: wgpu::BindingResource::Sampler(&grain_sampler),
-                },
-            ],
+        // 1x1 dummy backdrop until a full-screen lock wallpaper (`lock-wall:*`) is presented.
+        let backdrop_texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("sigv-backdrop-tex"),
+            size: wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
         });
+        queue.write_texture(
+            backdrop_texture.as_image_copy(),
+            &[0_u8, 0, 0, 255],
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(4),
+                rows_per_image: Some(1),
+            },
+            wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+        );
+
+        let bind_group = Self::create_quad_bind_group(
+            &device,
+            &bind_group_layout,
+            &globals_buffer,
+            &sampler,
+            &mask_texture,
+            &color_texture,
+            &grain_texture,
+            &grain_sampler,
+            &backdrop_texture,
+        );
 
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("sigv-quad-wgsl"),
@@ -478,12 +509,139 @@ impl GpuContext {
             queue,
             surface_format,
             pipeline,
+            bind_group_layout,
+            sampler,
+            grain_sampler,
             globals_buffer,
+            instance_buffer: Mutex::new(None),
             mask_texture,
             color_texture,
-            _grain_texture: grain_texture,
-            bind_group,
+            grain_texture,
+            backdrop: Mutex::new(BackdropState {
+                key: String::new(),
+                _texture: backdrop_texture,
+                bind_group,
+            }),
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn create_quad_bind_group(
+        device: &wgpu::Device,
+        layout: &wgpu::BindGroupLayout,
+        globals_buffer: &wgpu::Buffer,
+        sampler: &wgpu::Sampler,
+        mask_texture: &wgpu::Texture,
+        color_texture: &wgpu::Texture,
+        grain_texture: &wgpu::Texture,
+        grain_sampler: &wgpu::Sampler,
+        backdrop_texture: &wgpu::Texture,
+    ) -> wgpu::BindGroup {
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("sigv-quad-bg"),
+            layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: globals_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(
+                        &mask_texture.create_view(&wgpu::TextureViewDescriptor::default()),
+                    ),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(
+                        &color_texture.create_view(&wgpu::TextureViewDescriptor::default()),
+                    ),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: wgpu::BindingResource::TextureView(
+                        &grain_texture.create_view(&wgpu::TextureViewDescriptor::default()),
+                    ),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: wgpu::BindingResource::Sampler(grain_sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 6,
+                    resource: wgpu::BindingResource::TextureView(
+                        &backdrop_texture.create_view(&wgpu::TextureViewDescriptor::default()),
+                    ),
+                },
+            ],
+        })
+    }
+
+    fn ensure_backdrop_texture(&self, key: &str, width: u32, height: u32, rgba: &[u8]) -> bool {
+        if width == 0 || height == 0 || rgba.len() != (width * height * 4) as usize {
+            return false;
+        }
+        let Ok(mut state) = self.backdrop.lock() else {
+            return false;
+        };
+        if state.key == key {
+            return true;
+        }
+        let tex = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("sigv-backdrop-tex"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        self.queue.write_texture(
+            tex.as_image_copy(),
+            rgba,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(width * 4),
+                rows_per_image: Some(height),
+            },
+            wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+        );
+        let bg = Self::create_quad_bind_group(
+            &self.device,
+            &self.bind_group_layout,
+            &self.globals_buffer,
+            &self.sampler,
+            &self.mask_texture,
+            &self.color_texture,
+            &self.grain_texture,
+            &self.grain_sampler,
+            &tex,
+        );
+        state.key = key.to_string();
+        state._texture = tex;
+        state.bind_group = bg;
+        true
+    }
+
+    fn current_bind_group(&self) -> wgpu::BindGroup {
+        self.backdrop
+            .lock()
+            .expect("backdrop bind group lock")
+            .bind_group
+            .clone()
     }
 
     /// Create an additional lazy `GpuSurface` sharing this `wgpu::Device` & quad pipeline.
@@ -532,6 +690,39 @@ impl GpuContext {
             })?
         };
         Ok(surface)
+    }
+
+    fn upload_instances(&self, flat_instances: &[QuadInstance]) -> Option<(wgpu::Buffer, u64)> {
+        if flat_instances.is_empty() {
+            return None;
+        }
+        let bytes = bytemuck::cast_slice(flat_instances);
+        let needed = bytes.len() as u64;
+        if let Ok(mut slot) = self.instance_buffer.lock() {
+            let needs_alloc = slot.as_ref().is_none_or(|(_, cap)| *cap < needed);
+            if needs_alloc {
+                let cap = needed.next_power_of_two().max(4096);
+                let buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("sigv-quad-instances"),
+                    size: cap,
+                    usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+                *slot = Some((buf, cap));
+            }
+            if let Some((buf, _)) = slot.as_ref() {
+                self.queue.write_buffer(buf, 0, bytes);
+                return Some((buf.clone(), needed));
+            }
+        }
+        let buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("sigv-quad-instances"),
+            size: needed,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        self.queue.write_buffer(&buf, 0, bytes);
+        Some((buf, needed))
     }
 
     fn flush_atlas_uploads(&self, engine: &mut TextAndAtlasEngine) {
@@ -614,6 +805,266 @@ impl GpuContext {
         );
     }
 
+    /// Encode `PaintCmd`s into clipped `QuadInstance` ranges. If either atlas resets mid-frame,
+    /// re-encodes once against the freshly cleared atlas so no quad ever references stale UVs.
+    fn encode_quad_batches(
+        &self,
+        phys_w: u32,
+        phys_h: u32,
+        commands: &[PaintCmd],
+        transform: FrameTransform,
+        engine: &mut TextAndAtlasEngine,
+    ) -> (Vec<QuadInstance>, Vec<(PhysicalRect, std::ops::Range<u32>)>) {
+        let full_scissor = PhysicalRect {
+            x: 0,
+            y: 0,
+            w: phys_w as i32,
+            h: phys_h as i32,
+        };
+        let root_scissor = match transform.curtain_clip {
+            Some(c) => intersect_phys(full_scissor, c),
+            None => full_scissor,
+        };
+        let dx = transform.offset_x_px;
+        let dy = transform.offset_y_px;
+        let opacity = transform.opacity;
+
+        let push_quad = |batches: &mut Vec<(PhysicalRect, Vec<QuadInstance>)>,
+                         clip: PhysicalRect,
+                         quad: QuadInstance| {
+            if let Some(last) = batches.last_mut()
+                && last.0 == clip
+            {
+                last.1.push(quad);
+            } else {
+                batches.push((clip, vec![quad]));
+            }
+        };
+
+        let mut batches: Vec<(PhysicalRect, Vec<QuadInstance>)> = Vec::new();
+        for _pass in 0..2 {
+            let start_epochs = engine.atlas_epochs();
+            let mut clip_stack = vec![root_scissor];
+            batches.clear();
+            batches.push((root_scissor, Vec::new()));
+
+            for cmd in commands {
+                match cmd {
+                    PaintCmd::PushClip(c) => {
+                        let shifted = PhysicalRect {
+                            x: c.x + dx.round() as i32,
+                            y: c.y + dy.round() as i32,
+                            w: c.w,
+                            h: c.h,
+                        };
+                        let parent = *clip_stack.last().unwrap_or(&root_scissor);
+                        clip_stack.push(intersect_phys(parent, shifted));
+                    }
+                    PaintCmd::PopClip => {
+                        if clip_stack.len() > 1 {
+                            clip_stack.pop();
+                        }
+                    }
+                    PaintCmd::SolidQuad { rect, color } => {
+                        if rect.w <= 0 || rect.h <= 0 || color.a == 0 {
+                            continue;
+                        }
+                        let clip = *clip_stack.last().unwrap_or(&root_scissor);
+                        push_quad(
+                            &mut batches,
+                            clip,
+                            QuadInstance {
+                                rect: [
+                                    rect.x as f32 + dx,
+                                    rect.y as f32 + dy,
+                                    rect.w as f32,
+                                    rect.h as f32,
+                                ],
+                                uv: [0.0, 0.0, 1.0, 1.0],
+                                color: rgba_to_srgb_f32(*color, opacity),
+                                mode: 0,
+                                _pad: [0; 3],
+                            },
+                        );
+                    }
+                    PaintCmd::GrainQuad { rect, color } => {
+                        if rect.w <= 0 || rect.h <= 0 || color.a == 0 {
+                            continue;
+                        }
+                        let clip = *clip_stack.last().unwrap_or(&root_scissor);
+                        push_quad(
+                            &mut batches,
+                            clip,
+                            QuadInstance {
+                                rect: [
+                                    rect.x as f32 + dx,
+                                    rect.y as f32 + dy,
+                                    rect.w as f32,
+                                    rect.h as f32,
+                                ],
+                                uv: [0.0, 0.0, 1.0, 1.0],
+                                color: rgba_to_srgb_f32(*color, opacity),
+                                mode: 3,
+                                _pad: [0; 3],
+                            },
+                        );
+                    }
+                    PaintCmd::TextRun {
+                        origin_x_px,
+                        origin_y_px,
+                        buffer,
+                        color,
+                    } => {
+                        let clip = *clip_stack.last().unwrap_or(&root_scissor);
+                        let tint = rgba_to_srgb_f32(*color, opacity);
+                        for run in buffer.layout_runs() {
+                            let line_y = origin_y_px + run.line_y;
+                            for glyph in run.glyphs {
+                                let physical = glyph.physical((*origin_x_px, line_y), 1.0);
+                                if let Some(cached) = engine.ensure_glyph(physical.cache_key) {
+                                    let gx = (physical.x + cached.left) as f32 + dx;
+                                    let gy = (physical.y - cached.top) as f32 + dy;
+                                    let r = cached.region;
+                                    push_quad(
+                                        &mut batches,
+                                        clip,
+                                        QuadInstance {
+                                            rect: [gx, gy, r.width as f32, r.height as f32],
+                                            uv: [r.u0, r.v0, r.u1, r.v1],
+                                            color: if cached.is_color {
+                                                [1.0, 1.0, 1.0, tint[3]]
+                                            } else {
+                                                tint
+                                            },
+                                            mode: if cached.is_color { 2 } else { 1 },
+                                            _pad: [0; 3],
+                                        },
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    PaintCmd::SvgIcon {
+                        rect,
+                        key,
+                        svg,
+                        color,
+                    } => {
+                        if rect.w <= 0 || rect.h <= 0 {
+                            continue;
+                        }
+                        let size = rect.w.min(rect.h).max(8) as u32;
+                        if let Some(r) = engine.ensure_svg_icon(key, svg, size) {
+                            let clip = *clip_stack.last().unwrap_or(&root_scissor);
+                            let side = size as i32;
+                            let ox = rect.x + (rect.w - side) / 2;
+                            let oy = rect.y + (rect.h - side) / 2;
+                            push_quad(
+                                &mut batches,
+                                clip,
+                                QuadInstance {
+                                    rect: [
+                                        ox as f32 + dx,
+                                        oy as f32 + dy,
+                                        side as f32,
+                                        side as f32,
+                                    ],
+                                    uv: [r.u0, r.v0, r.u1, r.v1],
+                                    color: rgba_to_srgb_f32(*color, opacity),
+                                    mode: 2,
+                                    _pad: [0; 3],
+                                },
+                            );
+                        }
+                    }
+                    PaintCmd::RgbaImage {
+                        rect,
+                        key,
+                        width,
+                        height,
+                        rgba,
+                    } => {
+                        if rect.w <= 0 || rect.h <= 0 {
+                            continue;
+                        }
+                        if key.starts_with("lock-wall:") {
+                            if self.ensure_backdrop_texture(key, *width, *height, rgba) {
+                                let clip = *clip_stack.last().unwrap_or(&root_scissor);
+                                push_quad(
+                                    &mut batches,
+                                    clip,
+                                    QuadInstance {
+                                        rect: [
+                                            rect.x as f32 + dx,
+                                            rect.y as f32 + dy,
+                                            rect.w as f32,
+                                            rect.h as f32,
+                                        ],
+                                        uv: [0.0, 0.0, 1.0, 1.0],
+                                        color: [1.0, 1.0, 1.0, opacity.clamp(0.0, 1.0)],
+                                        mode: 4,
+                                        _pad: [0; 3],
+                                    },
+                                );
+                            }
+                            continue;
+                        }
+                        let (ox, oy, dw, dh) =
+                            if *width == *height && (rect.w - rect.h).abs() <= 1 {
+                                let side = rect.w.min(rect.h);
+                                (
+                                    rect.x + (rect.w - side) / 2,
+                                    rect.y + (rect.h - side) / 2,
+                                    side,
+                                    side,
+                                )
+                            } else {
+                                (rect.x, rect.y, rect.w, rect.h)
+                            };
+                        if let Some(r) = engine.ensure_rgba_image(
+                            key,
+                            *width,
+                            *height,
+                            rgba,
+                            dw as u32,
+                            dh as u32,
+                        ) {
+                            let clip = *clip_stack.last().unwrap_or(&root_scissor);
+                            push_quad(
+                                &mut batches,
+                                clip,
+                                QuadInstance {
+                                    rect: [ox as f32 + dx, oy as f32 + dy, dw as f32, dh as f32],
+                                    uv: [r.u0, r.v0, r.u1, r.v1],
+                                    color: [1.0, 1.0, 1.0, opacity.clamp(0.0, 1.0)],
+                                    mode: 2,
+                                    _pad: [0; 3],
+                                },
+                            );
+                        }
+                    }
+                }
+            }
+
+            if engine.atlas_epochs() == start_epochs {
+                break;
+            }
+        }
+
+        let mut flat_instances: Vec<QuadInstance> = Vec::new();
+        let mut draw_ranges: Vec<(PhysicalRect, std::ops::Range<u32>)> = Vec::new();
+        for (clip, mut insts) in batches {
+            if insts.is_empty() {
+                continue;
+            }
+            let start = flat_instances.len() as u32;
+            flat_instances.append(&mut insts);
+            let end = flat_instances.len() as u32;
+            draw_ranges.push((clip, start..end));
+        }
+        (flat_instances, draw_ranges)
+    }
+
     /// Encode and present a full `PaintCmd` batch onto `target` in minimal instanced draw calls.
     pub fn render_commands(
         &self,
@@ -629,204 +1080,8 @@ impl GpuContext {
         }
         target.ensure_configured(&self.device, phys_w, phys_h);
 
-        let full_scissor = PhysicalRect {
-            x: 0,
-            y: 0,
-            w: phys_w as i32,
-            h: phys_h as i32,
-        };
-        let root_scissor = match transform.curtain_clip {
-            Some(c) => intersect_phys(full_scissor, c),
-            None => full_scissor,
-        };
-        let dx = transform.offset_x_px;
-        let dy = transform.offset_y_px;
-        let opacity = transform.opacity;
-
-        let mut clip_stack = vec![root_scissor];
-        let mut batches: Vec<(PhysicalRect, Vec<QuadInstance>)> = vec![(root_scissor, Vec::new())];
-
-        let push_quad = |batches: &mut Vec<(PhysicalRect, Vec<QuadInstance>)>,
-                         clip: PhysicalRect,
-                         quad: QuadInstance| {
-            if let Some(last) = batches.last_mut()
-                && last.0 == clip
-            {
-                last.1.push(quad);
-            } else {
-                batches.push((clip, vec![quad]));
-            }
-        };
-
-        for cmd in commands {
-            match cmd {
-                PaintCmd::PushClip(c) => {
-                    let shifted = PhysicalRect {
-                        x: c.x + dx.round() as i32,
-                        y: c.y + dy.round() as i32,
-                        w: c.w,
-                        h: c.h,
-                    };
-                    let parent = *clip_stack.last().unwrap_or(&root_scissor);
-                    clip_stack.push(intersect_phys(parent, shifted));
-                }
-                PaintCmd::PopClip => {
-                    if clip_stack.len() > 1 {
-                        clip_stack.pop();
-                    }
-                }
-                PaintCmd::SolidQuad { rect, color } => {
-                    if rect.w <= 0 || rect.h <= 0 || color.a == 0 {
-                        continue;
-                    }
-                    let clip = *clip_stack.last().unwrap_or(&root_scissor);
-                    push_quad(
-                        &mut batches,
-                        clip,
-                        QuadInstance {
-                            rect: [
-                                rect.x as f32 + dx,
-                                rect.y as f32 + dy,
-                                rect.w as f32,
-                                rect.h as f32,
-                            ],
-                            uv: [0.0, 0.0, 1.0, 1.0],
-                            color: rgba_to_srgb_f32(*color, opacity),
-                            mode: 0,
-                            _pad: [0; 3],
-                        },
-                    );
-                }
-                PaintCmd::GrainQuad { rect, color } => {
-                    if rect.w <= 0 || rect.h <= 0 || color.a == 0 {
-                        continue;
-                    }
-                    let clip = *clip_stack.last().unwrap_or(&root_scissor);
-                    push_quad(
-                        &mut batches,
-                        clip,
-                        QuadInstance {
-                            rect: [
-                                rect.x as f32 + dx,
-                                rect.y as f32 + dy,
-                                rect.w as f32,
-                                rect.h as f32,
-                            ],
-                            uv: [0.0, 0.0, 1.0, 1.0],
-                            color: rgba_to_srgb_f32(*color, opacity),
-                            mode: 3,
-                            _pad: [0; 3],
-                        },
-                    );
-                }
-                PaintCmd::TextRun {
-                    origin_x_px,
-                    origin_y_px,
-                    buffer,
-                    color,
-                } => {
-                    let clip = *clip_stack.last().unwrap_or(&root_scissor);
-                    let tint = rgba_to_srgb_f32(*color, opacity);
-                    for run in buffer.layout_runs() {
-                        let line_y = origin_y_px + run.line_y;
-                        for glyph in run.glyphs {
-                            let physical = glyph.physical((*origin_x_px, line_y), 1.0);
-                            if let Some(cached) = engine.ensure_glyph(physical.cache_key) {
-                                let gx = (physical.x + cached.left) as f32 + dx;
-                                let gy = (physical.y - cached.top) as f32 + dy;
-                                let r = cached.region;
-                                push_quad(
-                                    &mut batches,
-                                    clip,
-                                    QuadInstance {
-                                        rect: [gx, gy, r.width as f32, r.height as f32],
-                                        uv: [r.u0, r.v0, r.u1, r.v1],
-                                        color: if cached.is_color {
-                                            [1.0, 1.0, 1.0, tint[3]]
-                                        } else {
-                                            tint
-                                        },
-                                        mode: if cached.is_color { 2 } else { 1 },
-                                        _pad: [0; 3],
-                                    },
-                                );
-                            }
-                        }
-                    }
-                }
-                PaintCmd::SvgIcon {
-                    rect,
-                    key,
-                    svg,
-                    color,
-                } => {
-                    if rect.w <= 0 || rect.h <= 0 {
-                        continue;
-                    }
-                    let size = rect.w.min(rect.h).max(8) as u32;
-                    if let Some(r) = engine.ensure_svg_icon(key, svg, size) {
-                        let clip = *clip_stack.last().unwrap_or(&root_scissor);
-                        let side = size as i32;
-                        let ox = rect.x + (rect.w - side) / 2;
-                        let oy = rect.y + (rect.h - side) / 2;
-                        push_quad(
-                            &mut batches,
-                            clip,
-                            QuadInstance {
-                                rect: [
-                                    ox as f32 + dx,
-                                    oy as f32 + dy,
-                                    side as f32,
-                                    side as f32,
-                                ],
-                                uv: [r.u0, r.v0, r.u1, r.v1],
-                                color: rgba_to_srgb_f32(*color, opacity),
-                                mode: 2,
-                                _pad: [0; 3],
-                            },
-                        );
-                    }
-                }
-                PaintCmd::RgbaImage {
-                    rect,
-                    key,
-                    width,
-                    height,
-                    rgba,
-                } => {
-                    if rect.w <= 0 || rect.h <= 0 {
-                        continue;
-                    }
-                    let (ox, oy, dw, dh) = if *width == *height && (rect.w - rect.h).abs() <= 1 {
-                        let side = rect.w.min(rect.h);
-                        (
-                            rect.x + (rect.w - side) / 2,
-                            rect.y + (rect.h - side) / 2,
-                            side,
-                            side,
-                        )
-                    } else {
-                        (rect.x, rect.y, rect.w, rect.h)
-                    };
-                    if let Some(r) =
-                        engine.ensure_rgba_image(key, *width, *height, rgba, dw as u32, dh as u32)
-                    {
-                        let clip = *clip_stack.last().unwrap_or(&root_scissor);
-                        push_quad(
-                            &mut batches,
-                            clip,
-                            QuadInstance {
-                                rect: [ox as f32 + dx, oy as f32 + dy, dw as f32, dh as f32],
-                                uv: [r.u0, r.v0, r.u1, r.v1],
-                                color: [1.0, 1.0, 1.0, opacity.clamp(0.0, 1.0)],
-                                mode: 2,
-                                _pad: [0; 3],
-                            },
-                        );
-                    }
-                }
-            }
-        }
+        let (flat_instances, draw_ranges) =
+            self.encode_quad_batches(phys_w, phys_h, commands, transform, engine);
 
         // Upload any newly rasterized glyphs/icons before submitting the render pass
         self.flush_atlas_uploads(engine);
@@ -838,31 +1093,8 @@ impl GpuContext {
         self.queue
             .write_buffer(&self.globals_buffer, 0, bytemuck::bytes_of(&globals));
 
-        let mut flat_instances: Vec<QuadInstance> = Vec::new();
-        let mut draw_ranges: Vec<(PhysicalRect, std::ops::Range<u32>)> = Vec::new();
-        for (clip, mut insts) in batches {
-            if insts.is_empty() {
-                continue;
-            }
-            let start = flat_instances.len() as u32;
-            flat_instances.append(&mut insts);
-            let end = flat_instances.len() as u32;
-            draw_ranges.push((clip, start..end));
-        }
-
-        let instance_buffer = if !flat_instances.is_empty() {
-            let bytes = bytemuck::cast_slice(&flat_instances);
-            let buf = self.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("sigv-quad-instances"),
-                size: bytes.len() as u64,
-                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
-            self.queue.write_buffer(&buf, 0, bytes);
-            Some(buf)
-        } else {
-            None
-        };
+        let instance_buffer = self.upload_instances(&flat_instances);
+        let bind_group = self.current_bind_group();
 
         let frame = match target.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(tex)
@@ -911,10 +1143,10 @@ impl GpuContext {
                 multiview_mask: None,
             });
 
-            if let Some(ibuf) = &instance_buffer {
+            if let Some((ibuf, byte_len)) = &instance_buffer {
                 pass.set_pipeline(&self.pipeline);
-                pass.set_bind_group(0, &self.bind_group, &[]);
-                pass.set_vertex_buffer(0, ibuf.slice(..));
+                pass.set_bind_group(0, &bind_group, &[]);
+                pass.set_vertex_buffer(0, ibuf.slice(0..*byte_len));
 
                 for (clip, range) in draw_ranges {
                     let sx = clip.x.clamp(0, phys_w as i32) as u32;
@@ -950,188 +1182,8 @@ impl GpuContext {
             return Ok(Vec::new());
         }
 
-        let full_scissor = PhysicalRect {
-            x: 0,
-            y: 0,
-            w: phys_w as i32,
-            h: phys_h as i32,
-        };
-        let root_scissor = match transform.curtain_clip {
-            Some(c) => intersect_phys(full_scissor, c),
-            None => full_scissor,
-        };
-        let dx = transform.offset_x_px;
-        let dy = transform.offset_y_px;
-        let opacity = transform.opacity;
-
-        let mut clip_stack = vec![root_scissor];
-        let mut batches: Vec<(PhysicalRect, Vec<QuadInstance>)> = vec![(root_scissor, Vec::new())];
-        let push_quad = |batches: &mut Vec<(PhysicalRect, Vec<QuadInstance>)>,
-                         clip: PhysicalRect,
-                         quad: QuadInstance| {
-            if let Some(last) = batches.last_mut()
-                && last.0 == clip
-            {
-                last.1.push(quad);
-            } else {
-                batches.push((clip, vec![quad]));
-            }
-        };
-
-        for cmd in commands {
-            match cmd {
-                PaintCmd::PushClip(c) => {
-                    let shifted = PhysicalRect {
-                        x: c.x + dx.round() as i32,
-                        y: c.y + dy.round() as i32,
-                        w: c.w,
-                        h: c.h,
-                    };
-                    let parent = *clip_stack.last().unwrap_or(&root_scissor);
-                    clip_stack.push(intersect_phys(parent, shifted));
-                }
-                PaintCmd::PopClip => {
-                    if clip_stack.len() > 1 {
-                        clip_stack.pop();
-                    }
-                }
-                PaintCmd::SolidQuad { rect, color } => {
-                    if rect.w <= 0 || rect.h <= 0 || color.a == 0 {
-                        continue;
-                    }
-                    let clip = *clip_stack.last().unwrap_or(&root_scissor);
-                    push_quad(
-                        &mut batches,
-                        clip,
-                        QuadInstance {
-                            rect: [rect.x as f32 + dx, rect.y as f32 + dy, rect.w as f32, rect.h as f32],
-                            uv: [0.0, 0.0, 1.0, 1.0],
-                            color: rgba_to_srgb_f32(*color, opacity),
-                            mode: 0,
-                            _pad: [0; 3],
-                        },
-                    );
-                }
-                PaintCmd::GrainQuad { rect, color } => {
-                    if rect.w <= 0 || rect.h <= 0 || color.a == 0 {
-                        continue;
-                    }
-                    let clip = *clip_stack.last().unwrap_or(&root_scissor);
-                    push_quad(
-                        &mut batches,
-                        clip,
-                        QuadInstance {
-                            rect: [rect.x as f32 + dx, rect.y as f32 + dy, rect.w as f32, rect.h as f32],
-                            uv: [0.0, 0.0, 1.0, 1.0],
-                            color: rgba_to_srgb_f32(*color, opacity),
-                            mode: 3,
-                            _pad: [0; 3],
-                        },
-                    );
-                }
-                PaintCmd::TextRun {
-                    origin_x_px,
-                    origin_y_px,
-                    buffer,
-                    color,
-                } => {
-                    let clip = *clip_stack.last().unwrap_or(&root_scissor);
-                    let tint = rgba_to_srgb_f32(*color, opacity);
-                    for run in buffer.layout_runs() {
-                        let line_y = origin_y_px + run.line_y;
-                        for glyph in run.glyphs {
-                            let physical = glyph.physical((*origin_x_px, line_y), 1.0);
-                            if let Some(cached) = engine.ensure_glyph(physical.cache_key) {
-                                let gx = (physical.x + cached.left) as f32 + dx;
-                                let gy = (physical.y - cached.top) as f32 + dy;
-                                let r = cached.region;
-                                push_quad(
-                                    &mut batches,
-                                    clip,
-                                    QuadInstance {
-                                        rect: [gx, gy, r.width as f32, r.height as f32],
-                                        uv: [r.u0, r.v0, r.u1, r.v1],
-                                        color: if cached.is_color {
-                                            [1.0, 1.0, 1.0, tint[3]]
-                                        } else {
-                                            tint
-                                        },
-                                        mode: if cached.is_color { 2 } else { 1 },
-                                        _pad: [0; 3],
-                                    },
-                                );
-                            }
-                        }
-                    }
-                }
-                PaintCmd::SvgIcon {
-                    rect,
-                    key,
-                    svg,
-                    color,
-                } => {
-                    if rect.w <= 0 || rect.h <= 0 {
-                        continue;
-                    }
-                    let size = rect.w.min(rect.h).max(8) as u32;
-                    if let Some(r) = engine.ensure_svg_icon(key, svg, size) {
-                        let clip = *clip_stack.last().unwrap_or(&root_scissor);
-                        let side = size as i32;
-                        let ox = rect.x + (rect.w - side) / 2;
-                        let oy = rect.y + (rect.h - side) / 2;
-                        push_quad(
-                            &mut batches,
-                            clip,
-                            QuadInstance {
-                                rect: [ox as f32 + dx, oy as f32 + dy, side as f32, side as f32],
-                                uv: [r.u0, r.v0, r.u1, r.v1],
-                                color: rgba_to_srgb_f32(*color, opacity),
-                                mode: 2,
-                                _pad: [0; 3],
-                            },
-                        );
-                    }
-                }
-                PaintCmd::RgbaImage {
-                    rect,
-                    key,
-                    width,
-                    height,
-                    rgba,
-                } => {
-                    if rect.w <= 0 || rect.h <= 0 {
-                        continue;
-                    }
-                    let (ox, oy, dw, dh) = if *width == *height && (rect.w - rect.h).abs() <= 1 {
-                        let side = rect.w.min(rect.h);
-                        (
-                            rect.x + (rect.w - side) / 2,
-                            rect.y + (rect.h - side) / 2,
-                            side,
-                            side,
-                        )
-                    } else {
-                        (rect.x, rect.y, rect.w, rect.h)
-                    };
-                    if let Some(r) =
-                        engine.ensure_rgba_image(key, *width, *height, rgba, dw as u32, dh as u32)
-                    {
-                        let clip = *clip_stack.last().unwrap_or(&root_scissor);
-                        push_quad(
-                            &mut batches,
-                            clip,
-                            QuadInstance {
-                                rect: [ox as f32 + dx, oy as f32 + dy, dw as f32, dh as f32],
-                                uv: [r.u0, r.v0, r.u1, r.v1],
-                                color: [1.0, 1.0, 1.0, opacity.clamp(0.0, 1.0)],
-                                mode: 2,
-                                _pad: [0; 3],
-                            },
-                        );
-                    }
-                }
-            }
-        }
+        let (flat_instances, draw_ranges) =
+            self.encode_quad_batches(phys_w, phys_h, commands, transform, engine);
 
         self.flush_atlas_uploads(engine);
 
@@ -1142,31 +1194,8 @@ impl GpuContext {
         self.queue
             .write_buffer(&self.globals_buffer, 0, bytemuck::bytes_of(&globals));
 
-        let mut flat_instances: Vec<QuadInstance> = Vec::new();
-        let mut draw_ranges: Vec<(PhysicalRect, std::ops::Range<u32>)> = Vec::new();
-        for (clip, mut insts) in batches {
-            if insts.is_empty() {
-                continue;
-            }
-            let start = flat_instances.len() as u32;
-            flat_instances.append(&mut insts);
-            let end = flat_instances.len() as u32;
-            draw_ranges.push((clip, start..end));
-        }
-
-        let instance_buffer = if !flat_instances.is_empty() {
-            let bytes = bytemuck::cast_slice(&flat_instances);
-            let buf = self.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("sigv-offscreen-instances"),
-                size: bytes.len() as u64,
-                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
-            self.queue.write_buffer(&buf, 0, bytes);
-            Some(buf)
-        } else {
-            None
-        };
+        let instance_buffer = self.upload_instances(&flat_instances);
+        let bind_group = self.current_bind_group();
 
         let out_tex = self.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("sigv-offscreen-target"),
@@ -1224,10 +1253,10 @@ impl GpuContext {
                 timestamp_writes: None,
                 multiview_mask: None,
             });
-            if let Some(ibuf) = &instance_buffer {
+            if let Some((ibuf, byte_len)) = &instance_buffer {
                 pass.set_pipeline(&self.pipeline);
-                pass.set_bind_group(0, &self.bind_group, &[]);
-                pass.set_vertex_buffer(0, ibuf.slice(..));
+                pass.set_bind_group(0, &bind_group, &[]);
+                pass.set_vertex_buffer(0, ibuf.slice(0..*byte_len));
                 for (clip, range) in draw_ranges {
                     let sx = clip.x.clamp(0, phys_w as i32) as u32;
                     let sy = clip.y.clamp(0, phys_h as i32) as u32;

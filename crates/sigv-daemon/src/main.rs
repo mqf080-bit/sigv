@@ -171,8 +171,16 @@ struct DaemonState {
     last_ws_occluded: Option<bool>,
     last_notified_net: Option<NetworkSnapshot>,
     last_notified_bt: Option<BluetoothSnapshot>,
+    last_notified_power_profile: Option<PowerProfile>,
     last_lid_closed: Option<bool>,
+    last_sleep_prepare_seq: u64,
+    pending_sleep_release: bool,
+    lock_frame_committed: bool,
+    last_resume_seq: u64,
     pending_media_suspend: bool,
+    media_defer: MediaDeferTracker,
+    audio_live: bool,
+    next_media_sync_at: Option<Instant>,
     /// Deadline for the lock-screen suspend timeout; armed when the lock surface appears.
     lock_suspend_at: Option<Instant>,
     next_cli_notify_id: AtomicU32,
@@ -297,22 +305,74 @@ fn portal_login_uri(net: &NetworkSnapshot) -> &str {
         .unwrap_or("http://ping.archlinux.org/nm-check.txt")
 }
 
+fn is_valid_portal_uri(uri: &str) -> bool {
+    let t = uri.trim();
+    let Some(rest) = t
+        .strip_prefix("https://")
+        .or_else(|| t.strip_prefix("http://"))
+    else {
+        return false;
+    };
+    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if host.is_empty() {
+        return false;
+    }
+    !t.chars().any(|c| c.is_control() || c.is_whitespace())
+}
+
+/// Resolve the real Linux login username from process UID (`/proc/self/status` + `/etc/passwd`)
+/// rather than trusting a spoofable/unset `$USER` environment variable.
+fn resolve_real_username() -> String {
+    if let Ok(status) = fs::read_to_string("/proc/self/status")
+        && let Some(uid_str) = status
+            .lines()
+            .find_map(|l| l.strip_prefix("Uid:"))
+            .and_then(|rest| rest.split_whitespace().next())
+        && let Ok(passwd) = fs::read_to_string("/etc/passwd")
+    {
+        for line in passwd.lines() {
+            let mut fields = line.split(':');
+            let Some(name) = fields.next() else { continue };
+            let _pw = fields.next();
+            let Some(uid) = fields.next() else { continue };
+            if uid == uid_str && !name.trim().is_empty() {
+                return name.to_string();
+            }
+        }
+    }
+    if let Ok(out) = std::process::Command::new("id").arg("-un").output()
+        && out.status.success()
+    {
+        let name = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if !name.is_empty() {
+            return name;
+        }
+    }
+    std::env::var("USER").unwrap_or_else(|_| "user".into())
+}
+
 /// Open the NetworkManager connectivity-check URI with the desktop browser. Captive
 /// portals normally intercept this HTTP request and serve the login page.
 fn open_captive_portal(uri: &str) -> bool {
-    if std::env::var_os("SIGV_ISOLATED").is_some() {
+    if std::env::var_os("SIGV_ISOLATED").is_some() || !is_valid_portal_uri(uri) {
         return false;
     }
+    let uri_owned = uri.trim().to_string();
     for (bin, arg) in [("xdg-open", None), ("gio", Some("open"))] {
         let mut cmd = std::process::Command::new(bin);
         if let Some(arg) = arg {
             cmd.arg(arg);
         }
-        cmd.arg(uri)
+        cmd.arg(&uri_owned)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null());
-        if cmd.spawn().is_ok() {
+        if let Ok(mut child) = cmd.spawn() {
+            let _ = thread::Builder::new()
+                .name("sigv-portal-reaper".into())
+                .spawn(move || {
+                    let _ = child.wait();
+                });
             return true;
         }
     }
@@ -406,6 +466,71 @@ fn diff_connectivity_events(
         }
     }
     out
+}
+
+#[derive(Debug, Default, Clone)]
+struct MediaDeferTracker {
+    next_probe_at: Option<Instant>,
+    last_probe_seq: u64,
+    last_track_key: (String, String),
+    last_position_us: u64,
+    stall_strikes: u8,
+}
+
+impl MediaDeferTracker {
+    fn reset(&mut self) {
+        self.next_probe_at = None;
+        self.stall_strikes = 0;
+    }
+
+    fn arm(&mut self, media: &sigv_sys::MediaSnapshot, now: Instant) {
+        self.last_probe_seq = media.probe_seq;
+        self.last_track_key = (media.player.clone(), media.title.clone());
+        self.last_position_us = media.position_us;
+        self.stall_strikes = 0;
+        self.next_probe_at = Some(now + Duration::from_secs(8));
+    }
+
+    /// Evaluate whether a deferred-sleep MPRIS player is genuinely still playing.
+    /// Returns `false` when paused/stopped, stalled (`Rate <= 0.01`), corked/silent with no
+    /// position progress, or frozen across two consecutive liveness probes.
+    fn is_playback_still_alive(&mut self, media: &sigv_sys::MediaSnapshot) -> bool {
+        if !media.is_actively_playing() {
+            return false;
+        }
+        if media.probe_seq == self.last_probe_seq {
+            return true;
+        }
+        self.last_probe_seq = media.probe_seq;
+        let track_key = (media.player.clone(), media.title.clone());
+        let track_changed = track_key != self.last_track_key;
+        let pos_advanced = media.position_us > self.last_position_us;
+        self.last_track_key = track_key;
+        self.last_position_us = media.position_us;
+
+        if media.audio_active == Some(false) && !track_changed && !pos_advanced {
+            return false;
+        }
+        if track_changed || pos_advanced || media.audio_active == Some(true) {
+            self.stall_strikes = 0;
+            return true;
+        }
+        self.stall_strikes = self.stall_strikes.saturating_add(1);
+        self.stall_strikes < 2
+    }
+}
+
+fn spawn_reaped_cmd(bin: &'static str, args: &'static [&'static str]) {
+    let _ = thread::Builder::new()
+        .name("sigv-cmd-reaper".into())
+        .spawn(move || {
+            let _ = std::process::Command::new(bin)
+                .args(args)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+        });
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -524,6 +649,8 @@ impl DaemonState {
         self.sys_bus.send(SysCommand::SetLidInhibit(need_lid_inhibit));
         self.sys_bus
             .send(SysCommand::SetInhibitLock(self.config.power.inhibit_idle_lock));
+        self.sys_bus
+            .send(SysCommand::SetSleepDelayInhibit(self.config.power.lock_on_sleep));
     }
 
     fn observe_connectivity_notifications(&mut self, now: Instant) {
@@ -531,6 +658,17 @@ impl DaemonState {
         if !sys.hydrated {
             return;
         }
+        let net_changed = self
+            .last_notified_net
+            .as_ref()
+            .is_some_and(|prev| prev != &sys.network);
+        let bt_changed = self
+            .last_notified_bt
+            .as_ref()
+            .is_some_and(|prev| prev != &sys.bluetooth);
+        let power_changed = self
+            .last_notified_power_profile
+            .is_some_and(|prev| prev != sys.power_profile);
         let portal_transition = portal_login_needed(self.last_notified_net.as_ref(), &sys.network);
         let events = diff_connectivity_events(
             self.last_notified_net.as_ref(),
@@ -540,12 +678,23 @@ impl DaemonState {
         );
         self.last_notified_net = Some(sys.network.clone());
         self.last_notified_bt = Some(sys.bluetooth.clone());
+        self.last_notified_power_profile = Some(sys.power_profile);
+        if net_changed {
+            self.notify_settings_hw_sync("network");
+        }
+        if bt_changed {
+            self.notify_settings_hw_sync("bluetooth");
+        }
+        if power_changed {
+            self.notify_settings_hw_sync("power");
+        }
         for (app_name, summary, body) in events {
             self.push_system_toast(app_name, summary, body, now);
         }
         if portal_transition {
             let uri = portal_login_uri(&sys.network).to_string();
-            let opened = open_captive_portal(&uri);
+            // Never launch a browser window behind an active lock screen.
+            let opened = !self.lock.is_active() && open_captive_portal(&uri);
             let body = if opened {
                 format!("Opened captive portal login: {uri}")
             } else {
@@ -554,31 +703,79 @@ impl DaemonState {
             self.push_system_toast("SIGV · NETWORK", "Wi-Fi Login Required", body, now);
         }
 
+        // Synchronous pre-sleep lock barrier (`logind PrepareForSleep(true)` with `sleep` delay FD):
+        // engage the lock screen and hold the delay FD until the compositor grants `locked` AND the
+        // first primary lock frame commits, eliminating any desktop flash on suspend/resume.
+        if sys.sleep_prepare_seq != self.last_sleep_prepare_seq {
+            self.last_sleep_prepare_seq = sys.sleep_prepare_seq;
+            if self.config.power.lock_on_sleep {
+                if self.lock.is_active() && self.lock_frame_committed {
+                    self.pending_sleep_release = false;
+                    self.sys_bus.send(SysCommand::ReleaseSleepDelay);
+                } else {
+                    self.pending_sleep_release = true;
+                    if !self.lock.is_active() {
+                        self.trigger_lock(now);
+                    }
+                }
+            } else {
+                self.pending_sleep_release = false;
+                self.sys_bus.send(SysCommand::ReleaseSleepDelay);
+            }
+        }
+
+        if sys.resume_seq != self.last_resume_seq {
+            self.last_resume_seq = sys.resume_seq;
+            self.pending_sleep_release = false;
+            self.pending_media_suspend = false;
+            self.media_defer.reset();
+            // Give the user a fresh lock-screen suspend window after waking from sleep.
+            self.lock_suspend_at = None;
+            // Re-anchor lid state on resume if lid is already open so a stale pre-sleep
+            // `last_lid_closed = Some(true)` can never block the next lid-close transition.
+            if !sys.battery.lid_closed && self.last_lid_closed == Some(true) {
+                self.last_lid_closed = Some(false);
+                if std::env::var_os("SIGV_ISOLATED").is_none() {
+                    spawn_reaped_cmd("niri", &["msg", "action", "power-on-monitors"]);
+                }
+            }
+        }
+
         // Evaluate AC/Battery lid-switch & media-deferred sleep state machine.
+        let media_playing = if self.pending_media_suspend {
+            self.media_defer.is_playback_still_alive(&sys.media)
+        } else {
+            sys.media.is_actively_playing()
+                && (!sys.media.title.trim().is_empty() || sys.media.length_us > 0)
+        };
         let decision = evaluate_lid_sleep_policy(
             self.last_lid_closed,
             sys.battery.lid_closed,
             sys.battery.on_battery,
-            sys.media.status == PlaybackStatus::Playing,
+            media_playing,
             self.pending_media_suspend,
             &self.config.power,
         );
         self.last_lid_closed = Some(sys.battery.lid_closed);
         let was_pending = self.pending_media_suspend;
         self.pending_media_suspend = decision.next_pending_media_suspend;
+        if !was_pending && self.pending_media_suspend {
+            self.media_defer.arm(&sys.media, now);
+        } else if !self.pending_media_suspend {
+            self.media_defer.reset();
+        }
 
         if decision.lock_screen && !self.lock.is_active() {
             self.trigger_lock(now);
         }
         if std::env::var_os("SIGV_ISOLATED").is_none() {
-            if decision.monitors_off {
-                let _ = std::process::Command::new("niri")
-                    .args(["msg", "action", "power-off-monitors"])
-                    .spawn();
+            // When suspending immediately, let `ext-session-lock-v1` commit its first lock frame
+            // on the live output and let kernel suspend power off the panel instead of blanking
+            // monitors beforehand (which stalls the lock frame callback and delays suspend 1.5s).
+            if decision.monitors_off && !decision.suspend_now {
+                spawn_reaped_cmd("niri", &["msg", "action", "power-off-monitors"]);
             } else if decision.monitors_on {
-                let _ = std::process::Command::new("niri")
-                    .args(["msg", "action", "power-on-monitors"])
-                    .spawn();
+                spawn_reaped_cmd("niri", &["msg", "action", "power-on-monitors"]);
             }
         }
         if !was_pending && decision.next_pending_media_suspend {
@@ -628,6 +825,7 @@ impl DaemonState {
     fn trigger_lock(&mut self, now: Instant) {
         let motion = self.motion_spec();
         self.close_other_panels(None, motion, now);
+        self.lock_frame_committed = false;
         self.lock.lock(now);
         self.lock_suspend_at = (self.config.power.idle_suspend_secs > 0).then(|| {
             now + Duration::from_secs(u64::from(self.config.power.idle_suspend_secs))
@@ -764,12 +962,30 @@ impl DaemonState {
         }
     }
 
+    fn notify_settings_hw_sync(&self, domain: &str) {
+        let sock = self.runtime_dir.join("settings.sock");
+        if !sock.exists() {
+            return;
+        }
+        let msg = format!("__sync_hw:{domain}");
+        let _ = thread::Builder::new()
+            .name("sigv-settings-sync".into())
+            .spawn(move || {
+                if let Ok(mut stream) = UnixStream::connect(&sock) {
+                    let _ = stream.set_write_timeout(Some(Duration::from_millis(400)));
+                    let _ = writeln!(stream, "{msg}");
+                    let _ = stream.flush();
+                }
+            });
+    }
+
     fn open_settings_page(&mut self, domain: &str, motion: MotionSpec, now: Instant) {
         self.control.close(motion, now);
         self.sync_mapped_flags();
 
         let sock = self.runtime_dir.join("settings.sock");
         if let Ok(mut stream) = UnixStream::connect(&sock) {
+            let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
             let _ = writeln!(stream, "{domain}");
             let _ = stream.flush();
             return;
@@ -784,8 +1000,60 @@ impl DaemonState {
         cmd.arg("--page")
             .arg(domain)
             .arg("--config-dir")
-            .arg(&self.config_dir);
-        let _ = cmd.spawn();
+            .arg(&self.config_dir)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        if let Ok(mut child) = cmd.spawn() {
+            let _ = thread::Builder::new()
+                .name("sigv-settings-reaper".into())
+                .spawn(move || {
+                    let _ = child.wait();
+                });
+        }
+    }
+
+    /// Unified config reload pipeline shared by `ConfigWatcher`, `sigv reload`, and Launcher.
+    fn apply_reloaded_config(&mut self, new_cfg: SigvConfig, force: bool) -> bool {
+        if !force && self.config == new_cfg {
+            return false;
+        }
+        let ics_changed = self.config.widgets.agenda_ics_urls != new_cfg.widgets.agenda_ics_urls
+            || self.config.widgets.agenda_ics_refresh_mins
+                != new_cfg.widgets.agenda_ics_refresh_mins;
+        self.config = new_cfg;
+        let comp = self.compositor.snapshot();
+        let pins = self.config.controls.launcher_pinned_apps.clone();
+        self.launcher.sync_configured_pins(pins, &comp);
+        let motion = self.motion_spec();
+        let cfg_clone = self.config.clone();
+        self.widgets
+            .sync_from_config(&cfg_clone, motion, Instant::now());
+        self.sync_mapped_flags();
+        self.sync_theme_and_wallpaper();
+        self.sync_helper_visibility();
+        self.sync_power_inhibitors();
+        self.sync_night_light(true);
+        if ics_changed {
+            let agenda_helpers: Vec<String> = self
+                .helpers
+                .iter()
+                .filter(|(_, h)| h.slot == "inbox.agenda")
+                .map(|(id, _)| id.clone())
+                .collect();
+            for hid in agenda_helpers {
+                let _ = self.send_helper_message(
+                    &hid,
+                    &DaemonToHelper::Action {
+                        id: hid.clone(),
+                        action: "refresh".into(),
+                        arg: String::new(),
+                    },
+                );
+            }
+        }
+        apply_external_wallpaper_if_needed(&self.config);
+        true
     }
 
     fn close_other_panels(&mut self, keep: Option<&SurfaceId>, motion: MotionSpec, now: Instant) {
@@ -827,7 +1095,7 @@ impl DaemonState {
         }
         if self
             .dashboard
-            .is_animating(sys.media.status == PlaybackStatus::Playing, motion, now)
+            .is_animating(sys.media.is_actively_playing(), motion, now)
         {
             count += 1;
         }
@@ -1017,11 +1285,7 @@ impl DaemonState {
             }
             LauncherAction::ReloadConfig => {
                 if let Ok(cfg) = SigvConfig::load_from_dir(&self.config_dir) {
-                    self.config = cfg;
-                    let comp = self.compositor.snapshot();
-                    self.launcher
-                        .sync_configured_pins(self.config.controls.launcher_pinned_apps.clone(), &comp);
-                    self.sync_theme_and_wallpaper();
+                    self.apply_reloaded_config(cfg, true);
                 }
             }
             LauncherAction::CopyClipboard(value) => copy_to_wayland_clipboard(&value),
@@ -1083,6 +1347,8 @@ impl DaemonState {
                     self.control.sample_telemetry_now(now);
                     let sys = self.sys_bus.snapshot();
                     self.media.sync_album_art(&sys.media);
+                    self.next_media_sync_at = None;
+                    self.sys_bus.send(SysCommand::RefreshMedia);
                 }
                 self.dashboard.toggle(motion, now);
                 self.sync_mapped_flags();
@@ -1107,8 +1373,7 @@ impl DaemonState {
                     if let Some(bri) = sigv_sys::audio::read_backlight_pct() {
                         self.control.brightness_pct = bri.clamp(1, 100);
                     }
-                    self.sys_bus.send(SysCommand::RefreshNetwork);
-                    self.sys_bus.send(SysCommand::RefreshBluetooth);
+                    self.sys_bus.send(SysCommand::RefreshHardware);
                 }
                 self.control.toggle(motion, now);
                 self.sync_mapped_flags();
@@ -1123,6 +1388,8 @@ impl DaemonState {
                     self.close_other_panels(Some(&SurfaceId::Media), motion, now);
                     let sys = self.sys_bus.snapshot();
                     self.media.sync_album_art(&sys.media);
+                    self.next_media_sync_at = None;
+                    self.sys_bus.send(SysCommand::RefreshMedia);
                 }
                 self.media.toggle(motion, now);
                 self.sync_mapped_flags();
@@ -1366,7 +1633,7 @@ mod session_action_tests {
 
 struct DaemonShellApp {
     state: Arc<Mutex<DaemonState>>,
-    widget_telemetry_dirty: bool,
+    dirty_overlays: Vec<SurfaceId>,
 }
 
 impl ShellApp for DaemonShellApp {
@@ -1460,7 +1727,8 @@ impl ShellApp for DaemonShellApp {
         let now = Instant::now();
         let guard = self.state.lock().expect("state lock");
         let comp = guard.compositor.snapshot();
-        let sys = guard.sys_bus.snapshot();
+        let mut sys = guard.sys_bus.snapshot();
+        sys.media.position_us = guard.media.effective_position_us(&sys.media, now);
         let motion = guard.motion_spec();
         let album_tokens = guard
             .media
@@ -1497,20 +1765,44 @@ impl ShellApp for DaemonShellApp {
             .w4_motion
             .observe_workspaces(&comp.workspaces, slots, motion, now);
         let bar_edge = guard.config.bar.edge;
+        let media_playing = sys.media.is_actively_playing();
         guard.w4_motion.observe_media(
             &sys.media.title,
             &sys.media.artist,
-            sys.media.status == PlaybackStatus::Playing,
+            media_playing,
             bar_edge,
             now,
         );
         guard.media.sync_album_art(&sys.media);
+        if let Some(position_us) = guard.media.take_pending_seek(now) {
+            guard
+                .sys_bus
+                .send(SysCommand::MediaSetPosition { position_us });
+        }
         let want_live_fft = guard.config.controls.fft_enabled
-            && sys.media.status == PlaybackStatus::Playing
+            && media_playing
             && (guard.media.is_mapped() || guard.dashboard.is_mapped())
-            && sigv_sys::isolation::HardwarePolicy::from_env()
-                .is_live(sigv_sys::isolation::LiveDomain::Audio);
+            && guard.audio_live;
         guard.media.sync_live_spectrum(want_live_fft);
+        // Reconcile MPRIS state periodically ONLY while the media/dashboard panel is open and
+        // reporting Playing (strictly 0Hz when closed or paused) so browsers like Zen/Firefox
+        // cannot drift on in-browser seeks or delayed/dropped pause transitions.
+        let media_panel_open =
+            guard.media.is_open_or_entering() || guard.dashboard.is_open_or_entering();
+        if media_panel_open && sys.media.status == PlaybackStatus::Playing {
+            match guard.next_media_sync_at {
+                None => {
+                    guard.next_media_sync_at = Some(now + Duration::from_millis(2500));
+                }
+                Some(deadline) if now >= deadline => {
+                    guard.next_media_sync_at = Some(now + Duration::from_millis(2500));
+                    guard.sys_bus.send(SysCommand::RefreshMedia);
+                }
+                Some(_) => {}
+            }
+        } else {
+            guard.next_media_sync_at = None;
+        }
         let bar_scale = guard.bar_scale;
         let dark_surface = guard.config.theme.polarity == Polarity::Dark;
         let ink = guard.tokens.text_primary;
@@ -1530,7 +1822,7 @@ impl ShellApp for DaemonShellApp {
                 && guard.control.telemetry_deadline_ms(now) <= 55
             {
                 guard.control.sample_telemetry_now(now);
-                changed = true;
+                self.dirty_overlays.push(SurfaceId::Dashboard);
             }
         }
         if !guard.dashboard.is_open()
@@ -1539,10 +1831,14 @@ impl ShellApp for DaemonShellApp {
             && guard.control.telemetry_deadline_ms(now) <= 55
         {
             guard.control.sample_telemetry_now(now);
-            self.widget_telemetry_dirty = true;
-            changed = true;
+            // Zero-Idle: repaint only the agenda telemetry widget without waking `sigv-bar`.
+            self.dirty_overlays.push(SurfaceId::Widget("agenda".into()));
         }
-        changed |= guard.control.tick(motion, now);
+        let (ctrl_phase, ctrl_overlay) = guard.control.tick_split(motion, now);
+        changed |= ctrl_phase;
+        if ctrl_overlay {
+            self.dirty_overlays.push(SurfaceId::Control);
+        }
         changed |= guard.media.tick(&sys.media, motion, now);
         changed |= guard.tray.sync_menu(sys.tray_menu.as_ref());
         changed |= guard.tray.tick(motion, now);
@@ -1550,6 +1846,15 @@ impl ShellApp for DaemonShellApp {
         changed |= guard.widgets.tick(motion, now);
         let cfg_clone = guard.config.clone();
         changed |= guard.lock.tick(&cfg_clone, motion, now);
+        if guard.pending_media_suspend
+            && guard
+                .media_defer
+                .next_probe_at
+                .is_some_and(|deadline| now >= deadline)
+        {
+            guard.media_defer.next_probe_at = Some(now + Duration::from_secs(10));
+            guard.sys_bus.send(SysCommand::ProbeMediaLiveness);
+        }
         if guard.lock.is_active() {
             if sys.battery.lid_closed || guard.config.power.inhibit_idle_lock {
                 guard.lock_suspend_at = None;
@@ -1593,7 +1898,7 @@ impl ShellApp for DaemonShellApp {
         }
         if let Some(spec) = guard.dashboard.overlay_spec(
             &guard.config,
-            sys.media.status == PlaybackStatus::Playing,
+            sys.media.is_actively_playing(),
             motion,
             now,
         ) {
@@ -1768,11 +2073,7 @@ impl ShellApp for DaemonShellApp {
     }
 
     fn take_dirty_overlays(&mut self) -> Vec<SurfaceId> {
-        if std::mem::take(&mut self.widget_telemetry_dirty) {
-            vec![SurfaceId::Widget("agenda".into())]
-        } else {
-            Vec::new()
-        }
+        std::mem::take(&mut self.dirty_overlays)
     }
 
     fn next_deadline_ms(&self, now: Instant) -> Option<u64> {
@@ -1780,6 +2081,10 @@ impl ShellApp for DaemonShellApp {
         let motion = guard.motion_spec();
         let candidates = [
             guard.w4_motion.marquee_wake_ms(motion, now),
+            guard.media.seek_deadline_ms(now),
+            guard
+                .next_media_sync_at
+                .map(|deadline| deadline.saturating_duration_since(now).as_millis() as u64),
             guard.osd.next_deadline_ms(now),
             guard.notify.next_deadline_ms(now),
             guard.control.next_deadline_ms(now),
@@ -1794,6 +2099,11 @@ impl ShellApp for DaemonShellApp {
             guard.lock.next_deadline_ms(&guard.config, motion, now),
             guard
                 .lock_suspend_at
+                .map(|deadline| deadline.saturating_duration_since(now).as_millis() as u64),
+            guard
+                .pending_media_suspend
+                .then(|| guard.media_defer.next_probe_at)
+                .flatten()
                 .map(|deadline| deadline.saturating_duration_since(now).as_millis() as u64),
         ];
         candidates.into_iter().flatten().min()
@@ -1938,6 +2248,7 @@ impl ShellApp for DaemonShellApp {
                             .unwrap_or(0);
                         let next_idx = (cur_idx + 1) % sys.media.players.len();
                         let next_bus = sys.media.players[next_idx].bus_name.clone();
+                        guard.media.clear_local_seek_override();
                         guard.sys_bus.send(SysCommand::MediaSelectPlayer(next_bus));
                         true
                     } else {
@@ -2079,6 +2390,7 @@ impl ShellApp for DaemonShellApp {
                     _ => false,
                 },
                 WidgetId::MediaTransport(id) => {
+                    guard.media.clear_local_seek_override();
                     match id {
                         0 => guard.sys_bus.send(SysCommand::MediaPrevious),
                         1 => guard.sys_bus.send(SysCommand::MediaPlayPause),
@@ -2195,6 +2507,7 @@ impl ShellApp for DaemonShellApp {
                     changed
                 }
                 WidgetId::WidgetMediaTransport(slot) => {
+                    guard.media.clear_local_seek_override();
                     match slot {
                         0 => guard.sys_bus.send(SysCommand::MediaPrevious),
                         1 => guard.sys_bus.send(SysCommand::MediaPlayPause),
@@ -2204,6 +2517,10 @@ impl ShellApp for DaemonShellApp {
                     true
                 }
                 WidgetId::LockCanvas | WidgetId::LockAuthSubmit => {
+                    let secs = guard.config.power.idle_suspend_secs;
+                    if secs > 0 && !guard.config.power.inhibit_idle_lock {
+                        guard.lock_suspend_at = Some(now + Duration::from_secs(u64::from(secs)));
+                    }
                     let (mut changed, should_submit) = guard.lock.on_click(&widget, motion, now);
                     if should_submit {
                         changed |= guard.submit_lock_passphrase(now);
@@ -2566,6 +2883,7 @@ impl ShellApp for DaemonShellApp {
             SurfaceId::Dashboard => {
                 let (changed, toggle_play) = guard.dashboard.on_key(event, motion, now);
                 if toggle_play {
+                    guard.media.clear_local_seek_override();
                     guard.sys_bus.send(SysCommand::MediaPlayPause);
                 }
                 guard.sync_mapped_flags();
@@ -2573,6 +2891,10 @@ impl ShellApp for DaemonShellApp {
                 changed
             }
             SurfaceId::Lock => {
+                let secs = guard.config.power.idle_suspend_secs;
+                if secs > 0 && !guard.config.power.inhibit_idle_lock {
+                    guard.lock_suspend_at = Some(now + Duration::from_secs(u64::from(secs)));
+                }
                 let (mut changed, should_submit) = guard.lock.on_key(event, motion, now);
                 if should_submit {
                     changed |= guard.submit_lock_passphrase(now);
@@ -2663,13 +2985,34 @@ impl ShellApp for DaemonShellApp {
     fn on_session_lock_status(&mut self, locked: bool, finished: bool) {
         if let Ok(mut guard) = self.state.lock() {
             guard.lock.on_session_lock_status(locked, finished);
+            if finished {
+                guard.lock_frame_committed = false;
+                if guard.pending_sleep_release {
+                    guard.pending_sleep_release = false;
+                    guard.sys_bus.send(SysCommand::ReleaseSleepDelay);
+                }
+            }
             guard.sync_mapped_flags();
+        }
+    }
+
+    fn on_lock_frame_committed(&mut self) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.lock_frame_committed = true;
+            if guard.pending_sleep_release {
+                guard.pending_sleep_release = false;
+                guard.sys_bus.send(SysCommand::ReleaseSleepDelay);
+            }
         }
     }
 
     fn on_session_lock_unavailable(&mut self) {
         if let Ok(mut guard) = self.state.lock() {
             guard.lock.on_session_lock_unavailable();
+            if guard.pending_sleep_release {
+                guard.pending_sleep_release = false;
+                guard.sys_bus.send(SysCommand::ReleaseSleepDelay);
+            }
             guard.sync_mapped_flags();
         }
     }
@@ -2860,6 +3203,8 @@ fn handle_helper_connection(stream: UnixStream, state: Arc<Mutex<DaemonState>>) 
 }
 
 fn handle_cli_connection(mut stream: UnixStream, state: Arc<Mutex<DaemonState>>) -> bool {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
     let Ok(read_half) = stream.try_clone() else {
         return false;
     };
@@ -3290,11 +3635,18 @@ fn handle_cli_connection(mut stream: UnixStream, state: Arc<Mutex<DaemonState>>)
                     metrics: Some(guard.metrics()),
                     compositor: None,
                 },
+                CliRequest::RefreshHardware => {
+                    guard.sys_bus.send(SysCommand::RefreshHardware);
+                    CliResponse::Ok {
+                        message: "hardware refresh queued".into(),
+                        metrics: None,
+                        compositor: None,
+                    }
+                }
                 CliRequest::Reload => match SigvConfig::load_from_dir(&guard.config_dir) {
                     Ok(cfg) => {
-                        guard.config = cfg;
-                        guard.sync_theme_and_wallpaper();
-                        apply_external_wallpaper_if_needed(&guard.config);
+                        guard.apply_reloaded_config(cfg, true);
+                        guard.sys_bus.send(SysCommand::RefreshHardware);
                         guard.notify_ui(WakeSignal::Redraw);
                         CliResponse::Ok {
                             message: "config reloaded".into(),
@@ -3391,6 +3743,32 @@ fn main() {
         apply_external_wallpaper_if_needed(&config);
     }
 
+    // Single-instance advisory lock prevents two daemon instances from racing on D-Bus,
+    // Niri IPC, or unlinking each other's `cli.sock` / `widgets.sock` during rapid restarts.
+    let lock_path = rt_dir.join("daemon.lock");
+    let _daemon_lock_file = match fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(&lock_path)
+    {
+        Ok(f) => {
+            if let Err(err) = f.try_lock() {
+                eprintln!(
+                    "[sigv-daemon] another sigv-daemon instance already holds {} ({err}); exiting",
+                    lock_path.display()
+                );
+                std::process::exit(1);
+            }
+            Some(f)
+        }
+        Err(err) => {
+            eprintln!("[sigv-daemon] warning: could not open {}: {err}", lock_path.display());
+            None
+        }
+    };
+
     let (wake_tx, wake_rx) = if use_wayland {
         let (tx, rx) = channel::channel::<WakeSignal>();
         (Some(tx), Some(rx))
@@ -3458,7 +3836,7 @@ fn main() {
         launcher: LauncherController::default(),
         dashboard: DashboardController::default(),
         lock: LockController::default(),
-        username: std::env::var("USER").unwrap_or_else(|_| "user".into()),
+        username: resolve_real_username(),
         control: ControlController::default(),
         nightlight: NightLightController::default(),
         media: MediaController::default(),
@@ -3472,8 +3850,17 @@ fn main() {
         last_ws_occluded: None,
         last_notified_net: None,
         last_notified_bt: None,
+        last_notified_power_profile: None,
         last_lid_closed: None,
+        last_sleep_prepare_seq: 0,
+        pending_sleep_release: false,
+        lock_frame_committed: false,
+        last_resume_seq: 0,
         pending_media_suspend: false,
+        media_defer: MediaDeferTracker::default(),
+        audio_live: sigv_sys::isolation::HardwarePolicy::from_env()
+            .is_live(sigv_sys::isolation::LiveDomain::Audio),
+        next_media_sync_at: None,
         lock_suspend_at: None,
         next_cli_notify_id: AtomicU32::new(1),
         helpers: BTreeMap::new(),
@@ -3484,6 +3871,12 @@ fn main() {
     let wp_tx = spawn_wallpaper_worker(Arc::clone(&state), Arc::clone(&wallpaper_gen));
     if let Ok(mut guard) = state.lock() {
         guard.wallpaper_tx = Some(wp_tx);
+        let art_wake_tx = guard.wake_tx.clone();
+        guard.media.enable_async_art(Arc::new(move || {
+            if let Some(tx) = &art_wake_tx {
+                let _ = tx.send(WakeSignal::Redraw);
+            }
+        }));
         guard.sync_theme_and_wallpaper();
         guard.sync_power_inhibitors();
     }
@@ -3528,44 +3921,9 @@ fn main() {
                 while let Ok(changed) = watcher.wait_for_toml_change() {
                     match SigvConfig::load_from_dir(&watch_dir) {
                         Ok(new_cfg) => {
-                            if let Ok(mut guard) = cfg_state.lock() {
-                                if guard.config == new_cfg {
-                                    continue;
-                                }
-                                let ics_changed = guard.config.widgets.agenda_ics_urls
-                                    != new_cfg.widgets.agenda_ics_urls
-                                    || guard.config.widgets.agenda_ics_refresh_mins
-                                        != new_cfg.widgets.agenda_ics_refresh_mins;
-                                guard.config = new_cfg;
-                                let comp = guard.compositor.snapshot();
-                                let pins = guard.config.controls.launcher_pinned_apps.clone();
-                                guard.launcher.sync_configured_pins(pins, &comp);
-                                let motion = guard.motion_spec();
-                                let cfg_clone = guard.config.clone();
-                                guard.widgets.sync_from_config(&cfg_clone, motion, Instant::now());
-                                guard.sync_mapped_flags();
-                                guard.sync_theme_and_wallpaper();
-                                guard.sync_helper_visibility();
-                                guard.sync_power_inhibitors();
-                                if ics_changed {
-                                    let agenda_helpers: Vec<String> = guard
-                                        .helpers
-                                        .iter()
-                                        .filter(|(_, h)| h.slot == "inbox.agenda")
-                                        .map(|(id, _)| id.clone())
-                                        .collect();
-                                    for hid in agenda_helpers {
-                                        let _ = guard.send_helper_message(
-                                            &hid,
-                                            &DaemonToHelper::Action {
-                                                id: hid.clone(),
-                                                action: "refresh".into(),
-                                                arg: String::new(),
-                                            },
-                                        );
-                                    }
-                                }
-                                apply_external_wallpaper_if_needed(&guard.config);
+                            if let Ok(mut guard) = cfg_state.lock()
+                                && guard.apply_reloaded_config(new_cfg, false)
+                            {
                                 guard.notify_ui(WakeSignal::Redraw);
                                 eprintln!("[sigv-daemon] hot-reloaded config ({changed:?})");
                             }
@@ -3651,7 +4009,7 @@ fn main() {
 
         let app = DaemonShellApp {
             state: Arc::clone(&state),
-            widget_telemetry_dirty: false,
+            dirty_overlays: Vec::new(),
         };
         if let Err(err) = run_wayland_shell(app, rx, telemetry) {
             eprintln!("[sigv-daemon] Wayland shell terminated with error: {err}");
@@ -5284,5 +5642,61 @@ mod v2_phase3_snapshots {
         let d_ignore = evaluate_lid_sleep_policy(Some(false), true, true, false, false, &cfg_ignore);
         assert!(d_ignore.monitors_off);
         assert!(!d_ignore.lock_screen && !d_ignore.suspend_now);
+    }
+
+    #[test]
+    fn media_defer_tracker_suspends_on_stalled_or_corked_media_and_keeps_live_audio() {
+        use super::MediaDeferTracker;
+
+        let now = Instant::now();
+        let mut tracker = MediaDeferTracker::default();
+        let mut m = sigv_sys::MediaSnapshot {
+            player: "org.mpris.MediaPlayer2.firefox.instance_1".into(),
+            title: "Stuck Video".into(),
+            status: PlaybackStatus::Playing,
+            position_us: 12_000_000,
+            length_us: 60_000_000,
+            probe_seq: 1,
+            ..Default::default()
+        };
+        tracker.arm(&m, now);
+        assert!(tracker.is_playback_still_alive(&m));
+
+        // Advancing position keeps deferred sleep alive.
+        m.probe_seq = 2;
+        m.position_us = 20_000_000;
+        m.audio_active = Some(true);
+        assert!(tracker.is_playback_still_alive(&m));
+
+        // Corked/silent stream + frozen position immediately cancels deferral -> suspend!
+        m.probe_seq = 3;
+        m.audio_active = Some(false);
+        assert!(!tracker.is_playback_still_alive(&m));
+
+        // Rate == 0 (unplayable/buffering) immediately cancels deferral -> suspend!
+        m.audio_active = None;
+        m.rate_stalled = true;
+        assert!(!tracker.is_playback_still_alive(&m));
+
+        // Unknown audio state with frozen position cancels after 2 consecutive stalled probes.
+        m.rate_stalled = false;
+        tracker.arm(&m, now);
+        m.probe_seq = 4;
+        assert!(tracker.is_playback_still_alive(&m)); // strike 1
+        m.probe_seq = 5;
+        assert!(!tracker.is_playback_still_alive(&m)); // strike 2 -> suspend!
+    }
+
+    #[test]
+    fn portal_uri_validation_allows_only_http_https() {
+        use super::is_valid_portal_uri;
+
+        assert!(is_valid_portal_uri("http://captive.apple.com/hotspot-detect.html"));
+        assert!(is_valid_portal_uri("https://portal.example.org/login?next=1"));
+        assert!(!is_valid_portal_uri("file:///etc/passwd"));
+        assert!(!is_valid_portal_uri("javascript:alert(1)"));
+        assert!(!is_valid_portal_uri("http://"));
+        assert!(!is_valid_portal_uri("https://bad host/path"));
+        assert!(!is_valid_portal_uri("https://bad\nhost/path"));
     }
 }

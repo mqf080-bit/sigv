@@ -11,6 +11,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::{Duration, Instant};
 
 pub const SPECTRUM_BANDS: usize = 32;
 const SAMPLE_RATE: f32 = 24_000.0;
@@ -36,6 +37,8 @@ impl Default for SharedSpectrum {
 pub struct LiveSpectrumCapture {
     active: bool,
     stop_flag: Arc<AtomicBool>,
+    worker_exited: Arc<AtomicBool>,
+    last_start_at: Option<Instant>,
     child_handle: Arc<Mutex<Option<Child>>>,
     shared: Arc<Mutex<SharedSpectrum>>,
     worker: Option<thread::JoinHandle<()>>,
@@ -46,6 +49,8 @@ impl Default for LiveSpectrumCapture {
         Self {
             active: false,
             stop_flag: Arc::new(AtomicBool::new(false)),
+            worker_exited: Arc::new(AtomicBool::new(false)),
+            last_start_at: None,
             child_handle: Arc::new(Mutex::new(None)),
             shared: Arc::new(Mutex::new(SharedSpectrum::default())),
             worker: None,
@@ -62,12 +67,21 @@ impl Drop for LiveSpectrumCapture {
 impl LiveSpectrumCapture {
     /// Start or stop live PipeWire monitor capture on demand (Zero-Idle when inactive).
     pub fn set_active(&mut self, want_active: bool) {
-        if want_active == self.active {
-            return;
-        }
         if want_active {
+            if self.active {
+                // If `parec` exited unexpectedly (e.g. PipeWire restart / sink change / suspend),
+                // retry cleanly after a short cooldown instead of wedging on flat zeros forever.
+                if self.worker_exited.load(Ordering::SeqCst)
+                    && self
+                        .last_start_at
+                        .is_none_or(|t| t.elapsed() >= Duration::from_millis(1500))
+                {
+                    self.start();
+                }
+                return;
+            }
             self.start();
-        } else {
+        } else if self.active || self.worker.is_some() {
             self.stop();
         }
     }
@@ -78,7 +92,7 @@ impl LiveSpectrumCapture {
 
     /// Return latest 32-band real FFT levels if live PCM capture is currently active & streaming.
     pub fn live_bands(&self) -> Option<[f32; SPECTRUM_BANDS]> {
-        if !self.active {
+        if !self.active || self.worker_exited.load(Ordering::SeqCst) {
             return None;
         }
         let guard = self.shared.lock().ok()?;
@@ -88,18 +102,21 @@ impl LiveSpectrumCapture {
     fn start(&mut self) {
         self.stop();
         self.stop_flag.store(false, Ordering::SeqCst);
+        self.worker_exited.store(false, Ordering::SeqCst);
+        self.last_start_at = Some(Instant::now());
         if let Ok(mut g) = self.shared.lock() {
             g.bands = [0.0; SPECTRUM_BANDS];
             g.has_live_pcm = false;
         }
 
         let stop = Arc::clone(&self.stop_flag);
+        let exited = Arc::clone(&self.worker_exited);
         let child_slot = Arc::clone(&self.child_handle);
         let shared = Arc::clone(&self.shared);
 
         if let Ok(handle) = thread::Builder::new()
             .name("sigv-spectrum-fft".into())
-            .spawn(move || run_capture_loop(stop, child_slot, shared))
+            .spawn(move || run_capture_loop(stop, exited, child_slot, shared))
         {
             self.worker = Some(handle);
             self.active = true;
@@ -109,6 +126,7 @@ impl LiveSpectrumCapture {
     fn stop(&mut self) {
         self.active = false;
         self.stop_flag.store(true, Ordering::SeqCst);
+        self.worker_exited.store(false, Ordering::SeqCst);
         if let Ok(mut slot) = self.child_handle.lock()
             && let Some(mut child) = slot.take()
         {
@@ -149,15 +167,18 @@ fn spawn_monitor_capture() -> Option<Child> {
 
 fn run_capture_loop(
     stop: Arc<AtomicBool>,
+    exited: Arc<AtomicBool>,
     child_slot: Arc<Mutex<Option<Child>>>,
     shared: Arc<Mutex<SharedSpectrum>>,
 ) {
     let Some(mut child) = spawn_monitor_capture() else {
+        exited.store(true, Ordering::SeqCst);
         return;
     };
     let Some(mut stdout) = child.stdout.take() else {
         let _ = child.kill();
         let _ = child.wait();
+        exited.store(true, Ordering::SeqCst);
         return;
     };
     if let Ok(mut slot) = child_slot.lock() {
@@ -204,6 +225,11 @@ fn run_capture_loop(
         let _ = child.kill();
         let _ = child.wait();
     }
+    if let Ok(mut g) = shared.lock() {
+        g.bands = [0.0; SPECTRUM_BANDS];
+        g.has_live_pcm = false;
+    }
+    exited.store(true, Ordering::SeqCst);
 }
 
 fn build_hann_window() -> [f32; FFT_SIZE] {

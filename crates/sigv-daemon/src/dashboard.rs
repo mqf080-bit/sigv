@@ -35,7 +35,7 @@ use sigv_render::wayland::{
 };
 use sigv_render::{PhysicalRect, SurfaceId, snap_hairline_px};
 use sigv_sys::proc_metrics::TelemetrySnapshot;
-use sigv_sys::{PlaybackStatus, SystemSnapshot};
+use sigv_sys::SystemSnapshot;
 
 use crate::inbox::{AgendaEvent, WeatherData};
 use crate::weather_icons;
@@ -600,7 +600,7 @@ impl DashboardController {
         compact: bool,
     ) -> Element {
         let media = &ctx.sys.media;
-        let is_playing = media.status == PlaybackStatus::Playing;
+        let is_playing = media.is_actively_playing();
         let title_str = if media.title.is_empty() {
             "No Active Player".to_string()
         } else {
@@ -786,6 +786,8 @@ impl DashboardController {
         let dur_secs = media.length_us / 1_000_000;
         let time_label = if dur_secs > 0 {
             format!("{} / {}", fmt_mm_ss(cur_secs), fmt_mm_ss(dur_secs))
+        } else if media.position_us > 0 {
+            format!("{} / --:--", fmt_mm_ss(media.position_us / 1_000_000))
         } else {
             "00:00 / 00:00".to_string()
         };
@@ -1034,11 +1036,17 @@ impl DashboardController {
             let bat_pct = ctx.sys.battery.percentage.round().clamp(0.0, 100.0) as u32;
             if ctx.sys.battery.charging {
                 format!("{bat_pct}% · CHG")
+            } else if !ctx.sys.battery.on_battery {
+                format!("{bat_pct}% · AC")
             } else {
                 format!("{bat_pct}% · BAT")
             }
         };
-        let net_val = if ctx.sys.network.wifi_enabled && !ctx.sys.network.label.is_empty() {
+        let net_val = if ctx.sys.network.connected
+            && ctx.sys.network.primary_type.contains("ethernet")
+        {
+            "Wired LAN".into()
+        } else if ctx.sys.network.wifi_enabled && !ctx.sys.network.label.is_empty() {
             let ssid = ctx
                 .sys
                 .network

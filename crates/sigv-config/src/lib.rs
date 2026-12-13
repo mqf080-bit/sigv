@@ -3,7 +3,9 @@
 
 use std::env;
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use inotify::{Inotify, WatchMask};
 use serde::{Deserialize, Serialize};
@@ -625,6 +627,8 @@ impl SigvConfig {
     }
 
     fn save_file_atomic<T: Serialize>(dir: &Path, file: &str, value: &T) -> Result<(), ConfigError> {
+        static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
         fs::create_dir_all(dir).map_err(|source| ConfigError::Io {
             path: dir.to_path_buf(),
             source,
@@ -634,15 +638,29 @@ impl SigvConfig {
         if fs::read_to_string(&target).ok().as_deref() == Some(encoded.as_str()) {
             return Ok(());
         }
-        let tmp = dir.join(format!(".{file}.tmp"));
-        fs::write(&tmp, encoded).map_err(|source| ConfigError::Io {
-            path: tmp.clone(),
-            source,
-        })?;
-        fs::rename(&tmp, &target).map_err(|source| ConfigError::Io {
-            path: target,
-            source,
-        })
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = dir.join(format!(".{file}.tmp.{}.{seq}", std::process::id()));
+        let write_res = (|| -> std::io::Result<()> {
+            let mut f = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp)?;
+            f.write_all(encoded.as_bytes())?;
+            f.sync_all()?;
+            Ok(())
+        })();
+        if let Err(source) = write_res {
+            let _ = fs::remove_file(&tmp);
+            return Err(ConfigError::Io { path: tmp, source });
+        }
+        if let Err(source) = fs::rename(&tmp, &target) {
+            let _ = fs::remove_file(&tmp);
+            return Err(ConfigError::Io {
+                path: target,
+                source,
+            });
+        }
+        Ok(())
     }
 
     /// Load all modular TOML files from a SIGV config directory (`$XDG_CONFIG_HOME/sigv`).
@@ -793,9 +811,9 @@ pub mod niri_kdl {
         let mut has_namespace = false;
         let mut has_place = false;
 
-        for line in src.lines() {
-            let raw = line.split("//").next().unwrap_or("");
-            let code = code_without_strings(raw);
+        for line in scan_kdl_lines(src) {
+            let raw = line.active.as_str();
+            let code = line.structure.as_str();
             let trimmed = code.trim_start();
             if depth == 0
                 && trimmed.starts_with("layer-rule")
@@ -807,6 +825,7 @@ pub mod niri_kdl {
             }
             if in_rule {
                 if raw.contains("namespace=\"^sigv-backdrop$\"")
+                    || raw.contains("namespace=r\"^sigv-backdrop$\"")
                     || raw.contains("namespace=\"sigv-backdrop\"")
                 {
                     has_namespace = true;
@@ -956,10 +975,15 @@ pub mod niri_kdl {
     }
 
     /// Ensure the main Niri config includes `sigv-input.kdl`, and migrate away from the
-    /// old invalid in-file `sigv-input` block.
+    /// old invalid in-file `sigv-input` block. Recognizes both canonical and NiriMod-normalized
+    /// forms (e.g. `include "sigv-input.kdl" optional=true`).
     pub fn ensure_input_include(src: &str) -> String {
         let src = remove_managed_block(src, "sigv-input");
-        if src.lines().any(|line| line.trim() == SIGV_INPUT_INCLUDE) {
+        let already_present = scan_kdl_lines(&src).into_iter().any(|line| {
+            let t = line.active.trim();
+            is_include_for(t, "sigv-input.kdl")
+        });
+        if already_present {
             return src;
         }
         let mut out = src.trim_end().to_string();
@@ -1025,16 +1049,25 @@ pub mod niri_kdl {
         (out, true)
     }
 
+    fn is_include_for(active_trimmed: &str, filename: &str) -> bool {
+        let Some(rest) = active_trimmed.strip_prefix("include") else {
+            return false;
+        };
+        if !rest.starts_with(char::is_whitespace) {
+            return false;
+        }
+        let quoted = format!("\"{filename}\"");
+        let rel_quoted = format!("\"./{filename}\"");
+        rest.contains(&quoted) || rest.contains(&rel_quoted)
+    }
+
     fn theme_include_ranges(src: &str) -> Vec<(usize, usize)> {
         let mut out = Vec::new();
-        let mut offset = 0;
-        for line in src.split_inclusive('\n') {
-            let code = line.split("//").next().unwrap_or("");
-            let t = code.trim();
-            if t.starts_with("include") && t.contains("sigv-theme.kdl") {
-                out.push((offset, offset + line.len()));
+        for line in scan_kdl_lines(src) {
+            let t = line.active.trim();
+            if is_include_for(t, "sigv-theme.kdl") {
+                out.push((line.start, line.end));
             }
-            offset += line.len();
         }
         out
     }
@@ -1044,9 +1077,8 @@ pub mod niri_kdl {
         let mut depth = 0i32;
         let mut in_layout = false;
         let mut last_end = None;
-        let mut offset = 0;
-        for line in src.split_inclusive('\n') {
-            let code = code_without_strings(line.split("//").next().unwrap_or(""));
+        for line in scan_kdl_lines(src) {
+            let code = line.structure.as_str();
             let trimmed = code.trim_start();
             if depth == 0 && trimmed.starts_with("layout") {
                 let after = &trimmed["layout".len()..];
@@ -1056,37 +1088,317 @@ pub mod niri_kdl {
             }
             depth += code.matches('{').count() as i32 - code.matches('}').count() as i32;
             if in_layout && depth <= 0 {
-                last_end = Some(offset + line.len());
+                last_end = Some(line.end);
                 in_layout = false;
                 depth = 0;
             }
-            offset += line.len();
         }
         last_end
     }
 
-    /// Blank quoted strings so braces such as `format "{x}"` do not confuse block scanning.
-    fn code_without_strings(line: &str) -> String {
-        let mut out = String::with_capacity(line.len());
-        let mut quoted = false;
-        let mut escaped = false;
-        for ch in line.chars() {
-            if quoted {
-                if escaped {
-                    escaped = false;
-                } else if ch == '\\' {
-                    escaped = true;
-                } else if ch == '"' {
-                    quoted = false;
-                    out.push(ch);
-                }
-                continue;
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum KdlStringKind {
+        Quoted,
+        Raw { hashes: usize },
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum SlashdashState {
+        None,
+        NodePending { seen_token: bool },
+        InlineArg { started: bool },
+        Block { depth: usize },
+    }
+
+    struct ScannedKdlLine {
+        start: usize,
+        end: usize,
+        active: String,
+        structure: String,
+    }
+
+    fn detect_raw_string_open(bytes: &[u8], i: usize) -> Option<(usize, usize)> {
+        let prev_is_ident = i > 0
+            && (bytes[i - 1].is_ascii_alphanumeric()
+                || bytes[i - 1] == b'_'
+                || bytes[i - 1] == b'-');
+        if bytes[i] == b'r' && !prev_is_ident {
+            let mut h = 0usize;
+            while bytes.get(i + 1 + h) == Some(&b'#') {
+                h += 1;
             }
-            if ch == '"' {
-                quoted = true;
+            if bytes.get(i + 1 + h) == Some(&b'"') {
+                return Some((2 + h, h));
             }
-            out.push(ch);
+        } else if bytes[i] == b'#' && !prev_is_ident && !(i > 0 && bytes[i - 1] == b'#') {
+            let mut h = 0usize;
+            while bytes.get(i + h) == Some(&b'#') {
+                h += 1;
+            }
+            if h >= 1 && bytes.get(i + h) == Some(&b'"') {
+                return Some((1 + h, h));
+            }
         }
+        None
+    }
+
+    /// Scan KDL text line-by-line while accurately respecting quoted/raw strings
+    /// (`"..."`, `r"..."`, `r#"..."#`, `#"..."#`), `//` comments outside strings,
+    /// nested `/* ... */` block comments, and `/-` slashdash comments/blocks.
+    fn scan_kdl_lines(src: &str) -> Vec<ScannedKdlLine> {
+        let mut out = Vec::new();
+        let mut block_comment_depth: usize = 0;
+        let mut string_kind: Option<KdlStringKind> = None;
+        let mut escaped = false;
+        let mut slashdash = SlashdashState::None;
+        let mut offset = 0usize;
+
+        for raw_line in src.split_inclusive('\n') {
+            let start = offset;
+            let end = offset + raw_line.len();
+            offset = end;
+
+            let line = raw_line.trim_end_matches(['\r', '\n']);
+            let bytes = line.as_bytes();
+            let mut active = String::with_capacity(line.len());
+            let mut structure = String::with_capacity(line.len());
+            let mut i = 0usize;
+            let mut line_has_code = false;
+
+            while i < bytes.len() {
+                // 1. Inside a string literal: comments and braces are literal text.
+                if let Some(kind) = string_kind {
+                    let emit = slashdash == SlashdashState::None;
+                    match kind {
+                        KdlStringKind::Quoted => {
+                            let ch = line[i..].chars().next().unwrap_or('\0');
+                            i += ch.len_utf8();
+                            if emit {
+                                active.push(ch);
+                            }
+                            if escaped {
+                                escaped = false;
+                            } else if ch == '\\' {
+                                escaped = true;
+                            } else if ch == '"' {
+                                string_kind = None;
+                                if emit {
+                                    structure.push('"');
+                                }
+                            }
+                        }
+                        KdlStringKind::Raw { hashes } => {
+                            if bytes[i] == b'"'
+                                && bytes
+                                    .get(i + 1..i + 1 + hashes)
+                                    .is_some_and(|s| s.iter().all(|&b| b == b'#'))
+                            {
+                                let close_len = 1 + hashes;
+                                if emit {
+                                    active.push_str(&line[i..i + close_len]);
+                                    structure.push('"');
+                                }
+                                i += close_len;
+                                string_kind = None;
+                            } else {
+                                let ch = line[i..].chars().next().unwrap_or('\0');
+                                i += ch.len_utf8();
+                                if emit {
+                                    active.push(ch);
+                                }
+                            }
+                        }
+                    }
+                    continue;
+                }
+
+                // 2. Inside nested /* ... */ block comments.
+                if block_comment_depth > 0 {
+                    if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+                        block_comment_depth += 1;
+                        i += 2;
+                    } else if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                        block_comment_depth -= 1;
+                        i += 2;
+                        if block_comment_depth == 0 && slashdash == SlashdashState::None {
+                            active.push(' ');
+                            structure.push(' ');
+                        }
+                    } else {
+                        let ch = line[i..].chars().next().unwrap_or('\0');
+                        i += ch.len_utf8();
+                    }
+                    continue;
+                }
+
+                // 3. Outside strings & block comments: check comment openers first.
+                if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'/') {
+                    break;
+                }
+                if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+                    block_comment_depth = 1;
+                    i += 2;
+                    continue;
+                }
+
+                // 4. Handle active slashdash suppression.
+                match slashdash {
+                    SlashdashState::None => {
+                        if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'-') {
+                            slashdash = if !line_has_code {
+                                SlashdashState::NodePending { seen_token: false }
+                            } else {
+                                SlashdashState::InlineArg { started: false }
+                            };
+                            i += 2;
+                            continue;
+                        }
+                    }
+                    SlashdashState::Block { depth } => {
+                        if let Some((prefix_len, hashes)) = detect_raw_string_open(bytes, i) {
+                            string_kind = Some(KdlStringKind::Raw { hashes });
+                            i += prefix_len;
+                            continue;
+                        }
+                        if bytes[i] == b'"' {
+                            string_kind = Some(KdlStringKind::Quoted);
+                            escaped = false;
+                            i += 1;
+                            continue;
+                        }
+                        if bytes[i] == b'{' {
+                            slashdash = SlashdashState::Block { depth: depth + 1 };
+                        } else if bytes[i] == b'}' {
+                            slashdash = if depth <= 1 {
+                                SlashdashState::None
+                            } else {
+                                SlashdashState::Block { depth: depth - 1 }
+                            };
+                        }
+                        let ch = line[i..].chars().next().unwrap_or('\0');
+                        i += ch.len_utf8();
+                        continue;
+                    }
+                    SlashdashState::NodePending { seen_token } => {
+                        if let Some((prefix_len, hashes)) = detect_raw_string_open(bytes, i) {
+                            string_kind = Some(KdlStringKind::Raw { hashes });
+                            slashdash = SlashdashState::NodePending { seen_token: true };
+                            i += prefix_len;
+                            continue;
+                        }
+                        if bytes[i] == b'"' {
+                            string_kind = Some(KdlStringKind::Quoted);
+                            escaped = false;
+                            slashdash = SlashdashState::NodePending { seen_token: true };
+                            i += 1;
+                            continue;
+                        }
+                        if bytes[i] == b'{' {
+                            slashdash = SlashdashState::Block { depth: 1 };
+                            i += 1;
+                            continue;
+                        }
+                        if bytes[i] == b';' {
+                            slashdash = SlashdashState::None;
+                            i += 1;
+                            continue;
+                        }
+                        let ch = line[i..].chars().next().unwrap_or('\0');
+                        if !ch.is_whitespace() && !seen_token {
+                            slashdash = SlashdashState::NodePending { seen_token: true };
+                        }
+                        i += ch.len_utf8();
+                        continue;
+                    }
+                    SlashdashState::InlineArg { started } => {
+                        if let Some((prefix_len, hashes)) = detect_raw_string_open(bytes, i) {
+                            string_kind = Some(KdlStringKind::Raw { hashes });
+                            slashdash = SlashdashState::InlineArg { started: true };
+                            i += prefix_len;
+                            continue;
+                        }
+                        if bytes[i] == b'"' {
+                            string_kind = Some(KdlStringKind::Quoted);
+                            escaped = false;
+                            slashdash = SlashdashState::InlineArg { started: true };
+                            i += 1;
+                            continue;
+                        }
+                        if bytes[i] == b'{' && !started {
+                            slashdash = SlashdashState::Block { depth: 1 };
+                            i += 1;
+                            continue;
+                        }
+                        let ch = line[i..].chars().next().unwrap_or('\0');
+                        if ch.is_whitespace() {
+                            if started {
+                                slashdash = SlashdashState::None;
+                                active.push(ch);
+                                structure.push(ch);
+                            }
+                            i += ch.len_utf8();
+                            continue;
+                        }
+                        if started && matches!(bytes[i], b';' | b'{' | b'}') {
+                            slashdash = SlashdashState::None;
+                            // Fall through to process this delimiter normally.
+                        } else {
+                            slashdash = SlashdashState::InlineArg { started: true };
+                            i += ch.len_utf8();
+                            continue;
+                        }
+                    }
+                }
+
+                // 5. Active code outside comments/slashdash: check string openers.
+                if let Some((prefix_len, hashes)) = detect_raw_string_open(bytes, i) {
+                    active.push_str(&line[i..i + prefix_len]);
+                    structure.push('"');
+                    string_kind = Some(KdlStringKind::Raw { hashes });
+                    line_has_code = true;
+                    i += prefix_len;
+                    continue;
+                }
+                if bytes[i] == b'"' {
+                    active.push('"');
+                    structure.push('"');
+                    string_kind = Some(KdlStringKind::Quoted);
+                    escaped = false;
+                    line_has_code = true;
+                    i += 1;
+                    continue;
+                }
+
+                let ch = line[i..].chars().next().unwrap_or('\0');
+                active.push(ch);
+                structure.push(ch);
+                if ch == ';' {
+                    line_has_code = false;
+                } else if !ch.is_whitespace() {
+                    line_has_code = true;
+                }
+                i += ch.len_utf8();
+            }
+
+            // End-of-line transitions for single-line slashdash states (when not inside a string).
+            if string_kind.is_none() {
+                match slashdash {
+                    SlashdashState::NodePending { seen_token: true }
+                    | SlashdashState::InlineArg { started: true } => {
+                        slashdash = SlashdashState::None;
+                    }
+                    _ => {}
+                }
+            }
+
+            out.push(ScannedKdlLine {
+                start,
+                end,
+                active,
+                structure,
+            });
+        }
+
         out
     }
 
@@ -1097,12 +1409,15 @@ pub mod niri_kdl {
         let mut has_prefer_no_csd = false;
         let mut output_names = Vec::new();
 
-        for raw_line in src.lines() {
-            let line = raw_line.split("//").next().unwrap_or("").trim();
-            if line.is_empty() || line.starts_with("/-") {
+        for scanned in scan_kdl_lines(src) {
+            let line = scanned.active.trim();
+            if line.is_empty() {
                 continue;
             }
-            if line.contains("namespace=\"^sigv-\"") || line.contains("namespace=\"sigv-") {
+            if line.contains("namespace=\"^sigv-\"")
+                || line.contains("namespace=r\"^sigv-\"")
+                || line.contains("namespace=\"sigv-")
+            {
                 has_sigv_layer_rule = true;
             }
             if line.contains("blur true") {
@@ -1145,7 +1460,7 @@ impl ConfigWatcher {
             .watches()
             .add(
                 dir,
-                WatchMask::CLOSE_WRITE | WatchMask::MOVED_TO | WatchMask::CREATE | WatchMask::DELETE,
+                WatchMask::CLOSE_WRITE | WatchMask::MOVED_TO | WatchMask::DELETE,
             )
             .map_err(ConfigError::Watch)?;
         Ok(Self {
@@ -1157,10 +1472,11 @@ impl ConfigWatcher {
     /// Block in the kernel until at least one `.toml` file changes in the watched directory.
     pub fn wait_for_toml_change(&mut self) -> Result<Vec<String>, ConfigError> {
         loop {
-            let events = self
-                .inotify
-                .read_events_blocking(&mut self.buf)
-                .map_err(ConfigError::Watch)?;
+            let events = match self.inotify.read_events_blocking(&mut self.buf) {
+                Ok(ev) => ev,
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(err) => return Err(ConfigError::Watch(err)),
+            };
             let mut changed = Vec::new();
             for ev in events {
                 if let Some(name) = ev.name.and_then(|n| n.to_str())
@@ -1536,5 +1852,64 @@ layout {
         assert!(!migrated.contains("// >>> sigv-input >>>"));
         assert_eq!(migrated.matches("input {").count(), 1);
         assert!(migrated.contains(niri_kdl::SIGV_INPUT_INCLUDE));
+    }
+
+    #[test]
+    fn kdl_scanner_handles_urls_block_comments_slashdash_and_nirimod_input_include() {
+        use niri_kdl::{
+            ThemeIncludeState, ensure_input_include, has_sigv_backdrop_rule, inspect_niri_kdl,
+            theme_include_state,
+        };
+
+        // 1. Block comments (including nested) and slashdash `/-` must hide commented rules/blocks.
+        let hidden = r#"/*
+layer-rule {
+    /* nested */
+    match namespace="^sigv-backdrop$"
+    place-within-backdrop true
+}
+*/
+/- layer-rule {
+    match namespace="^sigv-backdrop$"
+    place-within-backdrop true
+}
+/- prefer-no-csd
+/- output "HDMI-A-1" {
+    scale 1.0
+}
+/- include "sigv-theme.kdl"
+"#;
+        assert!(!has_sigv_backdrop_rule(hidden));
+        let health = inspect_niri_kdl(hidden);
+        assert!(!health.has_sigv_layer_rule);
+        assert!(!health.has_blur_effect);
+        assert!(!health.has_prefer_no_csd);
+        assert!(health.output_names.is_empty());
+        assert_eq!(theme_include_state(hidden), ThemeIncludeState::Missing);
+
+        // 2. `//` inside string literals (e.g. URLs) must not truncate the line, and a slashdashed
+        // layout block after the include must not make the theme include appear "before layout".
+        let with_url_and_slashdash_layout = r#"spawn-at-startup "xdg-open" "https://example.com/a//b" // trailing comment
+layout {
+    gaps 8
+}
+include "sigv-theme.kdl" optional=true
+/- layout {
+    gaps 99
+}
+"#;
+        assert_eq!(
+            theme_include_state(with_url_and_slashdash_layout),
+            ThemeIncludeState::Ok
+        );
+
+        // 3. `ensure_input_include` must recognize NiriMod-normalized form without duplicating,
+        // yet must append when only a commented include exists.
+        let nirimod_in = "prefer-no-csd\ninclude \"sigv-input.kdl\" optional=true\n";
+        assert_eq!(ensure_input_include(nirimod_in), nirimod_in);
+
+        let commented_in = "// include optional=true \"sigv-input.kdl\"\nprefer-no-csd\n";
+        let fixed_in = ensure_input_include(commented_in);
+        assert!(fixed_in.ends_with("include optional=true \"sigv-input.kdl\"\n"));
     }
 }

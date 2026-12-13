@@ -231,13 +231,13 @@ download_release() {
         actual="$(sha256sum "$TARBALL" | awk '{print $1}')"
         [[ "$actual" == "$EXPECTED_SHA256" ]] || die "sha256 mismatch: expected $EXPECTED_SHA256, got $actual"
     elif [[ -n "$sums_url" ]]; then
-        curl -fsSL "$sums_url" -o "$TMP_DIR/sha256sums.txt" || true
-        if [[ -s "$TMP_DIR/sha256sums.txt" ]]; then
-            (cd "$TMP_DIR" && sha256sum -c sha256sums.txt --ignore-missing) \
-                || die "release checksum verification failed"
-        fi
+        curl -fsSL "$sums_url" -o "$TMP_DIR/sha256sums.txt" \
+            || die "failed to download release checksums ($sums_url); pass --sha256 explicitly if mirroring"
+        [[ -s "$TMP_DIR/sha256sums.txt" ]] || die "downloaded sha256sums.txt is empty"
+        (cd "$TMP_DIR" && sha256sum -c sha256sums.txt --ignore-missing) \
+            || die "release checksum verification failed"
     else
-        warn "no --sha256 and no sha256sums.txt; tarball was not authenticity-checked"
+        die "no --sha256 and no sha256sums.txt available; refusing unverified download"
     fi
 
     tar -xzf "$TARBALL" -C "$TMP_DIR"
@@ -253,6 +253,12 @@ resolve_bundle() {
             BUNDLE_DIR="$(cd "$BUNDLE_DIR" && pwd)"
         elif [[ -f "$BUNDLE_DIR" && "$BUNDLE_DIR" == *.tar.gz ]]; then
             TARBALL="$BUNDLE_DIR"
+            if [[ -n "$EXPECTED_SHA256" ]]; then
+                local actual
+                actual="$(sha256sum "$TARBALL" | awk '{print $1}')"
+                [[ "$actual" == "$EXPECTED_SHA256" ]] \
+                    || die "sha256 mismatch for $TARBALL: expected $EXPECTED_SHA256, got $actual"
+            fi
             tar -xzf "$TARBALL" -C "$TMP_DIR"
             BUNDLE_DIR="$(find "$TMP_DIR" -maxdepth 1 -type d -name 'sigv-*' ! -path "$TMP_DIR" | head -1 || true)"
             [[ -n "$BUNDLE_DIR" ]] || die "bundle tarball did not contain a sigv-* directory"
@@ -461,15 +467,19 @@ install_nirimod() {
         || die "NiriMod cannot import PyGObject (install python-gobject and retry)"
 
     mkdir -p "$bin_dir"
+    local src_q
+    src_q="$(printf '%q' "$src")"
     cat > "$bin_dir/nirimod" <<EOF
 #!/usr/bin/env bash
 set -euo pipefail
-INSTALL_DIR="$src"
+INSTALL_DIR=$src_q
 export PYTHONPATH="\$INSTALL_DIR"
 cd "\$INSTALL_DIR"
 exec uv run python3 -m nirimod "\$@"
 EOF
     chmod 755 "$bin_dir/nirimod"
+    record_file "$bin_dir/nirimod"
+    record_dir "$src"
 
     PATH="$bin_dir:$PATH" PREFIX="$PREFIX" \
         "$BUNDLE_DIR/share/sigv/contrib/niri/install-nirimod.sh" \
@@ -796,10 +806,37 @@ restart_if_requested() {
 
 write_manifest() {
     mkdir -p "$STATE_DIR" "$BACKUP_DIR"
-    local version commit
+    local version commit merged_tmp
     version="$(sed -n 's/^sigv_version=//p' "$BUNDLE_DIR/BUILD-INFO" 2>/dev/null | head -1)"
     version="${version:-unknown}"
     commit="$(sed -n 's/^git_commit=//p' "$BUNDLE_DIR/BUILD-INFO" 2>/dev/null | head -1)"
+    merged_tmp="$TMP_DIR/manifest-merged.tsv"
+
+    if [[ "$IS_UPDATE" -eq 1 && -f "$MANIFEST" ]]; then
+        # Preserve prior session packages, configs, generated files, NiriMod records, and any
+        # files not rewritten during `--update`; newer records for the same (kind, target) win.
+        awk -F '\t' '
+            FNR == NR {
+                if ($0 ~ /^#/ || $1 == "version" || $1 == "commit" || $1 == "prefix" || $1 == "installed_at" || $1 == "backup_dir") next
+                key = $1 "\t" $2
+                if (!(key in seen)) order[++n] = key
+                seen[key] = $0
+                next
+            }
+            {
+                if ($0 ~ /^#/ || NF < 2) next
+                key = $1 "\t" $2
+                if (!(key in seen)) order[++n] = key
+                seen[key] = $0
+            }
+            END {
+                for (i = 1; i <= n; i++) print seen[order[i]]
+            }
+        ' "$MANIFEST" "$MANIFEST_RECORDS" > "$merged_tmp"
+    else
+        cp "$MANIFEST_RECORDS" "$merged_tmp"
+    fi
+
     {
         printf '# sigv install manifest v1\n'
         printf 'version\t%s\n' "$version"
@@ -807,9 +844,10 @@ write_manifest() {
         printf 'prefix\t%s\n' "$PREFIX"
         printf 'installed_at\t%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
         printf 'backup_dir\t%s\n' "$BACKUP_DIR"
-        cat "$MANIFEST_RECORDS"
-    } > "$MANIFEST"
-    chmod 600 "$MANIFEST"
+        cat "$merged_tmp"
+    } > "$MANIFEST.tmp.$$"
+    chmod 600 "$MANIFEST.tmp.$$"
+    mv -f "$MANIFEST.tmp.$$" "$MANIFEST"
 }
 
 main() {

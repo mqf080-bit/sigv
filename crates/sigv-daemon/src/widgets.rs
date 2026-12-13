@@ -33,7 +33,7 @@ use sigv_render::wayland::{
 };
 use sigv_render::{LogicalRect, PhysicalRect, SurfaceId, snap_hairline_px};
 use sigv_sys::proc_metrics::TelemetrySnapshot;
-use sigv_sys::{PlaybackStatus, SystemSnapshot};
+use sigv_sys::SystemSnapshot;
 
 use crate::inbox::{AgendaEvent, WeatherData};
 use crate::weather_icons;
@@ -1267,7 +1267,7 @@ fn build_album_aperture_widget(
         Some((ctx.album_tokens,)),
     );
     let compact = logical_w <= 284.0;
-    let playing = ctx.sys.media.status == PlaybackStatus::Playing;
+    let playing = ctx.sys.media.is_actively_playing();
 
     let mut head = row().full_w().align_center().gap(6.0).children([
         text("NOW PLAYING", FontRole::Mono, 9.5, pal.ink_muted),
@@ -1750,7 +1750,7 @@ mod tests {
             let mut sys = SystemSnapshot::default();
             sys.media.title = "Integration and the fundamental theorem".into();
             sys.media.artist = "3Blue1Brown".into();
-            sys.media.status = PlaybackStatus::Paused;
+            sys.media.status = sigv_sys::PlaybackStatus::Paused;
             let telem = TelemetrySnapshot::default();
             let agenda = vec![AgendaEvent {
                 id: "1".into(),

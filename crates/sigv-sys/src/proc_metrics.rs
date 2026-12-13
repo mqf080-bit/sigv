@@ -121,8 +121,11 @@ fn parse_proc_stat_cpu(raw: &str) -> Option<CpuTicks> {
     if nums.len() < 4 {
         return None;
     }
+    // Linux /proc/stat columns: user(0) nice(1) system(2) idle(3) iowait(4) irq(5) softirq(6)
+    // steal(7) guest(8) guest_nice(9). Per Linux fs/proc/stat.c, `guest` is already accounted in
+    // `user` and `guest_nice` in `nice`, so summing beyond column 7 double-counts KVM guest time.
     let idle = nums[3].saturating_add(*nums.get(4).unwrap_or(&0));
-    let total: u64 = nums.iter().copied().sum();
+    let total: u64 = nums.iter().take(8).copied().sum();
     Some(CpuTicks { idle, total })
 }
 
@@ -215,5 +218,21 @@ mod tests {
         let (used2, cached2, total2) = parse_proc_meminfo(shmem_heavy).unwrap();
         assert!(used2 + cached2 <= total2 + 0.01);
         assert!(total2 - (used2 + cached2) >= 4.5);
+    }
+
+    #[test]
+    fn parse_proc_stat_cpu_excludes_kvm_guest_double_count() {
+        // Columns 8 (guest=400) and 9 (guest_nice=50) are already included in user(0)/nice(1)
+        // on Linux and must NOT be added again into `total`.
+        let t0 = parse_proc_stat_cpu("cpu  500 50 100 350 0 0 0 0 400 50\n").unwrap();
+        assert_eq!(t0.total, 1000);
+        assert_eq!(t0.idle, 350);
+
+        let t1 = parse_proc_stat_cpu("cpu  600 50 100 450 0 0 0 0 500 50\n").unwrap();
+        assert_eq!(t1.total, 1200);
+        assert_eq!(t1.idle, 450);
+        // Delta total = 200, delta idle = 100 -> 50.0% (not 33.3% from double-counted guest).
+        let pct = compute_cpu_percent(t0, t1);
+        assert!((pct - 50.0).abs() < 0.01, "expected 50.0, got {pct}");
     }
 }

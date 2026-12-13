@@ -432,6 +432,9 @@ pub trait ShellApp {
     }
     /// Notify application of compositor `ext-session-lock-v1` `locked` / `finished` transitions.
     fn on_session_lock_status(&mut self, _locked: bool, _finished: bool) {}
+    /// Notify application once `ext-session-lock-v1` has both received `locked` ack and committed
+    /// at least one primary lock frame (safe point to release a logind `sleep` delay inhibitor).
+    fn on_lock_frame_committed(&mut self) {}
     /// Notify application when the compositor does not advertise `ext_session_lock_manager_v1`.
     fn on_session_lock_unavailable(&mut self) {}
     /// Return the active accent color (`sig-vivid` or Album Chroma) for button feedback.
@@ -776,6 +779,9 @@ struct GammaOutput {
 
 impl Drop for HostState {
     fn drop(&mut self) {
+        for (_, out) in std::mem::take(&mut self.gamma_outputs) {
+            out.control.destroy();
+        }
         if let Some(lock) = self.active_lock.take() {
             lock.unlock_and_teardown();
         }
@@ -1214,6 +1220,7 @@ impl HostState {
             .map_or(0, |l| l.surfaces.len());
         let colors = self.app.interaction_colors(&SurfaceId::Lock);
 
+        let mut primary_committed_and_locked = false;
         for idx in 0..surface_count {
             let (configured, dirty, logical_w, logical_h, scale, is_primary, frame_pending) = {
                 let Some(lock) = self.active_lock.as_ref() else {
@@ -1280,7 +1287,12 @@ impl HostState {
                     FrameTransform::default(),
                     &mut self.text_engine,
                 ) {
-                    Ok(()) => self.telemetry.record_frame(),
+                    Ok(()) => {
+                        self.telemetry.record_frame();
+                        if is_primary && lock.locked_ack {
+                            primary_committed_and_locked = true;
+                        }
+                    }
                     Err(err) => eprintln!("[sigv-render] session-lock render error: {err}"),
                 }
             }
@@ -1288,6 +1300,10 @@ impl HostState {
             entry.paint_dirty = false;
         }
         self.lock_dirty = false;
+        if primary_committed_and_locked {
+            let _ = self.conn.flush();
+            self.app.on_lock_frame_committed();
+        }
     }
 
     fn apply_bar_layer_geometry(&mut self, geom: BarGeometry) {
@@ -1777,6 +1793,32 @@ impl HostState {
         let _ = self.conn.flush();
     }
 
+    /// Lazily attach `zwlr_gamma_control_v1` to every live output ONLY when Night Light
+    /// is active (avoiding exclusive-ownership conflicts with `wlsunset`/`gammastep` when off).
+    fn gamma_attach_all_outputs(&mut self) {
+        if self.gamma_manager.is_none() {
+            return;
+        }
+        let qh = self.qh.clone();
+        let outputs: Vec<wl_output::WlOutput> = self.output_state.outputs().collect();
+        for out in outputs {
+            self.setup_gamma_output(&out, &qh);
+        }
+    }
+
+    /// Release all `zwlr_gamma_control_v1` controls so the compositor restores its neutral
+    /// ramp and frees exclusive gamma ownership when Night Light is disabled.
+    fn gamma_release_all(&mut self) {
+        if self.gamma_outputs.is_empty() {
+            return;
+        }
+        for (_, out) in std::mem::take(&mut self.gamma_outputs) {
+            out.control.destroy();
+        }
+        self.gamma_touched = false;
+        let _ = self.conn.flush();
+    }
+
     /// Create a gamma controller for one output; the compositor replies with `gamma_size`
     /// asynchronously, after which the current table is applied immediately.
     fn setup_gamma_output(&mut self, output: &wl_output::WlOutput, qh: &QueueHandle<Self>) {
@@ -1800,16 +1842,15 @@ impl HostState {
 
     /// Rebuild and send the gamma ramp for every output at the current Kelvin value.
     fn gamma_apply_current(&mut self) {
-        if self.gamma_outputs.is_empty() {
-            return;
-        }
         let kelvin = self.gamma_kelvin.round().clamp(
             f64::from(crate::gamma::MIN_KELVIN),
             f64::from(crate::gamma::NEUTRAL_KELVIN),
         ) as u16;
-        // Never trample another gamma client (e.g. wlsunset) just because SIGV started with
-        // Night Light disabled. Only touch the ramp after SIGV has actually gone warm once.
+        // Never claim exclusive gamma ownership while Night Light stays neutral.
         if !self.gamma_touched && kelvin >= crate::gamma::NEUTRAL_KELVIN {
+            return;
+        }
+        if self.gamma_outputs.is_empty() {
             return;
         }
         self.gamma_touched = true;
@@ -1850,14 +1891,31 @@ impl HostState {
             crate::gamma::MIN_KELVIN,
             crate::gamma::NEUTRAL_KELVIN,
         ));
+        let neutral = f64::from(crate::gamma::NEUTRAL_KELVIN);
         self.gamma_cancel_timer();
+        // If Night Light was never active and target is already neutral, do not touch gamma at all.
+        if !self.gamma_touched && target >= neutral - 0.5 {
+            self.gamma_kelvin = neutral;
+            self.gamma_from = neutral;
+            self.gamma_to = neutral;
+            self.gamma_duration_ms = 0.0;
+            return;
+        }
+        if target < neutral - 0.5 {
+            self.gamma_touched = true;
+            self.gamma_attach_all_outputs();
+        }
         self.gamma_from = self.gamma_kelvin;
         self.gamma_to = target;
         self.gamma_started = now;
         self.gamma_duration_ms = fade_ms as f32;
         if fade_ms == 0 || (self.gamma_from - target).abs() < 0.5 {
             self.gamma_kelvin = target;
-            self.gamma_apply_current();
+            if target >= neutral - 0.5 {
+                self.gamma_release_all();
+            } else {
+                self.gamma_apply_current();
+            }
             return;
         }
         // ~120 steps over the fade, bounded to 16ms..2s; long sunrise/sunset fades stay cheap.
@@ -1888,7 +1946,11 @@ impl HostState {
         } else {
             // If the loop refuses a timer, finish the fade immediately rather than freeze midway.
             self.gamma_kelvin = self.gamma_to;
-            self.gamma_apply_current();
+            if self.gamma_to >= f64::from(crate::gamma::NEUTRAL_KELVIN) - 0.5 {
+                self.gamma_release_all();
+            } else {
+                self.gamma_apply_current();
+            }
         }
     }
 
@@ -1909,10 +1971,58 @@ impl HostState {
         let next = crate::gamma::lerp(self.gamma_from, self.gamma_to, eased);
         let done = t >= 1.0;
         let target = if done { self.gamma_to } else { next };
-        if (target - self.gamma_kelvin).abs() >= 0.05 || done {
+        if done && target >= f64::from(crate::gamma::NEUTRAL_KELVIN) - 0.5 {
+            self.gamma_kelvin = f64::from(crate::gamma::NEUTRAL_KELVIN);
+            self.gamma_release_all();
+        } else if (target - self.gamma_kelvin).abs() >= 0.05 || done {
             self.gamma_kelvin = target;
             self.gamma_apply_current();
         }
+    }
+
+    /// Recreate `sigv-bar` on a surviving compositor output when the previous output disappears.
+    fn recreate_bar_layer(&mut self, qh: &QueueHandle<Self>) {
+        // Drop swapchain & protocol extensions strictly before replacing the layer surface.
+        self.bar_gpu_surface.take();
+        if let Some(effect) = self.bar_bg_effect.take() {
+            effect.destroy();
+        }
+        if let Some(vp) = self.bar_viewport.take() {
+            vp.destroy();
+        }
+        self._bar_frac_scale = None;
+
+        let wl_surface = self.compositor_state.create_surface(qh);
+        self.bar_bg_effect = self
+            .bg_effect_manager
+            .as_ref()
+            .map(|mgr| mgr.get_background_effect(&wl_surface, qh, ()));
+        self._bar_frac_scale = self
+            .frac_scale_manager
+            .as_ref()
+            .map(|mgr| mgr.get_fractional_scale(&wl_surface, qh, ScaleTarget::Bar));
+        self.bar_viewport = self
+            .viewporter
+            .as_ref()
+            .map(|vp| vp.get_viewport(&wl_surface, qh, ()));
+
+        let new_bar = self.layer_shell.create_layer_surface(
+            qh,
+            wl_surface,
+            Layer::Top,
+            Some("sigv-bar"),
+            None,
+        );
+        self.bar_gpu_surface = self
+            .gpu_ctx
+            .create_surface(&self.conn, new_bar.wl_surface())
+            .ok();
+        self.bar_layer = new_bar;
+        self.configured = false;
+        self.frame_callback_pending = false;
+        self.dirty = true;
+        self.apply_bar_layer_geometry(self.bar_geom);
+        let _ = self.conn.flush();
     }
 
     fn rearm_deadline_timer(&mut self, qh: &QueueHandle<Self>, now: Instant) {
@@ -2548,7 +2658,9 @@ impl OutputHandler for HostState {
         &mut self.output_state
     }
     fn new_output(&mut self, _: &Connection, qh: &QueueHandle<Self>, output: wl_output::WlOutput) {
-        self.setup_gamma_output(&output, qh);
+        if self.gamma_touched {
+            self.setup_gamma_output(&output, qh);
+        }
         if let Some(info) = self.output_state.info(&output)
             && let Some((w, h)) = info.logical_size
             && w > 0
@@ -2594,7 +2706,9 @@ impl OutputHandler for HostState {
         output: wl_output::WlOutput,
     ) {
         let dead_id = output.id().protocol_id();
-        self.gamma_outputs.remove(&dead_id);
+        if let Some(out) = self.gamma_outputs.remove(&dead_id) {
+            out.control.destroy();
+        }
         if let Some(lock) = &mut self.active_lock {
             lock.surfaces.retain(|s| s.output_id != dead_id);
             if !lock.surfaces.is_empty() && !lock.surfaces.iter().any(|s| s.is_primary) {
@@ -2617,7 +2731,8 @@ impl SessionLockHandler for HostState {
 
     fn finished(&mut self, _conn: &Connection, qh: &QueueHandle<Self>, _session_lock: SessionLock) {
         if let Some(lock) = self.active_lock.take() {
-            lock.unlock_and_teardown();
+            // Protocol: after `finished`, client MUST destroy (never `unlock_and_destroy`).
+            lock.teardown_without_unlock();
         }
         self.app.on_session_lock_status(false, true);
         self.sync_all_surfaces(qh, Instant::now());
@@ -2659,10 +2774,13 @@ impl ShmHandler for HostState {
 }
 
 impl LayerShellHandler for HostState {
-    fn closed(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, layer: &LayerSurface) {
+    fn closed(&mut self, _conn: &Connection, qh: &QueueHandle<Self>, layer: &LayerSurface) {
         let wl_id = layer.wl_surface().id();
         if wl_id == self.bar_layer.wl_surface().id() {
-            self.loop_signal.stop();
+            // Monitor hot-unplug / output close must recreate `sigv-bar` on surviving outputs
+            // rather than terminating `sigv-daemon`.
+            eprintln!("[sigv-render] bar layer closed by compositor; recreating on active output");
+            self.recreate_bar_layer(qh);
         } else if let Some(ws) = &self.wallpaper_surface
             && wl_id == ws.layer.wl_surface().id()
         {

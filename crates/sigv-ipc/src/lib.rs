@@ -9,6 +9,7 @@ use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -71,7 +72,7 @@ pub trait CompositorBackend: Send {
 
 /* ---------------------------------------------------------------- Live Niri 26.04+ Backend */
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 struct NiriWorkspaceWire {
     id: u64,
     idx: u8,
@@ -85,7 +86,7 @@ struct NiriWorkspaceWire {
     is_focused: bool,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 struct NiriWindowWire {
     id: u64,
     #[serde(default)]
@@ -158,17 +159,22 @@ impl NiriSharedState {
         }
     }
 
-    fn apply_event(&mut self, event: &serde_json::Value) {
+    /// Apply one Niri EventStream JSON object and return `true` strictly when tracked
+    /// workspace/window/focus state actually changed (prevents idle wakeups on unrelated events).
+    fn apply_event(&mut self, event: &serde_json::Value) -> bool {
         let Some(obj) = event.as_object() else {
-            return;
+            return false;
         };
 
         if let Some(ws_changed) = obj.get("WorkspacesChanged")
             && let Some(arr) = ws_changed.get("workspaces")
             && let Ok(parsed) = serde_json::from_value::<Vec<NiriWorkspaceWire>>(arr.clone())
         {
+            if self.workspaces == parsed {
+                return false;
+            }
             self.workspaces = parsed;
-            return;
+            return true;
         }
 
         if let Some(act) = obj.get("WorkspaceActivated")
@@ -180,63 +186,98 @@ impl NiriSharedState {
                 .iter()
                 .find(|w| w.id == id)
                 .and_then(|w| w.output.clone());
+            let mut changed = false;
             for ws in &mut self.workspaces {
                 if ws.output == target_output {
-                    ws.is_active = ws.id == id;
+                    let next_active = ws.id == id;
+                    if ws.is_active != next_active {
+                        ws.is_active = next_active;
+                        changed = true;
+                    }
                 }
                 if focused {
-                    ws.is_focused = ws.id == id;
+                    let next_focused = ws.id == id;
+                    if ws.is_focused != next_focused {
+                        ws.is_focused = next_focused;
+                        changed = true;
+                    }
                 }
             }
-            return;
+            return changed;
         }
 
         if let Some(win_changed) = obj.get("WindowsChanged")
             && let Some(arr) = win_changed.get("windows")
             && let Ok(parsed) = serde_json::from_value::<Vec<NiriWindowWire>>(arr.clone())
         {
-            self.windows.clear();
-            self.focused_window_id = None;
+            let mut next_windows = BTreeMap::new();
+            let mut next_focus = None;
             for w in parsed {
                 if w.is_focused {
-                    self.focused_window_id = Some(w.id);
+                    next_focus = Some(w.id);
                 }
-                self.windows.insert(w.id, w);
+                next_windows.insert(w.id, w);
             }
-            return;
+            if self.windows == next_windows && self.focused_window_id == next_focus {
+                return false;
+            }
+            self.windows = next_windows;
+            self.focused_window_id = next_focus;
+            return true;
         }
 
         if let Some(opened) = obj.get("WindowOpenedOrChanged")
             && let Some(win_val) = opened.get("window")
             && let Ok(w) = serde_json::from_value::<NiriWindowWire>(win_val.clone())
         {
+            let mut changed = false;
             if w.is_focused {
-                for existing in self.windows.values_mut() {
-                    existing.is_focused = false;
+                for (wid, existing) in &mut self.windows {
+                    if *wid != w.id && existing.is_focused {
+                        existing.is_focused = false;
+                        changed = true;
+                    }
                 }
-                self.focused_window_id = Some(w.id);
+                if self.focused_window_id != Some(w.id) {
+                    self.focused_window_id = Some(w.id);
+                    changed = true;
+                }
             }
-            self.windows.insert(w.id, w);
-            return;
+            if self.windows.get(&w.id) != Some(&w) {
+                self.windows.insert(w.id, w);
+                changed = true;
+            }
+            return changed;
         }
 
         if let Some(closed) = obj.get("WindowClosed")
             && let Some(id) = closed.get("id").and_then(|v| v.as_u64())
         {
-            self.windows.remove(&id);
-            if self.focused_window_id == Some(id) {
+            let removed = self.windows.remove(&id).is_some();
+            let focus_cleared = if self.focused_window_id == Some(id) {
                 self.focused_window_id = None;
-            }
-            return;
+                true
+            } else {
+                false
+            };
+            return removed || focus_cleared;
         }
 
         if let Some(focus) = obj.get("WindowFocusChanged") {
             let new_id = focus.get("id").and_then(|v| v.as_u64());
+            let mut changed = self.focused_window_id != new_id;
             self.focused_window_id = new_id;
             for (wid, win) in &mut self.windows {
-                win.is_focused = Some(*wid) == new_id;
+                let next_focused = Some(*wid) == new_id;
+                if win.is_focused != next_focused {
+                    win.is_focused = next_focused;
+                    changed = true;
+                }
             }
+            return changed;
         }
+
+        false
     }
 }
 
@@ -299,6 +340,8 @@ impl NiriBackend {
 
         // Open dedicated EventStream socket (blocks in kernel read(); zero idle wakeups)
         let mut ev_stream = UnixStream::connect(socket_path)?;
+        let _ = ev_stream.set_read_timeout(Some(Duration::from_secs(2)));
+        let _ = ev_stream.set_write_timeout(Some(Duration::from_secs(2)));
         writeln!(ev_stream, "\"EventStream\"")?;
         ev_stream.flush()?;
 
@@ -309,6 +352,8 @@ impl NiriBackend {
         if let Some(err) = ack.get("Err") {
             return Err(IpcError::Compositor(format!("Niri EventStream error: {err}")));
         }
+        // Clear read timeout after initial ack so the blocking EventStream stays strictly 0Hz idle.
+        let _ = reader.get_ref().set_read_timeout(None);
 
         let shared_bg = Arc::clone(&shared);
         thread::Builder::new()
@@ -321,9 +366,9 @@ impl NiriBackend {
                     if let Ok(val) = serde_json::from_str::<serde_json::Value>(&line)
                         && let Ok(mut guard) = shared_bg.lock()
                     {
-                        guard.apply_event(&val);
+                        let changed = guard.apply_event(&val);
                         drop(guard);
-                        if let Some(cb) = &on_event {
+                        if changed && let Some(cb) = &on_event {
                             cb();
                         }
                     }
@@ -338,6 +383,8 @@ impl NiriBackend {
 
     fn rpc(socket_path: &Path, request: &serde_json::Value) -> Result<serde_json::Value, IpcError> {
         let mut stream = UnixStream::connect(socket_path)?;
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
         let encoded = serde_json::to_string(request)?;
         writeln!(stream, "{encoded}")?;
         stream.flush()?;
@@ -594,6 +641,7 @@ pub enum CliRequest {
         arg: String,
     },
     HelperList,
+    RefreshHardware,
     Reload,
     Shutdown,
 }
@@ -756,5 +804,32 @@ mod tests {
         backend.focus_workspace(1).expect("send FocusWorkspace");
         server.join().expect("server thread");
         let _ = std::fs::remove_file(&sock_path);
+    }
+
+    #[test]
+    fn niri_apply_event_ignores_noop_and_untracked_events() {
+        let mut state = NiriSharedState::default();
+        assert!(!state.apply_event(&serde_json::json!({ "KeyboardLayoutsChanged": {} })));
+        assert!(!state.apply_event(&serde_json::json!({ "OverviewOpenedOrClosed": { "is_open": true } })));
+
+        let ws_ev = serde_json::json!({
+            "WorkspacesChanged": {
+                "workspaces": [
+                    {"id": 1, "idx": 1, "name": null, "output": "eDP-1", "is_active": true, "is_focused": true},
+                    {"id": 2, "idx": 2, "name": null, "output": "eDP-1", "is_active": false, "is_focused": false}
+                ]
+            }
+        });
+        assert!(state.apply_event(&ws_ev));
+        // Duplicate identical payload must not trigger a wakeup.
+        assert!(!state.apply_event(&ws_ev));
+        // Re-activating the already-focused workspace must not trigger a wakeup.
+        assert!(!state.apply_event(&serde_json::json!({
+            "WorkspaceActivated": { "id": 1, "focused": true }
+        })));
+        // Switching to workspace 2 changes state.
+        assert!(state.apply_event(&serde_json::json!({
+            "WorkspaceActivated": { "id": 2, "focused": true }
+        })));
     }
 }

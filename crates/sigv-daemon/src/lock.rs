@@ -24,7 +24,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::thread;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use chrono::{Datelike, Local, Timelike};
 use sigv_chroma::{PolarityTokens, Rgba8};
@@ -98,8 +98,22 @@ pub struct LockController {
     shutter_started_at: Option<Instant>,
     session_locked_ack: bool,
     use_overlay_fallback: bool,
-    auth_rx: Option<mpsc::Receiver<AuthWorkerResult>>,
+    auth_rx: Option<mpsc::Receiver<(u64, AuthWorkerResult)>>,
+    auth_gen: u64,
     auth_in_flight: Arc<AtomicBool>,
+}
+
+/// Safe-Rust zeroization of secret passphrase buffers (zero `unsafe`).
+fn zeroize_string(s: &mut String) {
+    let mut bytes = std::mem::take(s).into_bytes();
+    bytes.fill(0);
+    std::hint::black_box(&bytes);
+}
+
+impl Drop for LockController {
+    fn drop(&mut self) {
+        zeroize_string(&mut self.passphrase);
+    }
 }
 
 impl std::fmt::Debug for LockController {
@@ -132,6 +146,7 @@ impl Default for LockController {
             session_locked_ack: false,
             use_overlay_fallback: false,
             auth_rx: None,
+            auth_gen: 0,
             auth_in_flight: Arc::new(AtomicBool::new(false)),
         }
     }
@@ -194,13 +209,14 @@ impl LockController {
         self.stage_changed_at = now;
         self.stage2_from_progress = 0.0;
         self.stage2_last_activity = now;
-        self.passphrase.clear();
+        zeroize_string(&mut self.passphrase);
         self.verifying = false;
         self.auth_error = false;
         self.shear_started_at = None;
         self.shutter_started_at = None;
         self.session_locked_ack = false;
         self.use_overlay_fallback = false;
+        self.auth_gen = self.auth_gen.wrapping_add(1);
         self.auth_rx = None;
     }
 
@@ -213,8 +229,10 @@ impl LockController {
         self.session_locked_ack = locked;
         if finished && matches!(self.stage, LockStage::Stage1 | LockStage::Stage2) {
             self.stage = LockStage::Unlocked;
-            self.passphrase.clear();
+            zeroize_string(&mut self.passphrase);
             self.verifying = false;
+            self.auth_gen = self.auth_gen.wrapping_add(1);
+            self.auth_rx = None;
         }
     }
 
@@ -248,16 +266,19 @@ impl LockController {
         self.stage2_from_progress = self.stage2_progress(motion, now);
         self.stage = LockStage::Stage1;
         self.stage_changed_at = now;
-        self.passphrase.clear();
+        zeroize_string(&mut self.passphrase);
         self.verifying = false;
+        self.auth_gen = self.auth_gen.wrapping_add(1);
+        self.auth_rx = None;
         self.auth_error = false;
         self.shear_started_at = None;
     }
 
     /// Begin the 12-band `0px` Stepped Pixel-Shutter unlock dissolve immediately after auth success.
     pub fn begin_unlock_shutter(&mut self, motion: MotionSpec, now: Instant) {
-        self.passphrase.clear();
+        zeroize_string(&mut self.passphrase);
         self.verifying = false;
+        self.auth_rx = None;
         self.auth_error = false;
         self.shear_started_at = None;
         if motion.enter_ms == 0 {
@@ -272,7 +293,7 @@ impl LockController {
 
     /// Trigger wrong-password horizontal mechanical shear (`220ms`) and clear passphrase buffer.
     pub fn trigger_auth_failed(&mut self, now: Instant) {
-        self.passphrase.clear();
+        zeroize_string(&mut self.passphrase);
         self.verifying = false;
         self.auth_error = true;
         self.shear_started_at = Some(now);
@@ -300,24 +321,36 @@ impl LockController {
         self.auth_error = false;
         self.shear_started_at = None;
         self.stage2_last_activity = now;
+        self.auth_gen = self.auth_gen.wrapping_add(1);
+        let attempt_gen = self.auth_gen;
 
-        let candidate = self.passphrase.clone();
+        let mut candidate = self.passphrase.clone();
         let (tx, rx) = mpsc::channel();
         self.auth_rx = Some(rx);
         let in_flight = Arc::clone(&self.auth_in_flight);
 
-        let _ = thread::Builder::new()
+        let spawned = thread::Builder::new()
             .name("sigv-lock-auth".into())
             .spawn(move || {
                 let ok = verify_user_password(&username, &candidate);
-                let _ = tx.send(if ok {
-                    AuthWorkerResult::Success
-                } else {
-                    AuthWorkerResult::Failed
-                });
+                zeroize_string(&mut candidate);
+                let _ = tx.send((
+                    attempt_gen,
+                    if ok {
+                        AuthWorkerResult::Success
+                    } else {
+                        AuthWorkerResult::Failed
+                    },
+                ));
                 in_flight.store(false, Ordering::SeqCst);
                 wake_cb();
             });
+        if spawned.is_err() {
+            self.auth_in_flight.store(false, Ordering::SeqCst);
+            self.verifying = false;
+            self.auth_rx = None;
+            return false;
+        }
         true
     }
 
@@ -369,7 +402,7 @@ impl LockController {
                     Keysym::Return | Keysym::KP_Enter => (true, true),
                     Keysym::BackSpace => {
                         if event.ctrl {
-                            self.passphrase.clear();
+                            zeroize_string(&mut self.passphrase);
                         } else {
                             self.passphrase.pop();
                         }
@@ -377,7 +410,7 @@ impl LockController {
                         (true, false)
                     }
                     Keysym::u if event.ctrl => {
-                        self.passphrase.clear();
+                        zeroize_string(&mut self.passphrase);
                         self.auth_error = false;
                         (true, false)
                     }
@@ -427,16 +460,18 @@ impl LockController {
     pub fn tick(&mut self, config: &SigvConfig, motion: MotionSpec, now: Instant) -> bool {
         let mut changed = false;
 
-        // 1) Drain async password verification result
+        // 1) Drain async password verification result (ignore stale cancelled generations)
         if let Some(rx) = &self.auth_rx
-            && let Ok(res) = rx.try_recv()
+            && let Ok((attempt_gen, res)) = rx.try_recv()
         {
             self.auth_rx = None;
-            match res {
-                AuthWorkerResult::Success => self.begin_unlock_shutter(motion, now),
-                AuthWorkerResult::Failed => self.trigger_auth_failed(now),
+            if attempt_gen == self.auth_gen && self.stage == LockStage::Stage2 {
+                match res {
+                    AuthWorkerResult::Success => self.begin_unlock_shutter(motion, now),
+                    AuthWorkerResult::Failed => self.trigger_auth_failed(now),
+                }
+                changed = true;
             }
-            changed = true;
         }
 
         // 2) Clear completed horizontal shear timestamp
@@ -1220,6 +1255,9 @@ impl LockController {
 /// without typing their host login password. In real sessions (`SIGV_ISOLATED` unset), ONLY real
 /// system `/usr/bin/unix_chkpwd` verification is permitted.
 pub fn verify_user_password(username: &str, password: &str) -> bool {
+    // Dev password shortcut is strictly compiled out of release builds (`--release`) so
+    // setting `SIGV_ISOLATED=1` can never weaken production screen-lock authentication.
+    #[cfg(debug_assertions)]
     if std::env::var_os("SIGV_ISOLATED").is_some() {
         let dev_pw = std::env::var("SIGV_LOCK_DEV_PASSWORD").unwrap_or_else(|_| "sigv".into());
         if password == dev_pw {
@@ -1252,7 +1290,26 @@ pub fn verify_user_password(username: &str, password: &str) -> bool {
         let _ = stdin.flush();
     }
 
-    child.wait().is_ok_and(|status| status.success())
+    // Bound `unix_chkpwd` wait so a stalled PAM helper can never wedge lock authentication.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.success(),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return false;
+                }
+                thread::sleep(Duration::from_millis(15));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
+            }
+        }
+    }
 }
 
 fn is_modifier_only(sym: Keysym) -> bool {
@@ -1416,5 +1473,46 @@ mod tests {
         assert!(lock.tick(&cfg, motion, t0 + Duration::from_millis(1550)));
         assert_eq!(lock.stage(), LockStage::Unlocked);
         assert!(lock.overlay_spec(motion, t0 + Duration::from_millis(1550)).is_none());
+    }
+
+    #[test]
+    fn escape_during_verifying_cancels_attempt_and_ignores_stale_worker_result() {
+        let motion = MotionSpec::default();
+        let cfg = SigvConfig::default();
+        let t0 = Instant::now();
+        let mut lock = LockController::default();
+
+        lock.lock(t0);
+        lock.enter_stage2(motion, t0 + Duration::from_millis(250));
+        lock.passphrase = "secret".into();
+        let (_tx, rx) = mpsc::channel();
+        lock.verifying = true;
+        lock.auth_gen = 1;
+        lock.auth_rx = Some(rx);
+
+        // Pressing Esc while verifying cancels cleanly, zeroizes passphrase, and bumps auth_gen.
+        let (changed, _) = lock.on_key(
+            ShellKeyEvent {
+                keysym: Keysym::Escape,
+                utf8: None,
+                ctrl: false,
+                shift: false,
+                alt: false,
+            },
+            motion,
+            t0 + Duration::from_millis(300),
+        );
+        assert!(changed);
+        assert!(!lock.verifying);
+        assert!(lock.passphrase.is_empty());
+        assert_eq!(lock.stage(), LockStage::Stage1);
+        assert!(lock.auth_gen > 1);
+
+        // Even if a stale result from attempt 1 arrives on a channel, it must not set auth_error.
+        let (stale_tx, stale_rx) = mpsc::channel();
+        let _ = stale_tx.send((1, AuthWorkerResult::Failed));
+        lock.auth_rx = Some(stale_rx);
+        assert!(!lock.tick(&cfg, motion, t0 + Duration::from_millis(600)));
+        assert!(!lock.auth_error);
     }
 }
