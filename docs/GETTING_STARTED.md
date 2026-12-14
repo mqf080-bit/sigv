@@ -4,7 +4,7 @@ SIGV is a Wayland desktop shell for **Niri 26.04** on **Arch Linux**. This guide
 the first install, the default shortcuts, where configuration lives, and the first
 things to check when something does not work.
 
-The current formal release is **v0.1.6**.
+The current formal release is **v0.1.7**.
 
 ## 1. Requirements
 
@@ -22,12 +22,12 @@ helpers, and session assets. **No Rust toolchain is required on the target.**
 Download the release bundle and run the installer as your desktop user, not root:
 
 ```bash
-curl -fLO https://github.com/mqf080-bit/sigv/releases/latest/download/sigv-0.1.6-x86_64.tar.gz
+curl -fLO https://github.com/mqf080-bit/sigv/releases/latest/download/sigv-0.1.7-x86_64.tar.gz
 curl -fLO https://github.com/mqf080-bit/sigv/releases/latest/download/sha256sums.txt
 sha256sum -c sha256sums.txt
 
-tar -xzf sigv-0.1.6-x86_64.tar.gz
-cd sigv-0.1.6-x86_64
+tar -xzf sigv-0.1.7-x86_64.tar.gz
+cd sigv-0.1.7-x86_64
 
 ./install.sh --with-session --yes
 ```
@@ -56,7 +56,7 @@ Choose **Niri** in SDDM. SIGV starts automatically from the Niri config:
 - `sigv-idle` — dim and auto-lock policy (hot-reloads automatically when `~/.config/sigv/power.toml` changes).
 - Polkit authentication agent.
 - Clipboard history watcher.
-- `fcitx5` — input method framework. The v0.1.6 installer installs the Rime engine
+- `fcitx5` — input method framework. The v0.1.7 installer installs the Rime engine
   and starts Fcitx5; on v0.1.0 follow [INPUT_METHOD.md](INPUT_METHOD.md) manually.
   Once the `spawn-at-startup` line is in the Niri config, the input method survives
   reboots and does not depend on `.bashrc`/`.profile`.
@@ -135,23 +135,71 @@ sigv toggle dashboard    # same as Mod+A
 sigv toggle control      # same as Mod+C
 sigv lock                # same as Mod+Shift+L
 sigv doctor              # environment/session diagnostics
+sigv update              # install the latest GitHub release and restart the daemon
+sigv update --check      # compare the installed and latest versions
 ```
 
 `sigv doctor` should report **READY** on a healthy session. It checks the config,
 Wayland protocols, D-Bus services, helper binaries, the daemon socket, and the Niri
 KDL include order.
 
+### Launcher: Commands and Files
+
+The launcher opens with `Mod+Space`. `Tab` cycles `Apps`, `Commands`, `Calculator`,
+and `Files`; typing the visible prefix (`>`, `=`, `~`) switches modes directly.
+
+- **Commands** searches both commands and keyword aliases (including Chinese aliases)
+  with fuzzy matching. It covers SIGV update/check, `sigv doctor`, clipboard, emoji,
+  color, screenshot tools, panel toggles, and common Niri window, workspace, and
+  monitor actions. Actions that print output (updates, doctor) open it in a terminal
+  that stays open.
+- **Files** searches `$HOME` recursively by filename and relative path. An empty query
+  does not scan; it shows the curated SIGV config files and top-level Home entries.
+  Queries are matched after a short debounce, the scan runs in the background only while
+  Files is open, and the in-memory index is dropped when the launcher closes or leaves
+  Files mode.
+  - `/path/to/dir/...term` or `~/path/to/dir/...term` searches recursively under that
+    directory for `term`.
+  - A complete existing absolute or `~/` path opens directly.
+  - `Ctrl+H` toggles dot-directories; a query starting with `.` enables them for that
+    query. Hidden and build-cache directories (`.git`, `.cache`, `target`,
+    `node_modules`, ...) stay skipped unless used as an explicit path root.
+  - `./` and bare relative working-directory paths are intentionally not special.
+  - A scan is capped at 250,000 indexed paths and 200 displayed matches.
+
 ## 7. Update
 
-Download a newer bundle and run:
+Update an installed SIGV to the latest GitHub release:
+
+```bash
+sigv update
+sigv update --check
+sigv update --no-restart
+```
+
+`sigv update` downloads the latest release, verifies its `sha256sums.txt`, updates the
+payload and manifest, and restarts the daemon. It keeps `~/.config/sigv` and
+`~/.config/niri/config.kdl`, does not install packages, and does not require sudo.
+`sigv update --force` reinstalls even when the installed version already matches latest.
+
+The underlying updater is also installed at
+`~/.local/share/sigv/scripts/update.sh`:
+
+```bash
+~/.local/share/sigv/scripts/update.sh --latest --restart
+~/.local/share/sigv/scripts/update.sh --check
+```
+
+From an extracted release bundle, the original offline flow still works:
 
 ```bash
 ./update.sh --restart
 ```
 
 `update.sh` replaces the payload and manifest but keeps `~/.config/sigv` and
-`~/.config/niri/config.kdl`. If an older release left a minimal Niri keymap, repair
-only the keybindings:
+`~/.config/niri/config.kdl`; add `--latest` to make it resolve the newest GitHub
+release instead of using the adjacent bundle. If an older release left a minimal Niri
+keymap, repair only the keybindings:
 
 ```bash
 ./update.sh --sync-binds --restart

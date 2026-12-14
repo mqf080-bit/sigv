@@ -3,6 +3,33 @@
 All notable changes to SIGV are documented here. This project follows
 [Semantic Versioning](https://semver.org/).
 
+## [0.1.7] - 2026-12-14
+
+### Added
+
+- **On-demand Files search in the launcher**: `Mod+Space` → Files now searches
+  `$HOME` recursively by filename and relative path. `/path/...term` and
+  `~/path/...term` recurse under an explicit directory, a complete existing path opens
+  directly, `Ctrl+H` toggles dot-directories, and a leading `.` enables hidden search
+  for that query. Scans are debounced, cancellable, memory-only, and scoped to an open
+  Files session—there is no daemon-startup scan, periodic timer, filesystem watcher, or
+  persistent index.
+- **Expanded launcher Commands palette**: fuzzy matching with keyword aliases and
+  built-in entries for SIGV update/check, `sigv doctor`, clipboard/emoji/color/screenshot
+  tools, SIGV panel toggles, and Niri window, workspace, and monitor actions.
+- **First-class self-update**: `sigv update` downloads the latest GitHub release,
+  verifies `sha256sums.txt`, installs the payload, and restarts the daemon; `--check`,
+  `--force`, and `--no-restart` are available. Release bundles install their
+  `install.sh`/`update.sh` under `$PREFIX/share/sigv/scripts`, and `update.sh --latest`
+  resolves the latest release even when a local bundle is present.
+
+### Changed
+
+- `install.sh --update` keeps the prefix recorded in the install manifest when
+  `--prefix` was not passed explicitly.
+- A GitHub-latest update exits without reinstalling when the installed release already
+  matches (or is newer than) the latest version; pass `--force` to reinstall.
+
 ## [0.1.6] - 2026-12-14
 
 ### Fixed
