@@ -123,7 +123,7 @@ impl LauncherMode {
 pub struct DesktopApp {
     pub desktop_id: String,
     pub name: String,
-    pub zh_name: Option<String>,
+    pub localized_name: Option<String>,
     pub comment: String,
     pub exec: String,
     pub icon: Option<String>,
@@ -3336,8 +3336,8 @@ fn window_pin_id(matched: Option<&DesktopApp>, app_id: &str) -> Option<String> {
 }
 
 fn desktop_app_to_entry(app: &DesktopApp, ws_tag: Option<String>) -> LauncherEntry {
-    let title = match &app.zh_name {
-        Some(zh) if zh != &app.name => format!("{} ({})", app.name, zh),
+    let title = match &app.localized_name {
+        Some(loc) if !loc.is_empty() && loc != &app.name => loc.clone(),
         _ => app.name.clone(),
     };
     let pin_id = if app.desktop_id.is_empty() {
@@ -3346,7 +3346,7 @@ fn desktop_app_to_entry(app: &DesktopApp, ws_tag: Option<String>) -> LauncherEnt
         Some(app.desktop_id.clone())
     };
     LauncherEntry {
-        badge: app_monogram(&app.name),
+        badge: app_monogram(&title),
         icon: None,
         icon_candidates: app_icon_candidates(app),
         icon_resolved: false,
@@ -3364,7 +3364,46 @@ fn desktop_app_to_entry(app: &DesktopApp, ws_tag: Option<String>) -> LauncherEnt
     }
 }
 
+/// Resolve active Freedesktop locale tags (most specific first) from `LC_ALL` -> `LC_MESSAGES`
+/// -> `LANG`. Returns empty for `C`, `POSIX`, `en*`, or unset locales so canonical `Name` is used.
+fn parse_desktop_locales(raw: Option<&str>) -> Vec<String> {
+    let Some(raw) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Vec::new();
+    };
+    // Strip `.UTF-8` encoding and `@modifier` (keeping e.g. `zh_CN` or `de_DE`).
+    let no_mod = raw.split('@').next().unwrap_or(raw);
+    let base = no_mod.split('.').next().unwrap_or(no_mod);
+    let lang = base.split('_').next().unwrap_or(base);
+    if base.is_empty()
+        || base.eq_ignore_ascii_case("C")
+        || base.eq_ignore_ascii_case("POSIX")
+        || lang.eq_ignore_ascii_case("en")
+    {
+        return Vec::new();
+    }
+    let mut tags = Vec::new();
+    if base != lang {
+        tags.push(base.to_string());
+    }
+    tags.push(lang.to_string());
+    tags
+}
+
+fn active_desktop_locales() -> Vec<String> {
+    let raw = std::env::var("LC_ALL")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            std::env::var("LC_MESSAGES")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+        })
+        .or_else(|| std::env::var("LANG").ok().filter(|s| !s.trim().is_empty()));
+    parse_desktop_locales(raw.as_deref())
+}
+
 fn scan_desktop_entries() -> Vec<DesktopApp> {
+    let locales = active_desktop_locales();
     let mut dirs = vec![
         PathBuf::from("/usr/share/applications"),
         PathBuf::from("/var/lib/flatpak/exports/share/applications"),
@@ -3385,7 +3424,7 @@ fn scan_desktop_entries() -> Vec<DesktopApp> {
             if path.extension().and_then(|e| e.to_str()) != Some("desktop") {
                 continue;
             }
-            if let Some(app) = parse_desktop_file(&path) {
+            if let Some(app) = parse_desktop_file(&path, &locales) {
                 out.push(app);
             }
         }
@@ -3395,7 +3434,13 @@ fn scan_desktop_entries() -> Vec<DesktopApp> {
     out
 }
 
-fn parse_desktop_file(path: &Path) -> Option<DesktopApp> {
+fn locale_key_rank(key: &str, prefix: &str, locales: &[String]) -> Option<usize> {
+    let rest = key.strip_prefix(prefix)?;
+    let tag = rest.strip_prefix('[')?.strip_suffix(']')?;
+    locales.iter().position(|loc| loc == tag)
+}
+
+fn parse_desktop_file(path: &Path, locales: &[String]) -> Option<DesktopApp> {
     let raw = fs::read_to_string(path).ok()?;
     let desktop_id = path
         .file_stem()
@@ -3404,8 +3449,9 @@ fn parse_desktop_file(path: &Path) -> Option<DesktopApp> {
         .to_string();
     let mut in_main = false;
     let mut name = String::new();
-    let mut zh_name = None;
+    let mut localized_name: Option<(usize, String)> = None;
     let mut comment = String::new();
+    let mut localized_comment: Option<(usize, String)> = None;
     let mut exec = String::new();
     let mut icon = None;
     let mut wm_class = None;
@@ -3436,16 +3482,30 @@ fn parse_desktop_file(path: &Path) -> Option<DesktopApp> {
                 }
             }
             "Name" => name = v.to_string(),
-            "Name[zh_CN]" | "Name[zh]" => zh_name = Some(v.to_string()),
             "Comment" => comment = v.to_string(),
             "Exec" => exec = v.to_string(),
             "Icon" if !v.trim().is_empty() => icon = Some(v.trim().to_string()),
             "StartupWMClass" if !v.trim().is_empty() => wm_class = Some(v.trim().to_string()),
-            "Keywords" | "Keywords[zh_CN]" => {
+            "Keywords" => {
                 keywords.push(' ');
                 keywords.push_str(v);
             }
-            _ => {}
+            _ => {
+                if let Some(rank) = locale_key_rank(k, "Name", locales)
+                    && localized_name.as_ref().is_none_or(|(best, _)| rank < *best)
+                {
+                    localized_name = Some((rank, v.to_string()));
+                } else if let Some(rank) = locale_key_rank(k, "Comment", locales)
+                    && localized_comment
+                        .as_ref()
+                        .is_none_or(|(best, _)| rank < *best)
+                {
+                    localized_comment = Some((rank, v.to_string()));
+                } else if locale_key_rank(k, "Keywords", locales).is_some() {
+                    keywords.push(' ');
+                    keywords.push_str(v);
+                }
+            }
         }
     }
 
@@ -3455,8 +3515,8 @@ fn parse_desktop_file(path: &Path) -> Option<DesktopApp> {
     Some(DesktopApp {
         desktop_id,
         name,
-        zh_name,
-        comment,
+        localized_name: localized_name.map(|(_, val)| val),
+        comment: localized_comment.map(|(_, val)| val).unwrap_or(comment),
         exec,
         icon,
         wm_class,
@@ -3472,10 +3532,11 @@ fn score_app(app: &DesktopApp, q_low: &str, q_raw: &str) -> i32 {
     if name_low.starts_with(q_low) {
         return 700;
     }
-    if let Some(zh) = &app.zh_name
-        && zh.contains(q_raw)
-    {
-        return 850;
+    if let Some(loc) = &app.localized_name {
+        let loc_low = loc.to_lowercase();
+        if loc_low == q_low || loc.contains(q_raw) || loc_low.contains(q_low) {
+            return 850;
+        }
     }
     if name_low.contains(q_low) {
         return 500;
@@ -3650,57 +3711,47 @@ fn command_keywords(title: &str) -> &'static str {
     if let Some(idx) = title.strip_prefix("Focus Workspace ") {
         return match idx {
             "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" => {
-                "workspace desktop switch focus 工作区 桌面 切换 焦点"
+                "workspace desktop switch focus"
             }
             _ => "",
         };
     }
     match title {
-        "Open sigv-settings" => {
-            "settings preferences configuration control center 设置 配置 控制中心"
-        }
-        "Toggle Spatial Dashboard" => "dashboard telemetry panel overview 仪表盘 面板 监控",
-        "Switch Bar Form (Rail A <-> Tri-Island B)" => {
-            "bar rail island floating layout status 状态栏 布局"
-        }
+        "Open sigv-settings" => "settings preferences configuration control center",
+        "Toggle Spatial Dashboard" => "dashboard telemetry panel overview",
+        "Switch Bar Form (Rail A <-> Tri-Island B)" => "bar rail island floating layout status",
         "Cycle Desktop Widget Style (Wireframe / Frosted / Matte)" => {
-            "widget frosted matte wireframe desktop 小组件 桌面 样式"
+            "widget frosted matte wireframe desktop"
         }
-        "Lock Session (Two-Stage sigv-lock)" => "lock screen security session 锁屏 锁定 安全",
-        "Toggle Dark / Light Polarity" => "theme dark light polarity 主题 深色 浅色 极性",
-        "Toggle Frosted Blur / Matte Solid" => "blur matte material surface 模糊 材质 表面",
-        "Niri Overview Mode" => "overview workspaces zoom out 总览 概览 工作区",
-        "Consume Window into Column" => "niri column consume window layout 窗口 列 合并",
-        "Bar Edge -> Left 48px" => "bar left vertical edge rail 状态栏 左侧 竖向",
-        "Bar Edge -> Bottom 38px" => "bar bottom horizontal edge 状态栏 底部 横向",
-        "Reload SIGV Configuration" => "reload config toml refresh 重载 配置 刷新",
-        "Check for SIGV Updates" => {
-            "update upgrade release latest version github check 检查 更新 升级 最新 版本"
-        }
-        "Update SIGV to Latest" => {
-            "update upgrade release latest version github install restart 更新 升级 安装 最新 版本"
-        }
-        "Run SIGV Doctor" => "doctor diagnose diagnostics health session 诊断 检查 健康",
-        "Clipboard History" => "clipboard cliphist copy paste history 剪贴板 粘贴 复制 历史",
-        "Emoji Picker" => "emoji unicode smiley picker 表情 符号",
-        "Pick Screen Color" => "color picker eyedropper hex screenshot 取色 颜色 拾色",
-        "Screenshot Region" => "screenshot capture region grim slurp 截图 截屏 区域",
-        "Screenshot Screen" => "screenshot capture screen display 截图 截屏 全屏",
-        "Screenshot & Edit" => "screenshot capture edit swappy annotate 截图 编辑 标注",
-        "Toggle Control Center" => {
-            "control center volume brightness wifi bluetooth network power 控制中心 音量 亮度 蓝牙 网络"
-        }
-        "Toggle Inbox" => "inbox notifications calendar agenda 收件箱 通知 日历 日程",
-        "Toggle Media Panel" => "media music spotify mpris lyrics 媒体 音乐 歌词",
-        "Toggle System Tray" => "system tray status notifier icons 托盘 图标",
-        "Close Focused Window" => "close window quit 关闭 窗口",
-        "Toggle Window Fullscreen" => "fullscreen window maximize 全屏 窗口",
-        "Toggle Column Maximized" => "maximize column window 最大化 列 窗口",
-        "Toggle Window Floating" => "floating window tile 浮动 窗口",
-        "Focus Previous Workspace" => "workspace previous up switch 工作区 上一个 向上 切换",
-        "Focus Next Workspace" => "workspace next down switch 工作区 下一个 向下 切换",
-        "Toggle Last Workspace" => "workspace last previous mru back toggle 工作区 上次 返回 切换",
-        "Power Off Monitors" => "monitor displays dpms power off screen 显示器 关屏 节能",
+        "Lock Session (Two-Stage sigv-lock)" => "lock screen security session",
+        "Toggle Dark / Light Polarity" => "theme dark light polarity",
+        "Toggle Frosted Blur / Matte Solid" => "blur matte material surface",
+        "Niri Overview Mode" => "overview workspaces zoom out",
+        "Consume Window into Column" => "niri column consume window layout",
+        "Bar Edge -> Left 48px" => "bar left vertical edge rail",
+        "Bar Edge -> Bottom 38px" => "bar bottom horizontal edge",
+        "Reload SIGV Configuration" => "reload config toml refresh",
+        "Check for SIGV Updates" => "update upgrade release latest version github check",
+        "Update SIGV to Latest" => "update upgrade release latest version github install restart",
+        "Run SIGV Doctor" => "doctor diagnose diagnostics health session",
+        "Clipboard History" => "clipboard cliphist copy paste history",
+        "Emoji Picker" => "emoji unicode smiley picker",
+        "Pick Screen Color" => "color picker eyedropper hex screenshot",
+        "Screenshot Region" => "screenshot capture region grim slurp",
+        "Screenshot Screen" => "screenshot capture screen display",
+        "Screenshot & Edit" => "screenshot capture edit swappy annotate",
+        "Toggle Control Center" => "control center volume brightness wifi bluetooth network power",
+        "Toggle Inbox" => "inbox notifications calendar agenda",
+        "Toggle Media Panel" => "media music spotify mpris transport",
+        "Toggle System Tray" => "system tray status notifier icons",
+        "Close Focused Window" => "close window quit",
+        "Toggle Window Fullscreen" => "fullscreen window maximize",
+        "Toggle Column Maximized" => "maximize column window",
+        "Toggle Window Floating" => "floating window tile",
+        "Focus Previous Workspace" => "workspace previous up switch",
+        "Focus Next Workspace" => "workspace next down switch",
+        "Toggle Last Workspace" => "workspace last previous mru back toggle",
+        "Power Off Monitors" => "monitor displays dpms power off screen",
         _ => "",
     }
 }
@@ -4629,7 +4680,7 @@ mod tests {
                 DesktopApp {
                     desktop_id: "firefox".into(),
                     name: "Firefox".into(),
-                    zh_name: None,
+                    localized_name: None,
                     comment: "Web Browser".into(),
                     exec: "firefox".into(),
                     icon: None,
@@ -4639,7 +4690,7 @@ mod tests {
                 DesktopApp {
                     desktop_id: "kitty".into(),
                     name: "Kitty".into(),
-                    zh_name: None,
+                    localized_name: None,
                     comment: "Terminal".into(),
                     exec: "kitty".into(),
                     icon: None,
@@ -4649,7 +4700,7 @@ mod tests {
                 DesktopApp {
                     desktop_id: "org.kde.dolphin".into(),
                     name: "Dolphin".into(),
-                    zh_name: None,
+                    localized_name: None,
                     comment: "Files".into(),
                     exec: "dolphin".into(),
                     icon: None,
@@ -4659,7 +4710,7 @@ mod tests {
                 DesktopApp {
                     desktop_id: "gimp".into(),
                     name: "GIMP".into(),
-                    zh_name: None,
+                    localized_name: None,
                     comment: "Image Editor".into(),
                     exec: "gimp".into(),
                     icon: None,
@@ -4669,7 +4720,7 @@ mod tests {
                 DesktopApp {
                     desktop_id: "mpv".into(),
                     name: "mpv".into(),
-                    zh_name: None,
+                    localized_name: None,
                     comment: "Media Player".into(),
                     exec: "mpv".into(),
                     icon: None,
@@ -4740,7 +4791,7 @@ mod tests {
             apps: vec![DesktopApp {
                 desktop_id: "zed".into(),
                 name: "Zed".into(),
-                zh_name: None,
+                localized_name: None,
                 comment: "Code Editor".into(),
                 exec: "zed --new-window".into(),
                 icon: None,
@@ -4934,7 +4985,7 @@ mod tests {
         let mut lc = LauncherController::default();
         lc.open(&comp, motion, now);
         lc.set_tab(LauncherMode::Commands as u8, &comp, motion, now);
-        lc.input.insert_text("剪贴板");
+        lc.input.insert_text("cliphist");
         lc.refresh_entries(&comp);
         assert_eq!(
             lc.cached_entries.first().map(|entry| entry.title.as_str()),
@@ -5284,8 +5335,8 @@ mod tests {
 
         // UTF-8 case-insensitive prefix stripping stays char-boundary safe.
         assert_eq!(
-            strip_prefix_case_insensitive("中文文档", "中文"),
-            Some("文档")
+            strip_prefix_case_insensitive("Café_Notes", "café"),
+            Some("_Notes")
         );
 
         let _ = fs::remove_dir_all(root);
@@ -5358,6 +5409,39 @@ mod tests {
         lc.close(motion, Instant::now());
         assert!(lc.files_index.is_none());
         assert!(lc.files_cached_hits.is_none());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn desktop_entries_follow_active_locale_without_hardcoded_translations() {
+        let root = files_temp_tree("desktop-locale");
+        let desktop = root.join("elisa.desktop");
+        fs::write(
+            &desktop,
+            "[Desktop Entry]\nType=Application\nName=Elisa\nName[de]=Elisa Musikspieler\nName[zh_CN]=Elisa Music Localized\nComment=Play music\nComment[de]=Musik abspielen\nExec=elisa\n",
+        )
+        .unwrap();
+
+        // English / C / unset locales never pull non-English localized titles.
+        assert!(parse_desktop_locales(Some("en_US.UTF-8")).is_empty());
+        assert!(parse_desktop_locales(Some("C.UTF-8")).is_empty());
+        assert!(parse_desktop_locales(None).is_empty());
+        let en_app = parse_desktop_file(&desktop, &parse_desktop_locales(Some("en_US.UTF-8")))
+            .expect("en app");
+        assert_eq!(en_app.localized_name, None);
+        assert_eq!(desktop_app_to_entry(&en_app, None).title, "Elisa");
+        assert_eq!(en_app.comment, "Play music");
+
+        // Non-English locales resolve exact match first, falling back to language tag.
+        let de_locales = parse_desktop_locales(Some("de_DE.UTF-8"));
+        assert_eq!(de_locales, vec!["de_DE".to_string(), "de".to_string()]);
+        let de_app = parse_desktop_file(&desktop, &de_locales).expect("de app");
+        assert_eq!(de_app.localized_name.as_deref(), Some("Elisa Musikspieler"));
+        assert_eq!(
+            desktop_app_to_entry(&de_app, None).title,
+            "Elisa Musikspieler"
+        );
+        assert_eq!(de_app.comment, "Musik abspielen");
         let _ = fs::remove_dir_all(root);
     }
 }

@@ -747,6 +747,18 @@ write_fish_config() {
 # SIGV: fish + starship for kitty; the login shell is intentionally unchanged.
 if status is-interactive
     set fish_greeting
+    set -l sigv_starship "$HOME/.config/sigv/starship.toml"
+    if set -q XDG_CONFIG_HOME; and test -n "$XDG_CONFIG_HOME"
+        set sigv_starship "$XDG_CONFIG_HOME/sigv/starship.toml"
+    end
+    set -l user_starship "$HOME/.config/starship.toml"
+    if set -q XDG_CONFIG_HOME; and test -n "$XDG_CONFIG_HOME"
+        set user_starship "$XDG_CONFIG_HOME/starship.toml"
+    end
+    # Use SIGV's live OKLCH-synced Starship preset unless the user has their own starship.toml.
+    if not set -q STARSHIP_CONFIG; and not test -f "$user_starship"; and test -f "$sigv_starship"
+        set -gx STARSHIP_CONFIG "$sigv_starship"
+    end
     if command -q starship
         starship init fish | source
     end
@@ -754,6 +766,20 @@ end
 EOF
     record_file "$path"
     log "wrote fish config: $path (starship enabled)"
+}
+
+write_starship_config() {
+    local path="$CONFIG_HOME/sigv/starship.toml"
+    local src="$BUNDLE_DIR/share/sigv/contrib/starship/sigv.toml"
+    if [[ -f "$path" ]]; then
+        log "existing SIGV starship preset kept: $path"
+        return 0
+    fi
+    [[ -f "$src" ]] || return 0
+    mkdir -p "$(dirname "$path")"
+    install -m644 "$src" "$path"
+    record_generated "$path"
+    log "seeded SIGV starship preset: $path (synced live by sigv-daemon)"
 }
 
 ensure_kitty_shell() {
@@ -940,6 +966,7 @@ write_session_config() {
     write_qt_env
     write_kdeglobals
     write_fish_config
+    write_starship_config
     ensure_kitty_shell
     record_generated "$niri_dir/sigv-theme.kdl"
 

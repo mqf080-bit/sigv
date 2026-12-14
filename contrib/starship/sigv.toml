@@ -1,0 +1,123 @@
+# SIGV Starship Preset (Static Fallback — Swiss Architectural Minimal)
+#
+# Visual grammar matches SIGV v2 (`0px` geometry, `■` registration mark, `·` hairline
+# separators, pure Unicode glyphs — zero Nerd Font dependency).
+#
+# When `sigv-daemon` is running, it keeps a live OKLCH-synced copy at:
+#   ~/.config/sigv/starship.toml
+#
+# Try either without changing your existing ~/.config/starship.toml:
+#   STARSHIP_CONFIG=~/.config/sigv/starship.toml fish
+#   STARSHIP_CONFIG=~/.local/share/sigv/contrib/starship/sigv.toml fish
+
+"$schema" = 'https://starship.rs/config-schema.json'
+
+add_newline = true
+command_timeout = 500
+
+format = """\
+[■](red) \
+$username\
+$hostname\
+$directory\
+$git_branch\
+$git_state\
+$git_status\
+$rust\
+$python\
+$nodejs\
+$golang\
+$nix_shell\
+$status\
+$character"""
+
+right_format = """$cmd_duration$jobs"""
+
+[character]
+success_symbol = "[❯](bold)"
+error_symbol = "[❯](bold red)"
+vimcmd_symbol = "[❮](bold yellow)"
+
+[status]
+disabled = false
+format = "[·](dimmed) [×$status]($style) "
+style = "bold red"
+
+[username]
+show_always = false
+format = "[$user]($style)[@](dimmed)"
+style_user = "dimmed"
+style_root = "bold red"
+
+[hostname]
+ssh_only = true
+ssh_symbol = ""
+format = "[$hostname]($style) [·](dimmed) "
+style = "yellow"
+
+[directory]
+format = "[$path]($style)[$read_only]($read_only_style) "
+style = "bold"
+read_only = " RO"
+read_only_style = "red"
+truncation_length = 4
+truncation_symbol = "…/"
+fish_style_pwd_dir_length = 1
+
+[git_branch]
+symbol = ""
+format = "[·](dimmed) [$branch]($style) "
+style = "cyan"
+
+[git_state]
+format = "[$state( $progress_current/$progress_total)]($style) "
+style = "bold yellow"
+
+[git_status]
+format = "([$all_status$ahead_behind]($style) )"
+style = "red"
+conflicted = "!"
+ahead = "↑${count}"
+behind = "↓${count}"
+diverged = "↑${ahead_count}↓${behind_count}"
+untracked = "?"
+stashed = "$"
+modified = "*"
+staged = "+"
+renamed = "»"
+deleted = "×"
+
+[rust]
+symbol = "rs "
+format = "[·](dimmed) [$symbol$version]($style) "
+style = "dimmed"
+
+[python]
+symbol = "py "
+format = "[·](dimmed) [$symbol$version( \\($virtualenv\\))]($style) "
+style = "dimmed"
+
+[nodejs]
+symbol = "node "
+format = "[·](dimmed) [$symbol$version]($style) "
+style = "dimmed"
+
+[golang]
+symbol = "go "
+format = "[·](dimmed) [$symbol$version]($style) "
+style = "dimmed"
+
+[nix_shell]
+symbol = "nix"
+format = "[·](dimmed) [$symbol( $name)]($style) "
+style = "dimmed"
+
+[cmd_duration]
+min_time = 2000
+format = "[· $duration]($style)"
+style = "dimmed"
+
+[jobs]
+symbol = "▪"
+format = " [$symbol$number]($style)"
+style = "yellow"

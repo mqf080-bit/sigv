@@ -148,11 +148,10 @@ KDL include order.
 The launcher opens with `Mod+Space`. `Tab` cycles `Apps`, `Commands`, `Calculator`,
 and `Files`; typing the visible prefix (`>`, `=`, `~`) switches modes directly.
 
-- **Commands** searches both commands and keyword aliases (including Chinese aliases)
-  with fuzzy matching. It covers SIGV update/check, `sigv doctor`, clipboard, emoji,
-  color, screenshot tools, panel toggles, and common Niri window, workspace, and
-  monitor actions. Actions that print output (updates, doctor) open it in a terminal
-  that stays open.
+- **Commands** searches both commands and keyword aliases with fuzzy matching. It covers
+  SIGV update/check, `sigv doctor`, clipboard, emoji, color, screenshot tools, panel
+  toggles, and common Niri window, workspace, and monitor actions. Actions that print
+  output (updates, doctor) open it in a terminal that stays open.
 - **Files** searches `$HOME` recursively by filename and relative path. An empty query
   does not scan; it shows the curated SIGV config files and top-level Home entries.
   Queries are matched after a short debounce, the scan runs in the background only while
