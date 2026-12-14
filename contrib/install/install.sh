@@ -1035,27 +1035,62 @@ restart_if_requested() {
     if command -v systemctl >/dev/null 2>&1 \
         && systemctl --user is-active --quiet sigv-daemon.service 2>/dev/null; then
         log "restarting systemd user unit sigv-daemon.service"
-        systemctl --user restart --no-block sigv-daemon.service || true
+        if [[ -n "${INVOCATION_ID:-}" ]]; then
+            # Running inside a systemd unit (e.g. if systemd-run scope detach was unavailable):
+            # queue the restart without blocking so systemd can tear down the old unit cleanly.
+            systemctl --user restart --no-block sigv-daemon.service || true
+            log "queued restart for sigv-daemon.service"
+            return 0
+        fi
+        systemctl --user restart sigv-daemon.service || true
     else
+        local uid
+        uid="$(id -u)"
+        local had_running=0
         if "${sigv_cmd[@]}" ping >/dev/null 2>&1; then
+            had_running=1
             log "restarting sigv-daemon"
             "${sigv_cmd[@]}" shutdown || true
-            # The new daemon takes daemon.lock before it can serve; a fixed sleep raced the
-            # old instance's shutdown and made the replacement exit immediately. Wait for the
-            # old instance to release the lock instead.
+        elif [[ -f "$runtime_lock" ]] && command -v flock >/dev/null 2>&1 \
+            && ! flock -n "$runtime_lock" true 2>/dev/null; then
+            had_running=1
+            log "existing sigv-daemon holds $runtime_lock without answering ping; stopping it"
+        elif pgrep -u "$uid" -x sigv-daemon >/dev/null 2>&1; then
+            had_running=1
+            log "stopping existing sigv-daemon"
+        fi
+
+        if [[ "$had_running" -eq 1 ]]; then
+            # Wait for graceful shutdown to release daemon.lock before sending SIGTERM.
             local waited=0
-            while (( waited < 50 )); do
+            while (( waited < 25 )); do
                 if command -v flock >/dev/null 2>&1; then
-                    if flock -n "$runtime_lock" true 2>/dev/null; then
+                    if [[ ! -f "$runtime_lock" ]] || flock -n "$runtime_lock" true 2>/dev/null; then
                         break
                     fi
-                elif ! "${sigv_cmd[@]}" ping >/dev/null 2>&1; then
+                elif ! pgrep -u "$uid" -x sigv-daemon >/dev/null 2>&1; then
                     break
                 fi
                 sleep 0.1
                 waited=$((waited + 1))
             done
-            if command -v flock >/dev/null 2>&1 && ! flock -n "$runtime_lock" true 2>/dev/null; then
+            if pgrep -u "$uid" -x sigv-daemon >/dev/null 2>&1; then
+                pkill -u "$uid" -TERM -x sigv-daemon 2>/dev/null || true
+                waited=0
+                while (( waited < 25 )); do
+                    if command -v flock >/dev/null 2>&1; then
+                        if [[ ! -f "$runtime_lock" ]] || flock -n "$runtime_lock" true 2>/dev/null; then
+                            break
+                        fi
+                    elif ! pgrep -u "$uid" -x sigv-daemon >/dev/null 2>&1; then
+                        break
+                    fi
+                    sleep 0.1
+                    waited=$((waited + 1))
+                done
+            fi
+            if command -v flock >/dev/null 2>&1 && [[ -f "$runtime_lock" ]] \
+                && ! flock -n "$runtime_lock" true 2>/dev/null; then
                 warn "old sigv-daemon still holds $runtime_lock; not starting a second instance"
                 return 0
             fi
@@ -1070,8 +1105,10 @@ restart_if_requested() {
             log "WAYLAND_DISPLAY is unset; skipping sigv-daemon start"
             return 0
         fi
-        mkdir -p "$HOME/.cache"
-        setsid -f sh -c 'exec "$1/bin/sigv-daemon" >>"$HOME/.cache/sigv-daemon.log" 2>&1' _ "$PREFIX" >/dev/null 2>&1 || true
+        rm -f -- "$runtime_dir/cli.sock"
+        mkdir -p "$HOME/.cache" "$runtime_dir"
+        setsid -f sh -c 'exec "$1/bin/sigv-daemon" --runtime-dir "$2" >>"$HOME/.cache/sigv-daemon.log" 2>&1' \
+            _ "$PREFIX" "$runtime_dir" >/dev/null 2>&1 || true
     fi
 
     local started=0

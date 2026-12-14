@@ -81,26 +81,41 @@ if [[ "$DO_SYNC" -eq 1 ]]; then
     sudo pacman -Syu --needed --noconfirm
 fi
 
+SUMS_URL=""
 if [[ -z "$RELEASE_URL" ]]; then
     log "querying latest GitHub release for $REPO_SLUG"
-    json="$(curl -fsSL "https://api.github.com/repos/$REPO_SLUG/releases/latest")" \
+    json="$(curl -fsSL --connect-timeout 20 --max-time 60 "https://api.github.com/repos/$REPO_SLUG/releases/latest")" \
         || die "cannot query GitHub releases"
-    RELEASE_URL="$(printf '%s' "$json" | grep -oE 'https://[^" ]+x86_64\.tar\.gz' | head -1 || true)"
+    RELEASE_URL="$(printf '%s' "$json" \
+        | grep -oE '"browser_download_url"[[:space:]]*:[[:space:]]*"[^"]+"' \
+        | grep -oE 'https://[^"]+' | grep -E 'x86_64\.tar\.gz$' | head -1 || true)"
+    SUMS_URL="$(printf '%s' "$json" \
+        | grep -oE '"browser_download_url"[[:space:]]*:[[:space:]]*"[^"]+"' \
+        | grep -oE 'https://[^"]+' | grep -E 'sha256sums\.txt$' | head -1 || true)"
     [[ -n "$RELEASE_URL" ]] || die "no x86_64 release asset found; pass --release-url"
 fi
 
-TARBALL="$TMP_DIR/${RELEASE_URL##*/}"
-log "downloading $RELEASE_URL"
-curl -fL --retry 3 --connect-timeout 20 -o "$TARBALL" "$RELEASE_URL"
-SUMS_URL="${RELEASE_URL%/*}/sha256sums.txt"
-if [[ -z "$EXPECTED_SHA256" ]] && curl -fsSL "$SUMS_URL" -o "$TMP_DIR/sha256sums.txt" 2>/dev/null; then
-    (cd "$TMP_DIR" && sha256sum -c sha256sums.txt --ignore-missing) \
-        || die "release checksum verification failed"
+CLEAN_URL="${RELEASE_URL%%\?*}"
+CLEAN_URL="${CLEAN_URL%%#*}"
+if [[ -z "$SUMS_URL" && "$CLEAN_URL" == https://* ]]; then
+    SUMS_URL="${CLEAN_URL%/*}/sha256sums.txt"
 fi
+
+TARBALL="$TMP_DIR/${CLEAN_URL##*/}"
+log "downloading $RELEASE_URL"
+curl -fL --retry 3 --connect-timeout 20 --max-time 600 -o "$TARBALL" "$RELEASE_URL"
 
 if [[ -n "$EXPECTED_SHA256" ]]; then
     actual="$(sha256sum "$TARBALL" | awk '{print $1}')"
     [[ "$actual" == "$EXPECTED_SHA256" ]] || die "sha256 mismatch: expected $EXPECTED_SHA256, got $actual"
+elif [[ -n "$SUMS_URL" ]]; then
+    curl -fsSL --connect-timeout 20 --max-time 60 "$SUMS_URL" -o "$TMP_DIR/sha256sums.txt" \
+        || die "failed to download release checksums ($SUMS_URL); pass --sha256 explicitly if mirroring"
+    [[ -s "$TMP_DIR/sha256sums.txt" ]] || die "downloaded sha256sums.txt is empty"
+    (cd "$TMP_DIR" && sha256sum -c sha256sums.txt --ignore-missing) \
+        || die "release checksum verification failed"
+else
+    die "no --sha256 and no sha256sums.txt available; refusing unverified download"
 fi
 
 tar -xzf "$TARBALL" -C "$TMP_DIR"

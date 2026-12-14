@@ -175,25 +175,56 @@ remove_niri_managed_lines() {
 
 stop_sigv_processes() {
     local sigv="$PREFIX/bin/sigv"
-    if [[ -x "$sigv" ]] && "$sigv" ping >/dev/null 2>&1; then
+    local uid
+    uid="$(id -u)"
+    local runtime_dir
+    if [[ -n "${SIGV_RUNTIME_DIR:-}" ]]; then
+        runtime_dir="$SIGV_RUNTIME_DIR"
+    elif [[ -n "${XDG_RUNTIME_DIR:-}" ]]; then
+        runtime_dir="$XDG_RUNTIME_DIR/sigv"
+    else
+        runtime_dir="/tmp/sigv-runtime"
+    fi
+    local runtime_lock="$runtime_dir/daemon.lock"
+    local sigv_cmd=("$sigv" --runtime-dir "$runtime_dir")
+
+    if command -v systemctl >/dev/null 2>&1 \
+        && (systemctl --user is-active --quiet sigv-daemon.service 2>/dev/null \
+            || systemctl --user is-enabled --quiet sigv-daemon.service 2>/dev/null); then
+        if [[ "$DRY_RUN" -eq 1 ]]; then
+            log "would disable and stop systemd user unit sigv-daemon.service"
+        else
+            systemctl --user disable --now sigv-daemon.service >/dev/null 2>&1 || true
+            log "stopped and disabled sigv-daemon.service"
+        fi
+    fi
+
+    if [[ -x "$sigv" ]] && "${sigv_cmd[@]}" ping >/dev/null 2>&1; then
         if [[ "$DRY_RUN" -eq 1 ]]; then
             log "would shut down sigv-daemon"
         else
-            "$sigv" shutdown >/dev/null 2>&1 || true
+            "${sigv_cmd[@]}" shutdown >/dev/null 2>&1 || true
             local i
-            for i in $(seq 1 20); do
-                pgrep -u "$(id -u)" -x sigv-daemon >/dev/null 2>&1 || break
+            for i in $(seq 1 25); do
+                if command -v flock >/dev/null 2>&1 && [[ -f "$runtime_lock" ]]; then
+                    flock -n "$runtime_lock" true 2>/dev/null && break
+                elif ! pgrep -u "$uid" -x sigv-daemon >/dev/null 2>&1; then
+                    break
+                fi
                 sleep 0.1
             done
+            if pgrep -u "$uid" -x sigv-daemon >/dev/null 2>&1; then
+                pkill -u "$uid" -TERM -x sigv-daemon 2>/dev/null || true
+            fi
             log "shut down sigv-daemon"
         fi
-    elif [[ "$DRY_RUN" -eq 0 ]] && pgrep -u "$(id -u)" -x sigv-daemon >/dev/null 2>&1; then
-        pkill -u "$(id -u)" -TERM -x sigv-daemon 2>/dev/null || true
+    elif [[ "$DRY_RUN" -eq 0 ]] && pgrep -u "$uid" -x sigv-daemon >/dev/null 2>&1; then
+        pkill -u "$uid" -TERM -x sigv-daemon 2>/dev/null || true
         log "sent SIGTERM to sigv-daemon"
     fi
     if [[ "$DRY_RUN" -eq 0 ]]; then
-        pkill -u "$(id -u)" -f "$PREFIX/bin/sigv-idle" 2>/dev/null || true
-        pkill -u "$(id -u)" -f "swayidle.*sigv-idle" 2>/dev/null || true
+        pkill -u "$uid" -f "$PREFIX/bin/sigv-idle" 2>/dev/null || true
+        pkill -u "$uid" -f "swayidle.*sigv-idle" 2>/dev/null || true
     fi
 }
 

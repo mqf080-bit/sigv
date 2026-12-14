@@ -32,19 +32,43 @@ source "$ENV_FILE"
 SIGV_DAEMON_BIN="$REPO_ROOT/target/$BUILD_PROFILE/sigv-daemon"
 SIGV_BIN="$REPO_ROOT/target/$BUILD_PROFILE/sigv"
 
+LOCK_FILE="$SIGV_RUNTIME_DIR/daemon.lock"
 if [[ -x "${SIGV_BIN:-}" && -S "${SIGV_RUNTIME_DIR}/cli.sock" ]]; then
     "$SIGV_BIN" --runtime-dir "$SIGV_RUNTIME_DIR" shutdown >/dev/null 2>&1 || true
-    sleep 0.15
 fi
 
+waited=0
+while (( waited < 25 )); do
+    if command -v flock >/dev/null 2>&1 && [[ -f "$LOCK_FILE" ]]; then
+        flock -n "$LOCK_FILE" true 2>/dev/null && break
+    elif [[ -f "$SIGV_DEV_ROOT/daemon.pid" ]]; then
+        OLD_PID="$(cat "$SIGV_DEV_ROOT/daemon.pid" 2>/dev/null || true)"
+        [[ -z "$OLD_PID" ]] || ! kill -0 "$OLD_PID" 2>/dev/null && break
+    else
+        break
+    fi
+    sleep 0.1
+    waited=$((waited + 1))
+done
+
 if [[ -f "$SIGV_DEV_ROOT/daemon.pid" ]]; then
-    OLD_PID="$(cat "$SIGV_DEV_ROOT/daemon.pid")"
-    if kill -0 "$OLD_PID" 2>/dev/null; then
-        kill "$OLD_PID" 2>/dev/null || true
-        sleep 0.1
+    OLD_PID="$(cat "$SIGV_DEV_ROOT/daemon.pid" 2>/dev/null || true)"
+    if [[ -n "$OLD_PID" ]] && kill -0 "$OLD_PID" 2>/dev/null; then
+        kill -TERM "$OLD_PID" 2>/dev/null || true
+        waited=0
+        while (( waited < 20 )); do
+            if command -v flock >/dev/null 2>&1 && [[ -f "$LOCK_FILE" ]]; then
+                flock -n "$LOCK_FILE" true 2>/dev/null && break
+            elif ! kill -0 "$OLD_PID" 2>/dev/null; then
+                break
+            fi
+            sleep 0.1
+            waited=$((waited + 1))
+        done
     fi
 fi
 
+rm -f -- "$SIGV_RUNTIME_DIR/cli.sock"
 "$SIGV_DAEMON_BIN" --runtime-dir "$SIGV_RUNTIME_DIR" --config-dir "$XDG_CONFIG_HOME/sigv" \
     >"$SIGV_DEV_ROOT/logs/daemon.log" 2>&1 &
 NEW_PID=$!
