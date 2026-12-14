@@ -3,7 +3,9 @@
 All notable changes to SIGV are documented here. This project follows
 [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [0.1.5] - 2026-12-14
+
+Security hardening follow-up to v0.1.4.
 
 ### Security
 
@@ -15,6 +17,11 @@ All notable changes to SIGV are documented here. This project follows
   authenticate at the helper boundary.
 - The Wi-Fi fallback `passwd-file` now requires a private `XDG_RUNTIME_DIR` and never falls
   back to `/tmp`.
+
+### Verified
+
+- Native `Agent1` pairing with a scoped (non-default) agent on BlueZ 5.88: HP 350/355 Series
+  Keyboard ended `Paired: yes · Trusted: yes · Connected: yes`.
 
 ## [0.1.4] - 2026-12-13
 
