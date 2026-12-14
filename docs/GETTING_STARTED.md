@@ -4,7 +4,7 @@ SIGV is a Wayland desktop shell for **Niri 26.04** on **Arch Linux**. This guide
 the first install, the default shortcuts, where configuration lives, and the first
 things to check when something does not work.
 
-The current formal release is **v0.1.7**.
+The current formal release is **v0.1.8**.
 
 ## 1. Requirements
 
@@ -22,12 +22,12 @@ helpers, and session assets. **No Rust toolchain is required on the target.**
 Download the release bundle and run the installer as your desktop user, not root:
 
 ```bash
-curl -fLO https://github.com/mqf080-bit/sigv/releases/latest/download/sigv-0.1.7-x86_64.tar.gz
+curl -fLO https://github.com/mqf080-bit/sigv/releases/latest/download/sigv-0.1.8-x86_64.tar.gz
 curl -fLO https://github.com/mqf080-bit/sigv/releases/latest/download/sha256sums.txt
 sha256sum -c sha256sums.txt
 
-tar -xzf sigv-0.1.7-x86_64.tar.gz
-cd sigv-0.1.7-x86_64
+tar -xzf sigv-0.1.8-x86_64.tar.gz
+cd sigv-0.1.8-x86_64
 
 ./install.sh --with-session --yes
 ```
@@ -56,7 +56,7 @@ Choose **Niri** in SDDM. SIGV starts automatically from the Niri config:
 - `sigv-idle` — dim and auto-lock policy (hot-reloads automatically when `~/.config/sigv/power.toml` changes).
 - Polkit authentication agent.
 - Clipboard history watcher.
-- `fcitx5` — input method framework. The v0.1.7 installer installs the Rime engine
+- `fcitx5` — input method framework. The v0.1.8 installer installs the Rime engine
   and starts Fcitx5; on v0.1.0 follow [INPUT_METHOD.md](INPUT_METHOD.md) manually.
   Once the `spawn-at-startup` line is in the Niri config, the input method survives
   reboots and does not depend on `.bashrc`/`.profile`.
@@ -160,7 +160,11 @@ and `Files`; typing the visible prefix (`>`, `=`, `~`) switches modes directly.
   Files mode.
   - `/path/to/dir/...term` or `~/path/to/dir/...term` searches recursively under that
     directory for `term`.
-  - A complete existing absolute or `~/` path opens directly.
+  - Typing an explicit absolute or `~/` path without `/...` (such as `/mnt/` or
+    `/mnt/dat`) lists and filters the immediate children of that directory one level
+    deep with inline ghost-text completion; press `→` (at the end of input) or
+    `Ctrl+Enter` to accept the selected completion (drilling into directories or
+    completing file paths), or `Enter` to open the selected file/folder directly.
   - `Ctrl+H` toggles dot-directories; a query starting with `.` enables them for that
     query. Hidden and build-cache directories (`.git`, `.cache`, `target`,
     `node_modules`, ...) stay skipped unless used as an explicit path root.

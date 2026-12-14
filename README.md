@@ -13,12 +13,12 @@ Download the latest release bundle from
 [GitHub Releases](https://github.com/mqf080-bit/sigv/releases/latest):
 
 ```bash
-curl -fLO https://github.com/mqf080-bit/sigv/releases/latest/download/sigv-0.1.7-x86_64.tar.gz
+curl -fLO https://github.com/mqf080-bit/sigv/releases/latest/download/sigv-0.1.8-x86_64.tar.gz
 curl -fLO https://github.com/mqf080-bit/sigv/releases/latest/download/sha256sums.txt
 sha256sum -c sha256sums.txt
 
-tar -xzf sigv-0.1.7-x86_64.tar.gz
-cd sigv-0.1.7-x86_64
+tar -xzf sigv-0.1.8-x86_64.tar.gz
+cd sigv-0.1.8-x86_64
 
 ./install.sh --with-session --yes   # fresh Arch/Niri session
 # ./install.sh --with-session --with-nirimod --yes  # optional NiriMod 0.5.0
@@ -34,7 +34,7 @@ sigv update --check
 Uninstall from an extracted release bundle:
 
 ```bash
-cd sigv-0.1.7-x86_64
+cd sigv-0.1.8-x86_64
 ./uninstall.sh
 ```
 
@@ -52,13 +52,16 @@ See [`CHANGELOG.md`](CHANGELOG.md) for the release notes.
 - [installer documentation](https://github.com/mqf080-bit/sigv/blob/main/contrib/install/README.md) — installer, update,
   uninstall, VM bootstrap, and NiriMod.
 
-## Current Release: `v0.1.7`
+## Current Release: `v0.1.8`
 
-`v0.1.7` adds recursive on-demand Files search and a richer fuzzy-searchable Commands
-palette to the launcher, plus first-class self-updates (`sigv update` /
-`update.sh --latest`). File indexing is session-scoped and memory-only: nothing scans
-while the launcher is idle. It keeps the security hardening and native D-Bus, BlueZ,
-suspend/lid, `sigv-idle`, battery ETA, and notification work from v0.1.4–v0.1.6.
+`v0.1.8` hardens the v0.1.7 self-update and launcher release with non-recursive 1-level
+explicit-path browsing and Fish-style inline ghost completion (`→` / `Ctrl+Enter`), BFS
+recursive indexing, noise-free boundary-aware fuzzy ranking, and cancellable off-UI-thread
+matching over large (`> 10k`) file trees, alongside systemd-safe self-update restarts,
+sudo-free `sigv update`, and `SIGV_ISOLATED=1` safety guards. File indexing remains
+session-scoped and memory-only: nothing scans while the launcher is idle. It keeps the
+security hardening and native D-Bus, BlueZ, suspend/lid, `sigv-idle`, battery ETA, and
+notification work from v0.1.4–v0.1.7.
 Earlier releases are recorded in [`CHANGELOG.md`](CHANGELOG.md). The `design-v1.0`
 visual, motion, and surface baseline remains
 locked:

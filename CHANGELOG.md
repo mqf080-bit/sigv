@@ -3,6 +3,57 @@
 All notable changes to SIGV are documented here. This project follows
 [Semantic Versioning](https://semver.org/).
 
+## [0.1.8] - 2026-12-14
+
+### Added
+
+- **Non-recursive 1-level directory browsing & Fish-style inline autocomplete in Launcher Files**:
+  typing an explicit path without `/...` (such as `/mnt/`, `/mnt/dat`, or `~/.con`) lists and
+  filters immediate children one level deep instead of showing `PATH NOT FOUND`. Prefix matches
+  preview the remaining suffix in muted ghost text after the caret; pressing `→` (at the end of
+  input) or `Ctrl+Enter` accepts the selected completion (drilling into directories with a
+  trailing `/` or completing full file paths while correcting letter casing). `Tab` remains
+  strictly mode-switching.
+- **`Toggle Last Workspace` command** (`FocusWorkspacePrevious`) in the Commands palette,
+  alongside `sigv --version` support in `sigv-cli`.
+
+### Changed
+
+- **Cleaner, non-blocking recursive Files search**:
+  - Switched directory traversal from DFS to BFS so shallow paths across large multi-project
+    volumes are always indexed before deep trees can reach the 250,000-entry cap, and added
+    Unity generated cache subpaths (`Library/{ScriptAssemblies,PackageCache,Artifacts,Bee,ShaderCache}`)
+    to the skip list.
+  - Tightened fuzzy matching to require word/camelCase boundaries or tight boundary-anchored
+    abbreviations (<= 2 skipped chars), eliminating scattered mid-word noise across large code
+    and engine trees.
+  - Offloaded matching over large (`> 10,000` entries) `Arc<FileIndex>` trees onto a
+    cancellable, zero-allocation background worker so typing stays `< 0.1ms` on the Wayland UI
+    thread without flickering, and made UI file-entry construction strictly symlink-safe
+    (zero-syscall on ranked hits, `lstat` on direct/top-level entries).
+  - Scoped dot-file queries (e.g. `~/project/.../.env`) auto-enable hidden scanning, and
+    backspacing `.` reuses the already-built hidden superset index without re-scanning.
+
+### Fixed
+
+- **Self-update & installer hardening (`install.sh` / `update.sh` / `refresh-shell.sh`)**:
+  - `write_manifest` now runs before `restart_if_requested`; restarts detect active
+    `sigv-daemon.service` systemd user units, reload `sigv-idle`, guard missing
+    `WAYLAND_DISPLAY` and `~/.cache`, and Launcher-spawned update terminals detach into a
+    transient `systemd-run --user --scope` unit when running under `INVOCATION_ID`.
+  - Deferred `sudo` check into `run_root()` so `sigv update` / `--check` / `--no-deps` truly
+    work without `sudo`; `--dry-run` no longer downloads/extracts release tarballs; added
+    `curl` connect/max timeouts, query-string stripping on release URLs, `sigv --version`
+    fallback when manifest is absent, and `--check --force` conflict rejection.
+  - `dev/refresh-shell.sh` now installs `share/sigv/scripts/{install,update}.sh`, waits on
+    `daemon.lock` via `flock`, and polls `sigv ping` instead of breaking on stale `cli.sock`.
+- **Files & Commands fixes**: fixed `.local/share/Trash` lowercase skip mismatch; treated
+  `~/dir/.../` as `RootOnly`; kept bare `~` and `>`/`=` filenames intact on the explicit Files
+  tab; fixed `Focus Previous Workspace` (`Mod+Page_Up`) to send `FocusWorkspaceUp`, corrected
+  `Cycle Desktop Widget Style` keycap (`Mod+Shift+W`), surfaced Niri IPC errors via toast,
+  forwarded `--runtime-dir`/`--config-dir`, respected `$TERMINAL`, and blocked host
+  self-updates inside `SIGV_ISOLATED=1`.
+
 ## [0.1.7] - 2026-12-14
 
 ### Added
