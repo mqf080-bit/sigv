@@ -18,6 +18,7 @@ REPO_SLUG="${SIGV_REPO_SLUG:-mqf080-bit/sigv}"
 NIRIMOD_REPO="${SIGV_NIRIMOD_REPO:-https://github.com/srinivasr/nirimod}"
 # NiriMod 0.5.0 (2026-12-08). Keep the installer pinned; upstream main can move.
 NIRIMOD_COMMIT="${SIGV_NIRIMOD_COMMIT:-cacb543eabeb09f5a43a48cc764001294e3903b6}"
+PREFIX_EXPLICIT="${PREFIX:+1}"
 PREFIX="${PREFIX:-$HOME/.local}"
 WITH_SESSION=0
 WITH_NIRIMOD=0
@@ -31,6 +32,13 @@ SYNC_BINDS=0
 BUNDLE_DIR=""
 RELEASE_URL=""
 EXPECTED_SHA256=""
+LATEST=0
+CHECK_ONLY=0
+FORCE=0
+LATEST_VERSION=""
+LATEST_TARBALL_URL=""
+LATEST_SUMS_URL=""
+UP_TO_DATE=0
 
 usage() {
     cat <<'EOF'
@@ -47,6 +55,12 @@ Options:
   --sha256 HEX         Expected tarball SHA-256.
   --prefix PATH        User prefix (default: ~/.local).
   --update             Update SIGV files; keep existing configuration.
+  --latest             Always resolve the latest GitHub release, even when a local
+                       bundle is present next to this script.
+  --check              Compare the installed version with the latest GitHub release
+                       and exit without installing anything (implies --latest).
+  --force              Install even when the installed version already matches or is
+                       newer than the latest release.
   --fresh-session-config
                        Back up and replace an existing Niri config with the SIGV default.
   --sync-binds         Replace only the existing Niri `binds {}` block with the full
@@ -73,9 +87,12 @@ while [[ $# -gt 0 ]]; do
         --release-url=*) RELEASE_URL="${1#--release-url=}" ;;
         --sha256) EXPECTED_SHA256="${2:?--sha256 needs a digest}"; shift ;;
         --sha256=*) EXPECTED_SHA256="${1#--sha256=}" ;;
-        --prefix) PREFIX="${2:?--prefix needs a path}"; shift ;;
-        --prefix=*) PREFIX="${1#--prefix=}" ;;
+        --prefix) PREFIX="${2:?--prefix needs a path}"; PREFIX_EXPLICIT=1; shift ;;
+        --prefix=*) PREFIX="${1#--prefix=}"; PREFIX_EXPLICIT=1 ;;
         --update) IS_UPDATE=1 ;;
+        --latest) LATEST=1 ;;
+        --check) CHECK_ONLY=1; LATEST=1 ;;
+        --force) FORCE=1 ;;
         --fresh-session-config) FRESH_SESSION=1 ;;
         --sync-binds) SYNC_BINDS=1 ;;
         --restart) RESTART=1 ;;
@@ -87,8 +104,6 @@ while [[ $# -gt 0 ]]; do
     shift
 done
 
-PREFIX="${PREFIX/#\~/$HOME}"
-[[ "$PREFIX" = /* ]] || die "--prefix must be absolute after expansion: $PREFIX"
 [[ "$EUID" -ne 0 ]] || die "run as the target desktop user, not root (root-owned config files break the session)"
 
 CONFIG_HOME="${XDG_CONFIG_HOME:-$HOME/.config}"
@@ -98,6 +113,13 @@ BACKUP_ROOT="$STATE_DIR/backups"
 MANIFEST="$STATE_DIR/install-manifest.tsv"
 STAMP="$(date +%Y%m%d-%H%M%S)"
 BACKUP_DIR="$BACKUP_ROOT/$STAMP"
+if [[ "$IS_UPDATE" -eq 1 && "$PREFIX_EXPLICIT" -eq 0 && -f "$MANIFEST" ]]; then
+    # Preserve a custom --prefix from the original install during in-place updates.
+    manifest_prefix="$(awk -F '\t' '$1 == "prefix" {print $2; exit}' "$MANIFEST" 2>/dev/null || true)"
+    [[ -z "$manifest_prefix" ]] || PREFIX="$manifest_prefix"
+fi
+PREFIX="${PREFIX/#\~/$HOME}"
+[[ "$PREFIX" = /* ]] || die "--prefix must be absolute after expansion: $PREFIX"
 TMP_DIR="$(mktemp -d /tmp/sigv-install.XXXXXX)"
 MANIFEST_RECORDS="$TMP_DIR/manifest.records"
 PACMAN_BEFORE="$TMP_DIR/pacman.before"
@@ -204,6 +226,80 @@ ensure_fcitx_startup() {
     log "added Fcitx5 startup to existing Niri config: $file"
 }
 
+installed_version() {
+    if [[ -f "$MANIFEST" ]]; then
+        awk -F '\t' '$1 == "version" {print $2; exit}' "$MANIFEST" 2>/dev/null || true
+    fi
+}
+
+version_from_asset_url() {
+    local name="${1##*/}"
+    printf '%s' "$name" | sed -n 's/^sigv-\(.*\)-x86_64\.tar\.gz$/\1/p'
+}
+
+version_compare() {
+    # Print -1, 0, or 1 when $1 is older than, equal to, or newer than $2.
+    local a="${1#v}" b="${2#v}" first
+    if [[ "$a" == "$b" ]]; then
+        printf '0'
+        return 0
+    fi
+    first="$(printf '%s\n%s\n' "$a" "$b" | sort -V | sed -n '1p')"
+    if [[ "$first" == "$a" ]]; then
+        printf '%s' '-1'
+    else
+        printf '%s' '1'
+    fi
+}
+
+resolve_latest_release() {
+    need_cmd curl
+    local api json url sums_url tag
+    api="https://api.github.com/repos/$REPO_SLUG/releases/latest"
+    log "resolving latest GitHub release for $REPO_SLUG"
+    json="$(curl -fsSL "$api")" || die "cannot query GitHub releases"
+    url="$(printf '%s' "$json" | grep -oE '"browser_download_url"[[:space:]]*:[[:space:]]*"[^"]+"' \
+        | grep -oE 'https://[^"]+' | grep -E 'x86_64\.tar\.gz$' | head -1 || true)"
+    sums_url="$(printf '%s' "$json" | grep -oE '"browser_download_url"[[:space:]]*:[[:space:]]*"[^"]+"' \
+        | grep -oE 'https://[^"]+' | grep -E 'sha256sums\.txt$' | head -1 || true)"
+    [[ -n "$url" ]] || die "no x86_64 release tarball found; pass --release-url"
+    if [[ -z "$sums_url" && "$url" == https://* ]]; then
+        sums_url="${url%/*}/sha256sums.txt"
+    fi
+    tag="$(printf '%s' "$json" | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -1)"
+    LATEST_VERSION="$(version_from_asset_url "$url")"
+    if [[ -z "$LATEST_VERSION" ]]; then
+        LATEST_VERSION="${tag#v}"
+    fi
+    LATEST_TARBALL_URL="$url"
+    LATEST_SUMS_URL="$sums_url"
+}
+
+check_latest_release() {
+    resolve_latest_release
+    local installed latest cmp
+    installed="$(installed_version)"
+    latest="$LATEST_VERSION"
+    log "installed: ${installed:-not installed}"
+    log "latest:    ${latest:-unknown}"
+    if [[ -z "$installed" || "$installed" == "unknown" ]]; then
+        warn "no installed SIGV version found in $MANIFEST"
+        return 0
+    fi
+    if [[ -z "$latest" ]]; then
+        warn "could not determine the latest release version from $LATEST_TARBALL_URL"
+        return 0
+    fi
+    cmp="$(version_compare "$installed" "$latest")"
+    if [[ "$cmp" == "0" ]]; then
+        log "SIGV $installed is up to date"
+    elif [[ "$cmp" == "1" ]]; then
+        log "installed SIGV $installed is newer than latest release $latest"
+    else
+        log "update available: $installed -> $latest"
+    fi
+}
+
 download_release() {
     need_cmd curl
     need_cmd tar
@@ -211,13 +307,28 @@ download_release() {
     local url="$RELEASE_URL"
     local sums_url=""
     if [[ -z "$url" ]]; then
-        log "resolving latest GitHub release for $REPO_SLUG"
-        local api json
-        api="https://api.github.com/repos/$REPO_SLUG/releases/latest"
-        json="$(curl -fsSL "$api")" || die "cannot query GitHub releases"
-        url="$(printf '%s' "$json" | grep -oE 'https://[^" ]+x86_64\.tar\.gz' | head -1 || true)"
-        sums_url="$(printf '%s' "$json" | grep -oE 'https://[^" ]+sha256sums\.txt' | head -1 || true)"
-        [[ -n "$url" ]] || die "no x86_64 release tarball found; pass --release-url"
+        resolve_latest_release
+        url="$LATEST_TARBALL_URL"
+        sums_url="$LATEST_SUMS_URL"
+        if [[ "$IS_UPDATE" -eq 1 && "$FORCE" -eq 0 ]]; then
+            local installed cmp
+            installed="$(installed_version)"
+            if [[ -n "$installed" && "$installed" != "unknown" && -n "$LATEST_VERSION" ]]; then
+                cmp="$(version_compare "$installed" "$LATEST_VERSION")"
+                if [[ "$cmp" == "0" ]]; then
+                    log "SIGV $installed is already the latest release ($LATEST_VERSION); nothing to do"
+                    UP_TO_DATE=1
+                    return 0
+                elif [[ "$cmp" == "1" ]]; then
+                    log "installed SIGV $installed is newer than latest release $LATEST_VERSION; skipping (use --force to install anyway)"
+                    UP_TO_DATE=1
+                    return 0
+                fi
+            fi
+        fi
+    else
+        LATEST_VERSION="$(version_from_asset_url "$url")"
+        LATEST_TARBALL_URL="$url"
     fi
     if [[ -z "$sums_url" && "$url" == https://* ]]; then
         sums_url="${url%/*}/sha256sums.txt"
@@ -266,6 +377,11 @@ resolve_bundle() {
             die "--bundle must be a directory or .tar.gz"
         fi
         [[ -x "$BUNDLE_DIR/bin/sigv-daemon" ]] || die "bundle missing bin/sigv-daemon"
+        return
+    fi
+
+    if [[ "$LATEST" -eq 1 ]]; then
+        download_release
         return
     fi
 
@@ -432,6 +548,22 @@ install_payload() {
     record_dir "$data_dir/helpers"
     record_dir "$data_dir/contrib"
     record_dir "$data_dir/docs"
+
+    if [[ -f "$src/install.sh" && -f "$src/update.sh" ]]; then
+        mkdir -p "$data_dir/scripts"
+        local script
+        for script in install.sh update.sh; do
+            # Atomic rename: an installed install.sh may currently be executing
+            # (sigv update -> update.sh -> install.sh). Replacing it in place could
+            # truncate the script the running shell is still reading.
+            install -m755 "$src/$script" "$data_dir/scripts/.$script.new.$$"
+            mv -f -- "$data_dir/scripts/.$script.new.$$" "$data_dir/scripts/$script"
+            record_file "$data_dir/scripts/$script"
+        done
+        record_dir "$data_dir/scripts"
+    else
+        warn "release bundle missing install.sh/update.sh; installed sigv update will not be available"
+    fi
 }
 
 install_nirimod() {
@@ -922,11 +1054,28 @@ write_manifest() {
 }
 
 main() {
+    if [[ "$CHECK_ONLY" -eq 1 && ( -n "$BUNDLE_DIR" || -n "$RELEASE_URL" ) ]]; then
+        die "--check compares with the latest GitHub release and cannot be combined with --bundle/--release-url"
+    fi
+    if [[ "$LATEST" -eq 1 && -n "$BUNDLE_DIR" ]]; then
+        die "--latest cannot be combined with --bundle"
+    fi
+    if [[ "$LATEST" -eq 1 && -n "$RELEASE_URL" ]]; then
+        die "--latest cannot be combined with --release-url"
+    fi
+    if [[ "$CHECK_ONLY" -eq 1 ]]; then
+        check_latest_release
+        return 0
+    fi
+
     if [[ "$IS_UPDATE" -eq 0 && -f "$MANIFEST" ]]; then
         log "existing install manifest found; use --update to replace binaries without treating this as a fresh install"
     fi
 
     resolve_bundle
+    if [[ "$UP_TO_DATE" -eq 1 ]]; then
+        return 0
+    fi
 
     if [[ "$DRY_RUN" -eq 1 ]]; then
         log "bundle: $BUNDLE_DIR"

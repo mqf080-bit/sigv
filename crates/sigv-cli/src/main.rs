@@ -3,6 +3,7 @@
 
 mod doctor;
 mod tools;
+mod update;
 
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
@@ -127,6 +128,18 @@ enum Command {
         /// Override config directory (defaults to $XDG_CONFIG_HOME/sigv).
         #[arg(long)]
         config_dir: Option<PathBuf>,
+    },
+    /// Check for and install the latest SIGV release from GitHub.
+    Update {
+        /// Only report the installed and latest versions; install nothing.
+        #[arg(long)]
+        check: bool,
+        /// Reinstall even when the installed version already matches latest.
+        #[arg(long)]
+        force: bool,
+        /// Install files without restarting the running sigv-daemon.
+        #[arg(long)]
+        no_restart: bool,
     },
     /// Run SIGV-skinned Wayland desktop utilities (clipboard, emoji, color, screenshot).
     Tool {
@@ -262,6 +275,17 @@ fn main() {
         Command::Doctor { fix, config_dir } => {
             std::process::exit(doctor::run(*fix, config_dir.clone()));
         }
+        Command::Update {
+            check,
+            force,
+            no_restart,
+        } => match update::run(*check, *force, *no_restart) {
+            Ok(code) => std::process::exit(code),
+            Err(err) => {
+                eprintln!("error: {err}");
+                std::process::exit(1);
+            }
+        },
         Command::Chroma {
             image,
             scheme,
@@ -539,6 +563,7 @@ fn main() {
         | Command::MotionExport { .. }
         | Command::ConfigDiff { .. }
         | Command::Doctor { .. }
+        | Command::Update { .. }
         | Command::Tool { .. } => {
             unreachable!()
         }

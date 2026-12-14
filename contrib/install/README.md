@@ -64,6 +64,11 @@ Useful options:
 --release-url URL  explicit release tarball
 --sha256 HEX       verify a pinned tarball
 --prefix PATH      default ~/.local
+--update           update payload and manifest; keep existing configuration
+--latest           force the latest GitHub release even beside a local bundle
+--check            compare the installed and latest versions; install nothing
+--force            reinstall when the installed version already matches latest
+--restart          restart sigv-daemon after installing (starts it if stopped)
 --with-nirimod     install NiriMod 0.5.0 user-local (GTK4/uv, pinned upstream
                    commit) + SIGV staging wrapper/desktop entry
 --fresh-session-config
@@ -127,15 +132,41 @@ style and the generated Breeze Dark `kdeglobals`.
 
 ## Update
 
+The installed CLI updates from GitHub Releases and restarts the daemon by default:
+
+```bash
+sigv update
+sigv update --check       # report installed vs latest, install nothing
+sigv update --force       # reinstall the current latest
+sigv update --no-restart  # install files, leave the daemon alone
+```
+
+`sigv update` downloads the latest asset, verifies `sha256sums.txt`, installs into
+the prefix from the install manifest, and keeps `~/.config/sigv` and
+`~/.config/niri/config.kdl`. It does not install packages or require sudo.
+
+The installer also copies its scripts to a fixed location, so the same updater can
+be invoked directly:
+
+```bash
+~/.local/share/sigv/scripts/update.sh --latest --restart
+~/.local/share/sigv/scripts/update.sh --check
+```
+
+From an extracted release bundle, the offline flow is unchanged:
+
 ```bash
 cd sigv-<new-version>-x86_64
 ./update.sh --restart
+./update.sh --latest --restart
 ```
 
 `update.sh` replaces the SIGV payload and manifest. It does not install packages
 or rewrite session configuration unless you add `--with-session` or
-`--with-nirimod`. The uninstall manifest always describes the currently installed
-payload.
+`--with-nirimod`. Without `--latest` it prefers the bundle next to the script; with
+`--latest` it resolves GitHub Releases. Both paths verify checksums, preserve the
+installed prefix, and skip a same-version reinstall unless `--force` is passed. The
+uninstall manifest always describes the currently installed payload.
 
 ## Uninstall
 

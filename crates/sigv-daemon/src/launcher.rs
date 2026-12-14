@@ -18,7 +18,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use sigv_chroma::PolarityTokens;
 use sigv_config::{Material, SigvConfig};
@@ -40,6 +40,11 @@ use sigv_render::wayland::{
 };
 use sigv_render::{PhysicalRect, SurfaceId, snap_hairline_px};
 
+use crate::files::{
+    FileCandidate, FileIndex, FileScanHandle, FilesQuery, MAX_FILE_SEARCH_RESULTS, ScanOutcome,
+    ScanPoll, fuzzy_text_score, parse_query, search_index, spawn_scan,
+};
+
 /// Canonical launcher label shared by the pin, running-window rows, and commands.
 const SIGV_SETTINGS_NAME: &str = "sigv-settings";
 
@@ -52,6 +57,7 @@ const WIRE_PAD: u32 = 6;
 const PIVOT_GLIDE_MS: f32 = 160.0;
 const CALC_DEMO_EXPR: &str = "1920 / 16 * 9";
 const LAUNCHER_ICON_LOGICAL_PX: f32 = 22.0;
+const FILE_SEARCH_DEBOUNCE_MS: u64 = 180;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LauncherMode {
@@ -96,7 +102,7 @@ impl LauncherMode {
             Self::Apps => "Search applications, workspaces...",
             Self::Commands => "Run Niri IPC or SIGV command...",
             Self::Calculator => "e.g. 1920 / 16 * 9",
-            Self::Files => "Jump to config or project path...",
+            Self::Files => "Search Home files... (/path/...term)",
         }
     }
 
@@ -125,9 +131,11 @@ pub struct DesktopApp {
 #[derive(Debug, Clone)]
 pub enum LauncherAction {
     SpawnDesktop(String),
+    OpenPath(PathBuf),
     FocusWindow(u64),
     NiriRawAction(serde_json::Value),
     ToggleDashboard,
+    ToggleSurface(String),
     ToggleBarForm,
     CycleWidgetStyle,
     LockSession,
@@ -136,6 +144,8 @@ pub enum LauncherAction {
     SetBarEdge(String),
     ReloadConfig,
     CopyClipboard(String),
+    RunSigv(Vec<String>),
+    RunSigvTerminal(Vec<String>),
     UpdatePinnedApps(Vec<String>),
     None,
 }
@@ -174,6 +184,26 @@ enum LauncherPhase {
     Exiting,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+enum FilesSearchPhase {
+    #[default]
+    Idle,
+    Pending,
+    Scanning,
+    MissingRoot(PathBuf),
+    Failed {
+        root: PathBuf,
+        include_hidden: bool,
+        message: String,
+    },
+}
+
+struct PendingFileScan {
+    deadline: Instant,
+    root: PathBuf,
+    include_hidden: bool,
+}
+
 pub struct LauncherController {
     phase: LauncherPhase,
     phase_started: Instant,
@@ -189,6 +219,14 @@ pub struct LauncherController {
     apps_loaded: bool,
     refresh_apps_on_open: bool,
     apps: Vec<DesktopApp>,
+    files_hidden: bool,
+    files_index: Option<FileIndex>,
+    files_scan: Option<FileScanHandle>,
+    files_pending: Option<PendingFileScan>,
+    files_phase: FilesSearchPhase,
+    files_last_query: String,
+    files_total_matches: usize,
+    files_wake: Option<Arc<dyn Fn() + Send + Sync>>,
     icon_cache: DesktopIconCache,
     configured_pins: Option<Vec<String>>,
     pin_edit_mode: bool,
@@ -219,6 +257,14 @@ impl Default for LauncherController {
             apps_loaded: false,
             refresh_apps_on_open: true,
             apps: Vec::new(),
+            files_hidden: false,
+            files_index: None,
+            files_scan: None,
+            files_pending: None,
+            files_phase: FilesSearchPhase::Idle,
+            files_last_query: String::new(),
+            files_total_matches: 0,
+            files_wake: None,
             icon_cache: DesktopIconCache::new(),
             configured_pins: None,
             pin_edit_mode: false,
@@ -298,6 +344,9 @@ impl LauncherController {
             self.apps = scan_desktop_entries();
             self.apps_loaded = true;
         }
+        self.files_hidden = false;
+        self.reset_file_search();
+        self.files_last_query.clear();
         self.input.clear();
         self.mode = LauncherMode::Apps;
         self.pivot_from = 0.0;
@@ -322,6 +371,8 @@ impl LauncherController {
         if self.phase == LauncherPhase::Closed {
             return;
         }
+        self.reset_file_search();
+        self.files_last_query.clear();
         self.pivot_animating = false;
         self.phase = if motion.exit_ms == 0 {
             LauncherPhase::Closed
@@ -384,6 +435,197 @@ impl LauncherController {
         changed
     }
 
+    /// Attach the daemon's redraw callback used when an on-demand file scan finishes.
+    pub fn set_file_search_wake(&mut self, wake: Arc<dyn Fn() + Send + Sync>) {
+        self.files_wake = Some(wake);
+    }
+
+    /// Deadline for the Files debounce timer. No deadline exists while the launcher is
+    /// idle, and no filesystem walk runs until a query has settled for a short moment.
+    pub fn file_search_deadline_ms(&self, now: Instant) -> Option<u64> {
+        self.files_pending
+            .as_ref()
+            .map(|pending| pending.deadline.saturating_duration_since(now).as_millis() as u64)
+    }
+
+    fn reset_file_search(&mut self) {
+        // Dropping the handle flips its cancellation flag and stops the worker after
+        // its current directory entry. No thread, timer, or index survives Files mode.
+        self.files_scan = None;
+        self.files_index = None;
+        self.files_pending = None;
+        self.files_phase = FilesSearchPhase::Idle;
+        self.files_total_matches = 0;
+    }
+
+    fn cancel_file_scan(&mut self) {
+        self.files_scan = None;
+        self.files_pending = None;
+    }
+
+    fn files_search_busy(&self) -> bool {
+        matches!(
+            &self.files_phase,
+            FilesSearchPhase::Pending | FilesSearchPhase::Scanning
+        )
+    }
+
+    fn files_effective_hidden(&self, query: &str) -> bool {
+        // A leading dot is the explicit "include dot-directories" gesture; Ctrl+H
+        // toggles the same state for the current launcher session.
+        self.files_hidden || query.starts_with('.')
+    }
+
+    fn sync_file_search(&mut self) {
+        let query = self.effective_query().to_string();
+        if !self.is_open_or_entering() || self.effective_mode() != LauncherMode::Files {
+            if self.files_index.is_some()
+                || self.files_scan.is_some()
+                || self.files_pending.is_some()
+                || !matches!(&self.files_phase, FilesSearchPhase::Idle)
+            {
+                self.reset_file_search();
+            }
+            self.files_last_query.clear();
+            return;
+        }
+
+        let query_changed = query != self.files_last_query;
+        let now = Instant::now();
+        let deadline = now + Duration::from_millis(FILE_SEARCH_DEBOUNCE_MS);
+        let parsed = parse_query(&query, &home_dir());
+        match parsed {
+            FilesQuery::Recursive { root, term } => {
+                let include_hidden = self.files_effective_hidden(&query);
+                if let FilesSearchPhase::Failed {
+                    root: failed_root,
+                    include_hidden: failed_hidden,
+                    ..
+                } = &self.files_phase
+                    && *failed_root == root
+                    && *failed_hidden == include_hidden
+                {
+                    self.files_last_query = query;
+                    return;
+                }
+                if !term.is_empty()
+                    && self.files_index.as_ref().is_some_and(|index| {
+                        index.root == root && index.include_hidden == include_hidden
+                    })
+                {
+                    self.files_pending = None;
+                    // A completed index is enough; an unnecessary in-flight scan for the
+                    // same scope must not keep using CPU.
+                    self.files_scan = None;
+                    self.files_phase = FilesSearchPhase::Idle;
+                } else if self
+                    .files_scan
+                    .as_ref()
+                    .is_some_and(|scan| scan.root == root && scan.include_hidden == include_hidden)
+                {
+                    self.files_pending = None;
+                    self.files_phase = FilesSearchPhase::Scanning;
+                } else if let Some(pending) = self.files_pending.as_mut()
+                    && pending.root == root
+                    && pending.include_hidden == include_hidden
+                {
+                    if query_changed {
+                        pending.deadline = deadline;
+                    }
+                    self.files_phase = FilesSearchPhase::Pending;
+                } else {
+                    self.reset_file_search();
+                    self.files_pending = Some(PendingFileScan {
+                        deadline,
+                        root,
+                        include_hidden,
+                    });
+                    self.files_phase = FilesSearchPhase::Pending;
+                }
+            }
+            FilesQuery::MissingRoot { root } => {
+                self.cancel_file_scan();
+                self.files_phase = FilesSearchPhase::MissingRoot(root);
+            }
+            FilesQuery::Direct { .. } | FilesQuery::RootOnly { .. } | FilesQuery::Empty => {
+                if self.files_scan.is_some() || self.files_pending.is_some() {
+                    self.cancel_file_scan();
+                }
+                self.files_phase = FilesSearchPhase::Idle;
+            }
+        }
+        self.files_last_query = query;
+    }
+
+    /// Poll the active scan, start a debounced scan, and recompute entries when new
+    /// data arrives. Called on UI ticks/wakeups, never by a background timer.
+    pub fn tick_file_search(&mut self, comp: &CompositorSnapshot, now: Instant) -> bool {
+        if !self.is_open_or_entering() || self.effective_mode() != LauncherMode::Files {
+            if self.files_scan.is_some()
+                || self.files_index.is_some()
+                || self.files_pending.is_some()
+            {
+                self.reset_file_search();
+                return true;
+            }
+            return false;
+        }
+
+        let mut changed = false;
+        let finished = self.files_scan.as_ref().and_then(|scan| match scan.poll() {
+            ScanPoll::Pending => None,
+            ScanPoll::Done(outcome) => Some((outcome, scan.root.clone(), scan.include_hidden)),
+        });
+        if let Some((outcome, root, include_hidden)) = finished {
+            self.files_scan = None;
+            match outcome {
+                ScanOutcome::Ready(index) => {
+                    if index.root == root && index.include_hidden == include_hidden {
+                        self.files_index = Some(index);
+                        self.files_phase = FilesSearchPhase::Idle;
+                    }
+                }
+                ScanOutcome::Cancelled => {
+                    self.files_phase = FilesSearchPhase::Idle;
+                }
+                ScanOutcome::Failed(message) => {
+                    self.files_index = None;
+                    self.files_phase = FilesSearchPhase::Failed {
+                        root,
+                        include_hidden,
+                        message,
+                    };
+                }
+            }
+            self.refresh_entries(comp);
+            changed = true;
+        }
+
+        if let Some(pending) = self.files_pending.as_ref()
+            && now >= pending.deadline
+        {
+            let pending = self.files_pending.take().expect("pending file scan");
+            let root = pending.root;
+            let include_hidden = pending.include_hidden;
+            match spawn_scan(root.clone(), include_hidden, self.files_wake.clone()) {
+                Ok(handle) => {
+                    self.files_scan = Some(handle);
+                    self.files_phase = FilesSearchPhase::Scanning;
+                }
+                Err(message) => {
+                    self.files_phase = FilesSearchPhase::Failed {
+                        root,
+                        include_hidden,
+                        message,
+                    };
+                    self.refresh_entries(comp);
+                }
+            }
+            changed = true;
+        }
+        changed
+    }
+
     fn effective_mode(&self) -> LauncherMode {
         let q = self.input.text();
         if q.starts_with('>') {
@@ -399,12 +641,21 @@ impl LauncherController {
 
     fn effective_query(&self) -> &str {
         let q = self.input.text();
-        q.strip_prefix('>')
-            .or_else(|| q.strip_prefix('='))
-            .or_else(|| q.strip_prefix('~'))
-            .or_else(|| q.strip_prefix('/'))
-            .unwrap_or(q)
-            .trim()
+        let stripped = match self.effective_mode() {
+            LauncherMode::Apps => q.strip_prefix('/').unwrap_or(q),
+            LauncherMode::Commands => q.strip_prefix('>').unwrap_or(q),
+            LauncherMode::Calculator => q.strip_prefix('=').unwrap_or(q),
+            LauncherMode::Files => {
+                // Files must preserve `/...` and `~/...` path syntax. Only the bare
+                // `~` mode hint (not a trailing slash) is stripped.
+                if q.starts_with("~/") {
+                    q
+                } else {
+                    q.strip_prefix('~').unwrap_or(q)
+                }
+            }
+        };
+        stripped.trim()
     }
 
     fn pivot_position(&self, motion: MotionSpec, now: Instant) -> f32 {
@@ -633,6 +884,7 @@ impl LauncherController {
     }
 
     pub fn refresh_entries(&mut self, comp: &CompositorSnapshot) {
+        self.sync_file_search();
         let icon_px = self.icon_raster_px();
         self.cached_pins = build_pinned_launch(
             &self.apps,
@@ -645,7 +897,7 @@ impl LauncherController {
         self.sync_scroll_to_selection();
     }
 
-    fn compute_entries(&self, comp: &CompositorSnapshot) -> Vec<LauncherEntry> {
+    fn compute_entries(&mut self, comp: &CompositorSnapshot) -> Vec<LauncherEntry> {
         let mode = self.effective_mode();
         let query = self.effective_query().to_string();
 
@@ -769,72 +1021,73 @@ impl LauncherController {
                 if query.is_empty() {
                     return all;
                 }
-                let q_low = query.to_ascii_lowercase();
-                all.into_iter()
-                    .filter(|c| {
-                        c.title.to_ascii_lowercase().contains(&q_low)
-                            || c.subtitle.to_ascii_lowercase().contains(&q_low)
+                let q_low = query.to_lowercase();
+                let mut scored: Vec<(i64, usize)> = all
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(idx, command)| {
+                        score_command(command, &q_low).map(|score| (score, idx))
                     })
+                    .collect();
+                scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+                scored
+                    .into_iter()
+                    .map(|(_, idx)| all[idx].clone())
                     .collect()
             }
             LauncherMode::Calculator => Vec::new(),
             LauncherMode::Files => {
-                let mut entries = curated_config_files();
-                let home = std::env::var("HOME").unwrap_or_else(|_| "/home".into());
-                if let Ok(rd) = fs::read_dir(&home) {
-                    let mut paths: Vec<PathBuf> = rd
-                        .flatten()
-                        .map(|e| e.path())
-                        .filter(|p| {
-                            let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
-                            !name.starts_with('.')
-                        })
-                        .collect();
-                    paths.sort();
-                    for p in paths {
-                        let name = p
-                            .file_name()
-                            .and_then(|n| n.to_str())
-                            .unwrap_or("")
-                            .to_string();
-                        let is_dir = p.is_dir();
-                        let meta_tag = if is_dir {
-                            "DIR".into()
-                        } else {
-                            format_file_size(p.metadata().ok().map(|m| m.len()).unwrap_or(0))
-                        };
-                        let icon_candidates = if is_dir {
-                            vec!["folder".into(), "inode-directory".into()]
-                        } else {
-                            vec!["text-x-generic".into(), "application-x-generic".into()]
-                        };
-                        entries.push(LauncherEntry {
-                            badge: "~".into(),
-                            icon: None,
-                            icon_candidates,
-                            icon_resolved: false,
-                            pin_id: None,
-                            title: name,
-                            subtitle: p.display().to_string(),
-                            ws_tag: None,
-                            keycap: Some(meta_tag),
-                            action: LauncherAction::SpawnDesktop(format!(
-                                "xdg-open \"{}\"",
-                                p.display()
-                            )),
-                            ctrl_action: None,
-                        });
+                let home = home_dir();
+                let parsed = parse_query(&query, &home);
+                let include_hidden = self.files_effective_hidden(&query);
+                match parsed {
+                    FilesQuery::Empty => {
+                        let mut entries = curated_config_files();
+                        entries.extend(home_top_level_entries(&home, include_hidden));
+                        self.files_total_matches = entries.len();
+                        entries
+                    }
+                    FilesQuery::Direct { path } | FilesQuery::RootOnly { path } => {
+                        self.files_total_matches = 1;
+                        vec![file_entry_for_path(&path, None)]
+                    }
+                    FilesQuery::MissingRoot { .. } => {
+                        self.files_total_matches = 0;
+                        Vec::new()
+                    }
+                    FilesQuery::Recursive { root, term } => {
+                        let mut entries = Vec::new();
+                        if root == home && !term.is_empty() {
+                            for entry in curated_config_files() {
+                                if launcher_entry_matches(&entry, &term) {
+                                    entries.push(entry);
+                                }
+                            }
+                        }
+                        let mut indexed_total = 0usize;
+                        if let Some(index) = self.files_index.as_ref()
+                            && index.root == root
+                            && index.include_hidden == include_hidden
+                        {
+                            let hits = search_index(index, &term, MAX_FILE_SEARCH_RESULTS);
+                            indexed_total = hits.total_matches;
+                            for candidate_idx in hits.indices {
+                                let candidate = &index.entries[candidate_idx];
+                                if entries.iter().any(|entry| {
+                                    matches!(
+                                        &entry.action,
+                                        LauncherAction::OpenPath(path) if path == &candidate.path
+                                    )
+                                }) {
+                                    continue;
+                                }
+                                entries.push(file_candidate_entry(candidate));
+                            }
+                        }
+                        self.files_total_matches = indexed_total.max(entries.len());
+                        entries
                     }
                 }
-                let q_low = query.to_ascii_lowercase();
-                entries
-                    .into_iter()
-                    .filter(|e| {
-                        q_low.is_empty()
-                            || e.title.to_ascii_lowercase().contains(&q_low)
-                            || e.subtitle.to_ascii_lowercase().contains(&q_low)
-                    })
-                    .collect()
             }
         }
     }
@@ -1109,6 +1362,23 @@ impl LauncherController {
                 return (true, updated.map(LauncherAction::UpdatePinnedApps));
             }
             return (false, None);
+        }
+
+        if event.ctrl
+            && !event.alt
+            && !preedit_active
+            && self.effective_mode() == LauncherMode::Files
+            && (matches!(sym, 0x0068 | 0x0048)
+                || matches!(event.utf8.as_deref(), Some("h") | Some("H")))
+        {
+            self.files_hidden = !self.files_hidden;
+            self.reset_file_search();
+            self.selected = 0;
+            self.scroll_offset = 0;
+            self.wheel_accum = 0.0;
+            self.last_copied = None;
+            self.refresh_entries(comp);
+            return (true, None);
         }
 
         if event.ctrl && !preedit_active {
@@ -1455,6 +1725,29 @@ impl LauncherController {
 
         let hit_label = if active_mode == LauncherMode::Calculator {
             "PRECISION CALC".to_string()
+        } else if active_mode == LauncherMode::Files && self.files_search_busy() {
+            "SCANNING".to_string()
+        } else if active_mode == LauncherMode::Files
+            && matches!(&self.files_phase, FilesSearchPhase::MissingRoot(_))
+        {
+            "PATH NOT FOUND".to_string()
+        } else if active_mode == LauncherMode::Files
+            && matches!(&self.files_phase, FilesSearchPhase::Failed { .. })
+        {
+            "SEARCH FAILED".to_string()
+        } else if active_mode == LauncherMode::Files && self.files_total_matches > entries.len() {
+            format!("{}+ MATCHES", entries.len())
+        } else if active_mode == LauncherMode::Files
+            && self
+                .files_index
+                .as_ref()
+                .is_some_and(|index| index.truncated)
+        {
+            if entries.is_empty() {
+                "0 MATCHES".to_string()
+            } else {
+                format!("{}+ MATCHES", entries.len())
+            }
         } else if entries.len() == 1 {
             "1 MATCH".to_string()
         } else {
@@ -1505,14 +1798,16 @@ impl LauncherController {
             } else {
                 "CALC".to_string()
             }
+        } else if active_mode == LauncherMode::Files && self.files_effective_hidden(query) {
+            "FILES · HIDDEN".to_string()
         } else {
             active_mode.label().to_string()
         };
 
-        let footer_hint = if active_mode == LauncherMode::Apps {
-            "↑↓ SELECT · ↵ OPEN · CTRL+↵ JUMP · ALT+P PIN · TAB MODE · ESC"
-        } else {
-            "↑↓ SELECT · ↵ OPEN · CTRL+↵ COLUMN · TAB MODE · ESC"
+        let footer_hint = match active_mode {
+            LauncherMode::Apps => "↑↓ SELECT · ↵ OPEN · CTRL+↵ JUMP · ALT+P PIN · TAB MODE · ESC",
+            LauncherMode::Files => "↑↓ SELECT · ↵ OPEN · CTRL+H HIDDEN · TAB MODE · ESC",
+            _ => "↑↓ SELECT · ↵ OPEN · CTRL+↵ COLUMN · TAB MODE · ESC",
         };
         let footer = row()
             .full_w()
@@ -2014,6 +2309,24 @@ impl LauncherController {
         }
 
         if entries.is_empty() {
+            let empty_label = if active_mode == LauncherMode::Files {
+                match &self.files_phase {
+                    FilesSearchPhase::Pending | FilesSearchPhase::Scanning => {
+                        "SCANNING FILES...".to_string()
+                    }
+                    FilesSearchPhase::MissingRoot(root) => {
+                        format!("PATH NOT FOUND · {}", root.display())
+                    }
+                    FilesSearchPhase::Failed { message, .. } => {
+                        format!("SEARCH FAILED · {message}")
+                    }
+                    FilesSearchPhase::Idle => {
+                        format!("NO MATCHES FOR \"{}\"", query.to_uppercase())
+                    }
+                }
+            } else {
+                format!("NO MATCHES FOR \"{}\"", query.to_uppercase())
+            };
             return body.child(
                 row()
                     .full_w()
@@ -2021,7 +2334,7 @@ impl LauncherController {
                     .align_center()
                     .justify_center()
                     .child(text(
-                        format!("NO MATCHES FOR \"{}\"", query.to_uppercase()),
+                        truncate_chars(&empty_label, 84),
                         FontRole::Mono,
                         11.0,
                         v2.text_muted,
@@ -2222,10 +2535,10 @@ impl LauncherController {
                 );
             }
             if is_sel {
-                let action_cap = if matches!(&item.action, LauncherAction::SpawnDesktop(_)) {
-                    "↵ Open"
-                } else {
-                    "↵ Focus"
+                let action_cap = match &item.action {
+                    LauncherAction::FocusWindow(_) => "↵ Focus",
+                    LauncherAction::SpawnDesktop(_) | LauncherAction::OpenPath(_) => "↵ Open",
+                    _ => "↵ Run",
                 };
                 right_badges = right_badges.child(
                     row()
@@ -2407,6 +2720,75 @@ pub fn spawn_detached_exec(raw_exec: &str) {
                 let _ = child.wait();
             });
     }
+}
+
+fn spawn_and_reap(mut cmd: Command) -> Result<(), String> {
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let mut child = cmd.spawn().map_err(|err| err.to_string())?;
+    let _ = std::thread::Builder::new()
+        .name("sigv-exec-reaper".into())
+        .spawn(move || {
+            let _ = child.wait();
+        });
+    Ok(())
+}
+
+pub fn spawn_open_path(path: &Path) -> Result<(), String> {
+    let mut cmd = Command::new("xdg-open");
+    cmd.arg(path);
+    spawn_and_reap(cmd)
+}
+
+fn resolve_sigv_binary() -> PathBuf {
+    if let Some(path) = std::env::var_os("SIGV_BIN")
+        .map(PathBuf::from)
+        .filter(|path| path.is_file())
+    {
+        return path;
+    }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        let sibling = dir.join("sigv");
+        if sibling.is_file() {
+            return sibling;
+        }
+    }
+    PathBuf::from("sigv")
+}
+
+pub fn spawn_sigv_command(args: &[String]) -> Result<(), String> {
+    let mut cmd = Command::new(resolve_sigv_binary());
+    cmd.args(args);
+    spawn_and_reap(cmd)
+}
+
+/// Open a terminal that holds the window after `sigv <args>` exits, so update and
+/// doctor output is readable after failures as well as successes.
+pub fn spawn_sigv_in_terminal(args: &[String]) -> Result<(), String> {
+    let sigv = resolve_sigv_binary();
+    const TERMINALS: &[(&str, &[&str])] = &[
+        ("kitty", &["--hold"]),
+        ("foot", &["--hold"]),
+        ("alacritty", &["--hold", "-e"]),
+        ("konsole", &["--hold", "-e"]),
+        ("xterm", &["-hold", "-e"]),
+    ];
+    let mut last_error = None;
+    for (program, args_prefix) in TERMINALS {
+        let mut cmd = Command::new(program);
+        cmd.args(*args_prefix).arg(&sigv).args(args);
+        match spawn_and_reap(cmd) {
+            Ok(()) => return Ok(()),
+            Err(err) => last_error = Some(format!("{program}: {err}")),
+        }
+    }
+    Err(format!(
+        "no supported terminal found (kitty, foot, alacritty, konsole, xterm){}",
+        last_error.map(|err| format!("; {err}")).unwrap_or_default()
+    ))
 }
 
 /// Copy a text result to the Wayland clipboard using `wl-copy` without blocking.
@@ -2729,6 +3111,168 @@ fn score_app(app: &DesktopApp, q_low: &str, q_raw: &str) -> i32 {
     0
 }
 
+fn home_dir() -> PathBuf {
+    std::env::var_os("HOME")
+        .filter(|home| !home.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/home"))
+}
+
+fn file_entry_for_path(path: &Path, subtitle: Option<String>) -> LauncherEntry {
+    let is_dir = path.is_dir();
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| path.display().to_string());
+    let keycap = if is_dir {
+        "DIR".to_string()
+    } else {
+        format_file_size(path.metadata().ok().map(|meta| meta.len()).unwrap_or(0))
+    };
+    let icon_candidates = if is_dir {
+        vec!["folder".into(), "inode-directory".into()]
+    } else {
+        vec!["text-x-generic".into(), "application-x-generic".into()]
+    };
+    LauncherEntry {
+        badge: "~".into(),
+        icon: None,
+        icon_candidates,
+        icon_resolved: false,
+        pin_id: None,
+        title: name,
+        subtitle: subtitle.unwrap_or_else(|| path.display().to_string()),
+        ws_tag: None,
+        keycap: Some(keycap),
+        action: LauncherAction::OpenPath(path.to_path_buf()),
+        ctrl_action: None,
+    }
+}
+
+fn file_candidate_entry(candidate: &FileCandidate) -> LauncherEntry {
+    let mut entry = file_entry_for_path(&candidate.path, None);
+    if candidate.is_dir {
+        entry.keycap = Some("DIR".into());
+    }
+    entry
+}
+
+fn home_top_level_entries(home: &Path, include_hidden: bool) -> Vec<LauncherEntry> {
+    let Ok(read_dir) = fs::read_dir(home) else {
+        return Vec::new();
+    };
+    let mut paths: Vec<PathBuf> = read_dir
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            include_hidden
+                || !path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.starts_with('.'))
+        })
+        .collect();
+    paths.sort();
+    paths
+        .iter()
+        .map(|path| file_entry_for_path(path, None))
+        .collect()
+}
+
+fn launcher_entry_matches(entry: &LauncherEntry, term: &str) -> bool {
+    let q_low = term.to_lowercase();
+    let title = entry.title.to_lowercase();
+    let subtitle = entry.subtitle.to_lowercase();
+    title.contains(&q_low)
+        || subtitle.contains(&q_low)
+        || fuzzy_text_score(&title, &q_low).is_some()
+}
+
+fn score_command(command: &LauncherEntry, q_low: &str) -> Option<i64> {
+    let title = command.title.to_lowercase();
+    let subtitle = command.subtitle.to_lowercase();
+    let keywords = command_keywords(&command.title).to_lowercase();
+    [
+        command_field_score(&title, q_low, 3000),
+        command_field_score(&keywords, q_low, 1900),
+        command_field_score(&subtitle, q_low, 600),
+    ]
+    .into_iter()
+    .flatten()
+    .max()
+}
+
+fn command_keywords(title: &str) -> &'static str {
+    if let Some(idx) = title.strip_prefix("Focus Workspace ") {
+        return match idx {
+            "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" => {
+                "workspace desktop switch focus 工作区 桌面 切换 焦点"
+            }
+            _ => "",
+        };
+    }
+    match title {
+        "Open sigv-settings" => {
+            "settings preferences configuration control center 设置 配置 控制中心"
+        }
+        "Toggle Spatial Dashboard" => "dashboard telemetry panel overview 仪表盘 面板 监控",
+        "Switch Bar Form (Rail A <-> Tri-Island B)" => {
+            "bar rail island floating layout status 状态栏 布局"
+        }
+        "Cycle Desktop Widget Style (Wireframe / Frosted / Matte)" => {
+            "widget frosted matte wireframe desktop 小组件 桌面 样式"
+        }
+        "Lock Session (Two-Stage sigv-lock)" => "lock screen security session 锁屏 锁定 安全",
+        "Toggle Dark / Light Polarity" => "theme dark light polarity 主题 深色 浅色 极性",
+        "Toggle Frosted Blur / Matte Solid" => "blur matte material surface 模糊 材质 表面",
+        "Niri Overview Mode" => "overview workspaces zoom out 总览 概览 工作区",
+        "Consume Window into Column" => "niri column consume window layout 窗口 列 合并",
+        "Bar Edge -> Left 48px" => "bar left vertical edge rail 状态栏 左侧 竖向",
+        "Bar Edge -> Bottom 38px" => "bar bottom horizontal edge 状态栏 底部 横向",
+        "Reload SIGV Configuration" => "reload config toml refresh 重载 配置 刷新",
+        "Check for SIGV Updates" => {
+            "update upgrade release latest version github check 检查 更新 升级 最新 版本"
+        }
+        "Update SIGV to Latest" => {
+            "update upgrade release latest version github install restart 更新 升级 安装 最新 版本"
+        }
+        "Run SIGV Doctor" => "doctor diagnose diagnostics health session 诊断 检查 健康",
+        "Clipboard History" => "clipboard cliphist copy paste history 剪贴板 粘贴 复制 历史",
+        "Emoji Picker" => "emoji unicode smiley picker 表情 符号",
+        "Pick Screen Color" => "color picker eyedropper hex screenshot 取色 颜色 拾色",
+        "Screenshot Region" => "screenshot capture region grim slurp 截图 截屏 区域",
+        "Screenshot Screen" => "screenshot capture screen display 截图 截屏 全屏",
+        "Screenshot & Edit" => "screenshot capture edit swappy annotate 截图 编辑 标注",
+        "Toggle Control Center" => {
+            "control center volume brightness wifi bluetooth network power 控制中心 音量 亮度 蓝牙 网络"
+        }
+        "Toggle Inbox" => "inbox notifications calendar agenda 收件箱 通知 日历 日程",
+        "Toggle Media Panel" => "media music spotify mpris lyrics 媒体 音乐 歌词",
+        "Toggle System Tray" => "system tray status notifier icons 托盘 图标",
+        "Close Focused Window" => "close window quit 关闭 窗口",
+        "Toggle Window Fullscreen" => "fullscreen window maximize 全屏 窗口",
+        "Toggle Column Maximized" => "maximize column window 最大化 列 窗口",
+        "Toggle Window Floating" => "floating window tile 浮动 窗口",
+        "Focus Previous Workspace" => "workspace previous switch 工作区 上一个 切换",
+        "Focus Next Workspace" => "workspace next switch 工作区 下一个 切换",
+        "Power Off Monitors" => "monitor displays dpms power off screen 显示器 关屏 节能",
+        _ => "",
+    }
+}
+
+fn command_field_score(text: &str, q_low: &str, base: i64) -> Option<i64> {
+    if text == q_low {
+        Some(base)
+    } else if text.starts_with(q_low) {
+        Some(base * 4 / 5)
+    } else if let Some(position) = text.find(q_low) {
+        Some((base * 3 / 5 - position.min(200) as i64).max(1))
+    } else {
+        fuzzy_text_score(text, q_low).map(|score| base / 4 + score.min(400))
+    }
+}
+
 fn app_monogram(name: &str) -> String {
     let mut chars = name.chars().filter(|c| c.is_alphanumeric());
     let first = chars.next().unwrap_or('S');
@@ -2951,8 +3495,29 @@ fn build_pinned_launch(
     pins
 }
 
+fn command_entry(
+    title: impl Into<String>,
+    subtitle: impl Into<String>,
+    keycap: Option<&str>,
+    action: LauncherAction,
+) -> LauncherEntry {
+    LauncherEntry {
+        badge: ">".into(),
+        icon: None,
+        icon_candidates: Vec::new(),
+        icon_resolved: true,
+        pin_id: None,
+        title: title.into(),
+        subtitle: subtitle.into(),
+        ws_tag: None,
+        keycap: keycap.map(ToOwned::to_owned),
+        action,
+        ctrl_action: None,
+    }
+}
+
 fn builtin_commands() -> Vec<LauncherEntry> {
-    vec![
+    let mut commands = vec![
         LauncherEntry {
             badge: ">".into(),
             icon: None,
@@ -3111,7 +3676,143 @@ fn builtin_commands() -> Vec<LauncherEntry> {
             action: LauncherAction::ReloadConfig,
             ctrl_action: None,
         },
-    ]
+    ];
+
+    commands.extend([
+        command_entry(
+            "Check for SIGV Updates",
+            "sigv update --check · compare the installed version with GitHub Latest",
+            Some("CHK"),
+            LauncherAction::RunSigvTerminal(vec!["update".into(), "--check".into()]),
+        ),
+        command_entry(
+            "Update SIGV to Latest",
+            "download · verify sha256 · install · restart sigv-daemon",
+            Some("UPD"),
+            LauncherAction::RunSigvTerminal(vec!["update".into()]),
+        ),
+        command_entry(
+            "Run SIGV Doctor",
+            "sigv doctor · session, Wayland, D-Bus, socket and KDL checks",
+            Some("DOC"),
+            LauncherAction::RunSigvTerminal(vec!["doctor".into()]),
+        ),
+        command_entry(
+            "Clipboard History",
+            "sigv tool clipboard · cliphist + SIGV-skinned wofi picker",
+            Some("Mod+V"),
+            LauncherAction::RunSigv(vec!["tool".into(), "clipboard".into()]),
+        ),
+        command_entry(
+            "Emoji Picker",
+            "sigv tool emoji · Unicode picker",
+            Some("Mod+."),
+            LauncherAction::RunSigv(vec!["tool".into(), "emoji".into()]),
+        ),
+        command_entry(
+            "Pick Screen Color",
+            "sigv tool color · native Niri eyedropper",
+            Some("Mod+Shift+C"),
+            LauncherAction::RunSigv(vec!["tool".into(), "color".into()]),
+        ),
+        command_entry(
+            "Screenshot Region",
+            "sigv tool screenshot region · grim + slurp",
+            Some("Mod+S"),
+            LauncherAction::RunSigv(vec!["tool".into(), "screenshot".into(), "region".into()]),
+        ),
+        command_entry(
+            "Screenshot Screen",
+            "sigv tool screenshot screen · focused output",
+            Some("Mod+Shift+S"),
+            LauncherAction::RunSigv(vec!["tool".into(), "screenshot".into(), "screen".into()]),
+        ),
+        command_entry(
+            "Screenshot & Edit",
+            "sigv tool screenshot edit · capture then open swappy",
+            Some("Mod+Ctrl+S"),
+            LauncherAction::RunSigv(vec!["tool".into(), "screenshot".into(), "edit".into()]),
+        ),
+        command_entry(
+            "Toggle Control Center",
+            "sigv toggle control · volume, brightness, Wi-Fi, Bluetooth, power",
+            Some("Mod+C"),
+            LauncherAction::ToggleSurface("control".into()),
+        ),
+        command_entry(
+            "Toggle Inbox",
+            "sigv toggle inbox · notifications and agenda",
+            Some("Mod+N"),
+            LauncherAction::ToggleSurface("inbox".into()),
+        ),
+        command_entry(
+            "Toggle Media Panel",
+            "sigv toggle media · MPRIS now playing and lyrics",
+            Some("Mod+Shift+M"),
+            LauncherAction::ToggleSurface("media".into()),
+        ),
+        command_entry(
+            "Toggle System Tray",
+            "sigv toggle tray · status notifier popup",
+            None,
+            LauncherAction::ToggleSurface("tray".into()),
+        ),
+        command_entry(
+            "Close Focused Window",
+            "niri msg action close-window",
+            Some("Mod+Q"),
+            LauncherAction::NiriRawAction(serde_json::json!({"CloseWindow": {}})),
+        ),
+        command_entry(
+            "Toggle Window Fullscreen",
+            "niri msg action fullscreen-window",
+            Some("Mod+Shift+F"),
+            LauncherAction::NiriRawAction(serde_json::json!({"FullscreenWindow": {}})),
+        ),
+        command_entry(
+            "Toggle Column Maximized",
+            "niri msg action maximize-column",
+            Some("Mod+F"),
+            LauncherAction::NiriRawAction(serde_json::json!({"MaximizeColumn": {}})),
+        ),
+        command_entry(
+            "Toggle Window Floating",
+            "niri msg action toggle-window-floating",
+            Some("Mod+Alt+V"),
+            LauncherAction::NiriRawAction(serde_json::json!({"ToggleWindowFloating": {}})),
+        ),
+        command_entry(
+            "Focus Previous Workspace",
+            "niri msg action focus-workspace-previous",
+            Some("Mod+Page_Up"),
+            LauncherAction::NiriRawAction(serde_json::json!({"FocusWorkspacePrevious": {}})),
+        ),
+        command_entry(
+            "Focus Next Workspace",
+            "niri msg action focus-workspace-down",
+            Some("Mod+Page_Down"),
+            LauncherAction::NiriRawAction(serde_json::json!({"FocusWorkspaceDown": {}})),
+        ),
+        command_entry(
+            "Power Off Monitors",
+            "niri msg action power-off-monitors · any input wakes them",
+            Some("Mod+Shift+P"),
+            LauncherAction::NiriRawAction(serde_json::json!({"PowerOffMonitors": {}})),
+        ),
+    ]);
+
+    for idx in 1..=9_u8 {
+        let keycap = format!("Mod+{idx}");
+        commands.push(command_entry(
+            format!("Focus Workspace {idx}"),
+            format!("niri msg action focus-workspace {idx}"),
+            Some(&keycap),
+            LauncherAction::NiriRawAction(serde_json::json!({
+                "FocusWorkspace": { "reference": { "Index": idx } }
+            })),
+        ));
+    }
+    commands
 }
 
 fn curated_config_files() -> Vec<LauncherEntry> {
@@ -3151,7 +3852,7 @@ fn curated_config_files() -> Vec<LauncherEntry> {
             } else {
                 "CFG".into()
             }),
-            action: LauncherAction::SpawnDesktop(format!("xdg-open \"{}\"", path.display())),
+            action: LauncherAction::OpenPath(path),
             ctrl_action: None,
         });
     }
@@ -3408,8 +4109,10 @@ mod tests {
         lc.open(&comp, motion, now);
         lc.set_tab(LauncherMode::Commands as u8, &comp, motion, now);
 
-        // Built-in commands list has 12 entries, viewport displays 5 rows.
-        assert_eq!(lc.cached_entries.len(), 12);
+        // The palette has many commands now; the viewport displays five rows.
+        let command_count = builtin_commands().len();
+        assert_eq!(lc.cached_entries.len(), command_count);
+        assert!(command_count > 5);
         assert_eq!(lc.visible_rows(), 5);
         assert_eq!(lc.selected, 0);
         assert_eq!(lc.scroll_offset, 0);
@@ -3659,5 +4362,178 @@ mod tests {
             parse_desktop_exec("kitty -e echo $(id);rm -rf /"),
             vec!["kitty", "-e", "echo", "$(id);rm", "-rf", "/"]
         );
+    }
+
+    fn files_temp_tree(tag: &str) -> PathBuf {
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "sigv-launcher-files-{tag}-{}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        root
+    }
+
+    #[test]
+    fn files_mode_preserves_explicit_path_syntax() {
+        let comp = MockCompositorBackend::default().snapshot();
+        let motion = MotionSpec::default();
+        let now = Instant::now();
+        let mut lc = LauncherController::default();
+        lc.open(&comp, motion, now);
+        lc.set_tab(LauncherMode::Files as u8, &comp, motion, now);
+
+        lc.input.insert_text("/mnt/data/Project/...laun");
+        assert_eq!(lc.effective_query(), "/mnt/data/Project/...laun");
+        lc.input.clear();
+        lc.input.insert_text("~/Project/...term");
+        assert_eq!(lc.effective_query(), "~/Project/...term");
+        lc.input.clear();
+        lc.input.insert_text("~/Project");
+        assert_eq!(lc.effective_query(), "~/Project");
+        lc.input.clear();
+        lc.input.insert_text("theme");
+        assert_eq!(lc.effective_query(), "theme");
+    }
+
+    #[test]
+    fn files_mode_direct_path_returns_one_openable_entry() {
+        let root = files_temp_tree("direct");
+        let file = root.join("note.txt");
+        fs::write(&file, b"note").unwrap();
+
+        let comp = MockCompositorBackend::default().snapshot();
+        let motion = MotionSpec::default();
+        let now = Instant::now();
+        let mut lc = LauncherController::default();
+        lc.open(&comp, motion, now);
+        lc.set_tab(LauncherMode::Files as u8, &comp, motion, now);
+        lc.input.insert_text(&file.display().to_string());
+        lc.refresh_entries(&comp);
+
+        assert_eq!(lc.cached_entries.len(), 1);
+        assert!(matches!(
+            &lc.cached_entries[0].action,
+            LauncherAction::OpenPath(path) if path == &file
+        ));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn files_mode_recursive_path_search_is_async_and_debounced() {
+        let root = files_temp_tree("search");
+        fs::create_dir_all(root.join("nested")).unwrap();
+        let target = root.join("nested/needle.rs");
+        fs::write(&target, b"needle").unwrap();
+
+        let comp = MockCompositorBackend::default().snapshot();
+        let motion = MotionSpec::default();
+        let now = Instant::now();
+        let mut lc = LauncherController::default();
+        lc.open(&comp, motion, now);
+        lc.set_tab(LauncherMode::Files as u8, &comp, motion, now);
+        lc.input
+            .insert_text(&format!("{}/...needle", root.display()));
+        lc.refresh_entries(&comp);
+        assert!(lc.files_pending.is_some());
+        assert!(lc.files_scan.is_none());
+
+        std::thread::sleep(Duration::from_millis(FILE_SEARCH_DEBOUNCE_MS + 40));
+        lc.tick_file_search(&comp, Instant::now());
+        assert!(lc.files_scan.is_some());
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut found = false;
+        while Instant::now() < deadline {
+            lc.tick_file_search(&comp, Instant::now());
+            if lc.cached_entries.iter().any(
+                |entry| matches!(&entry.action, LauncherAction::OpenPath(path) if path == &target),
+            ) {
+                found = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(found, "recursive file hit did not arrive");
+        assert!(
+            lc.files_index
+                .as_ref()
+                .is_some_and(|index| index.root == root)
+        );
+        lc.close(motion, Instant::now());
+        assert!(lc.files_index.is_none());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn commands_use_keyword_aliases_and_fuzzy_matching() {
+        assert!(
+            builtin_commands()
+                .iter()
+                .all(|command| !command_keywords(&command.title).is_empty()),
+            "every built-in command should have at least one search alias"
+        );
+        let comp = MockCompositorBackend::default().snapshot();
+        let motion = MotionSpec::default();
+        let now = Instant::now();
+        let mut lc = LauncherController::default();
+        lc.open(&comp, motion, now);
+        lc.set_tab(LauncherMode::Commands as u8, &comp, motion, now);
+        lc.input.insert_text("剪贴板");
+        lc.refresh_entries(&comp);
+        assert_eq!(
+            lc.cached_entries.first().map(|entry| entry.title.as_str()),
+            Some("Clipboard History")
+        );
+
+        lc.input.clear();
+        lc.input.insert_text("updte");
+        lc.refresh_entries(&comp);
+        assert!(
+            lc.cached_entries
+                .iter()
+                .any(|entry| entry.title == "Update SIGV to Latest"),
+            "fuzzy command search must find the update action"
+        );
+    }
+
+    #[test]
+    fn files_mode_ctrl_h_toggles_hidden_scan() {
+        use sigv_render::wayland::Keysym;
+
+        let comp = MockCompositorBackend::default().snapshot();
+        let motion = MotionSpec::default();
+        let now = Instant::now();
+        let mut lc = LauncherController::default();
+        lc.open(&comp, motion, now);
+        lc.set_tab(LauncherMode::Files as u8, &comp, motion, now);
+        lc.input.insert_text("config");
+        lc.refresh_entries(&comp);
+        assert!(matches!(
+            lc.files_pending.as_ref(),
+            Some(pending) if !pending.include_hidden
+        ));
+
+        let ctrl_h = ShellKeyEvent {
+            keysym: Keysym::new(0x0068),
+            utf8: Some("h".into()),
+            ctrl: true,
+            alt: false,
+            shift: false,
+        };
+        let (changed, action) = lc.on_key(ctrl_h, &comp, motion, now);
+        assert!(changed);
+        assert!(action.is_none());
+        assert!(lc.files_hidden);
+        assert!(matches!(
+            lc.files_pending.as_ref(),
+            Some(pending) if pending.include_hidden
+        ));
+        assert_eq!(lc.files_phase, FilesSearchPhase::Pending);
     }
 }

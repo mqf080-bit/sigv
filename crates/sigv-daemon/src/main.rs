@@ -14,6 +14,7 @@ mod control;
 mod dashboard;
 mod ecosystem_bridge;
 mod eww_bridge;
+mod files;
 mod inbox;
 mod launcher;
 mod lock;
@@ -81,6 +82,7 @@ use crate::eww_bridge::EwwBridge;
 use crate::inbox::InboxController;
 use crate::launcher::{
     LauncherAction, LauncherController, copy_to_wayland_clipboard, spawn_detached_exec,
+    spawn_open_path, spawn_sigv_command, spawn_sigv_in_terminal,
 };
 use crate::lock::{LockController, LockRenderContext};
 use crate::media::MediaController;
@@ -1288,6 +1290,16 @@ impl DaemonState {
     fn execute_launcher_action(&mut self, action: LauncherAction) {
         match action {
             LauncherAction::SpawnDesktop(exec) => spawn_detached_exec(&exec),
+            LauncherAction::OpenPath(path) => {
+                if let Err(err) = spawn_open_path(&path) {
+                    self.push_system_toast(
+                        "SIGV · FILES",
+                        "Open Failed",
+                        format!("{}: {err}", path.display()),
+                        Instant::now(),
+                    );
+                }
+            }
             LauncherAction::FocusWindow(id) => {
                 let _ = self.compositor.focus_window(id);
             }
@@ -1296,6 +1308,16 @@ impl DaemonState {
             }
             LauncherAction::ToggleDashboard => {
                 let _ = self.toggle_surface("dashboard");
+            }
+            LauncherAction::ToggleSurface(name) => {
+                if let Err(err) = self.toggle_surface(&name) {
+                    self.push_system_toast(
+                        "SIGV · COMMAND",
+                        "Surface Toggle Failed",
+                        err,
+                        Instant::now(),
+                    );
+                }
             }
             LauncherAction::ToggleBarForm => {
                 self.config.bar.form = match self.config.bar.form {
@@ -1345,6 +1367,28 @@ impl DaemonState {
                 }
             }
             LauncherAction::CopyClipboard(value) => copy_to_wayland_clipboard(&value),
+            LauncherAction::RunSigv(args) => {
+                let command = format!("sigv {}", args.join(" "));
+                if let Err(err) = spawn_sigv_command(&args) {
+                    self.push_system_toast(
+                        "SIGV · COMMAND",
+                        "Command Failed",
+                        format!("{command}: {err}"),
+                        Instant::now(),
+                    );
+                }
+            }
+            LauncherAction::RunSigvTerminal(args) => {
+                let command = format!("sigv {}", args.join(" "));
+                if let Err(err) = spawn_sigv_in_terminal(&args) {
+                    self.push_system_toast(
+                        "SIGV · COMMAND",
+                        "Terminal Unavailable",
+                        format!("{command}: {err}"),
+                        Instant::now(),
+                    );
+                }
+            }
             LauncherAction::UpdatePinnedApps(pins) => {
                 self.config.controls.launcher_pinned_apps = Some(pins);
                 let _ = self.config.save_to_dir(&self.config_dir);
@@ -1876,6 +1920,7 @@ impl ShellApp for DaemonShellApp {
                 .notify_emitter
                 .emit_closed(id, NotificationCloseReason::Expired);
         }
+        changed |= guard.launcher.tick_file_search(&comp, now);
         changed |= guard.launcher.tick(motion, now);
         changed |= guard.dashboard.tick(motion, now);
         if guard.dashboard.is_open() {
@@ -2167,6 +2212,7 @@ impl ShellApp for DaemonShellApp {
                 .then(|| guard.media_defer.next_probe_at)
                 .flatten()
                 .map(|deadline| deadline.saturating_duration_since(now).as_millis() as u64),
+            guard.launcher.file_search_deadline_ms(now),
         ];
         candidates.into_iter().flatten().min()
     }
@@ -3889,6 +3935,13 @@ fn main() {
     let telemetry = Arc::new(RenderTelemetry::default());
     let shutdown = Arc::new(AtomicBool::new(false));
     let wallpaper_gen = Arc::new(AtomicU64::new(0));
+    let mut launcher_controller = LauncherController::default();
+    if let Some(tx) = wake_tx.as_ref() {
+        let tx = tx.clone();
+        launcher_controller.set_file_search_wake(Arc::new(move || {
+            let _ = tx.send(WakeSignal::Redraw);
+        }));
+    }
 
     let state = Arc::new(Mutex::new(DaemonState {
         config_dir: cfg_dir.clone(),
@@ -3912,7 +3965,7 @@ fn main() {
         osd: OsdController::default(),
         notify: NotifyController::default(),
         notify_emitter: NotificationEmitter::default(),
-        launcher: LauncherController::default(),
+        launcher: launcher_controller,
         dashboard: DashboardController::default(),
         lock: LockController::default(),
         username: resolve_real_username(),
