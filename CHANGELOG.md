@@ -3,6 +3,19 @@
 All notable changes to SIGV are documented here. This project follows
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Security
+
+- The BlueZ `Agent1` implementation now rejects agent requests for any device other than the
+  one selected in the settings window, and no longer claims the system-wide default agent.
+  Unrelated (including remotely initiated) pairing prompts can no longer appear under the
+  target keyboard's name.
+- The lock screen calls `unix_chkpwd` with `nonull`, so empty-password accounts cannot
+  authenticate at the helper boundary.
+- The Wi-Fi fallback `passwd-file` now requires a private `XDG_RUNTIME_DIR` and never falls
+  back to `/tmp`.
+
 ## [0.1.4] - 2026-12-13
 
 Major reliability, Zero-Idle, native D-Bus, and daily-driver polish release (Waves 1–3 audit remediation + live AMD Radeon 780M verification).

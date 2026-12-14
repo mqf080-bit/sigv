@@ -10,7 +10,7 @@
 //!   and reveals the simplified `326x40px` floating hairline auth slot backed by a `+4px` `--v-48`
 //!   ghost wireframe echo, `6x6px ■` passphrase squares, static `2x15px --v` Signal Blade caret,
 //!   right-integrated `40x40px ->` submit button (`Concept 03`), and `12s` bottom countdown rail.
-//! - **Non-Blocking Verification**: Runs `/usr/bin/unix_chkpwd <user> nullok` on a background
+//! - **Non-Blocking Verification**: Runs `/usr/bin/unix_chkpwd <user> nonull` on a background
 //!   worker thread (zero `unsafe`, never stalls Wayland `calloop`). Inside `SIGV_ISOLATED=1`
 //!   nested dev sessions, `"sigv"` (or `$SIGV_LOCK_DEV_PASSWORD`) is also accepted for quick tests.
 //! - **Feedback & Unlock**: Wrong passphrase triggers a crisp `220ms` horizontal mechanical shear
@@ -1275,7 +1275,7 @@ pub fn verify_user_password(username: &str, password: &str) -> bool {
 
     let Ok(mut child) = Command::new(helper)
         .arg(username)
-        .arg("nullok")
+        .arg("nonull")
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null())

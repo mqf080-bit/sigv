@@ -528,6 +528,8 @@ pub fn run_device_action(mac: &str, action: &str) -> bool {
 /* ---------------------------------------------------------------- Native org.bluez.Agent1 */
 
 struct AgentState {
+    /// Object path of the device the user selected; every Agent1 callback must reference it.
+    target_device: String,
     notify: Arc<dyn Fn(BtPairPrompt) + Send + Sync>,
     answer_rx: async_channel::Receiver<String>,
     bluez_cancel_tx: async_channel::Sender<()>,
@@ -538,6 +540,16 @@ struct AgentState {
 }
 
 impl AgentState {
+    fn ensure_target_device(&self, device: &OwnedObjectPath) -> Result<(), BluezAgentError> {
+        if device.as_str() == self.target_device {
+            Ok(())
+        } else {
+            Err(BluezAgentError::Rejected(
+                "Agent request for an unexpected device".into(),
+            ))
+        }
+    }
+
     fn drain_stale_channels(&self) {
         while self.bluez_cancel_rx.try_recv().is_ok() {}
         while self.answer_rx.try_recv().is_ok() {}
@@ -601,7 +613,8 @@ impl BluezAgent {
         let _ = self.state.bluez_cancel_tx.try_send(());
     }
 
-    async fn request_pin_code(&self, _device: OwnedObjectPath) -> Result<String, BluezAgentError> {
+    async fn request_pin_code(&self, device: OwnedObjectPath) -> Result<String, BluezAgentError> {
+        self.state.ensure_target_device(&device)?;
         let pin = self.state.prompt_for_answer(BtPairPrompt::Pin).await?;
         if pin.is_empty() || pin.len() > 16 {
             return Err(BluezAgentError::Rejected("Invalid PIN length".into()));
@@ -611,14 +624,16 @@ impl BluezAgent {
 
     async fn display_pin_code(
         &self,
-        _device: OwnedObjectPath,
+        device: OwnedObjectPath,
         pincode: String,
     ) -> Result<(), BluezAgentError> {
+        self.state.ensure_target_device(&device)?;
         (self.state.notify)(BtPairPrompt::DisplayPasskey(pincode));
         Ok(())
     }
 
-    async fn request_passkey(&self, _device: OwnedObjectPath) -> Result<u32, BluezAgentError> {
+    async fn request_passkey(&self, device: OwnedObjectPath) -> Result<u32, BluezAgentError> {
+        self.state.ensure_target_device(&device)?;
         let raw = self.state.prompt_for_answer(BtPairPrompt::Passkey).await?;
         let digits: String = raw.chars().filter(|c| c.is_ascii_digit()).collect();
         let val = digits
@@ -632,19 +647,21 @@ impl BluezAgent {
 
     async fn display_passkey(
         &self,
-        _device: OwnedObjectPath,
+        device: OwnedObjectPath,
         passkey: u32,
         _entered: u16,
     ) -> Result<(), BluezAgentError> {
+        self.state.ensure_target_device(&device)?;
         (self.state.notify)(BtPairPrompt::DisplayPasskey(format!("{passkey:06}")));
         Ok(())
     }
 
     async fn request_confirmation(
         &self,
-        _device: OwnedObjectPath,
+        device: OwnedObjectPath,
         passkey: u32,
     ) -> Result<(), BluezAgentError> {
+        self.state.ensure_target_device(&device)?;
         self.state
             .prompt_yes_no(BtPairPrompt::Confirm(format!("{passkey:06}")))
             .await
@@ -652,8 +669,9 @@ impl BluezAgent {
 
     async fn request_authorization(
         &self,
-        _device: OwnedObjectPath,
+        device: OwnedObjectPath,
     ) -> Result<(), BluezAgentError> {
+        self.state.ensure_target_device(&device)?;
         self.state
             .prompt_yes_no(BtPairPrompt::Authorize("pairing request".into()))
             .await
@@ -661,9 +679,10 @@ impl BluezAgent {
 
     async fn authorize_service(
         &self,
-        _device: OwnedObjectPath,
+        device: OwnedObjectPath,
         uuid: String,
     ) -> Result<(), BluezAgentError> {
+        self.state.ensure_target_device(&device)?;
         self.state
             .prompt_yes_no(BtPairPrompt::Authorize(uuid))
             .await
@@ -748,6 +767,7 @@ where
     let (user_cancel_tx, user_cancel_rx) = async_channel::bounded::<()>(2);
 
     let state = Arc::new(AgentState {
+        target_device: dev_path.as_str().to_string(),
         notify: Arc::new(notify),
         answer_rx,
         bluez_cancel_tx,
@@ -797,18 +817,9 @@ where
         }
     }
 
-    // Best-effort RequestDefaultAgent; RegisterAgent alone is already enough for our own Pair() call.
-    let _ = timeout_future(
-        Duration::from_secs(2),
-        conn.call_method(
-            Some(dest),
-            AGENT_MANAGER_PATH,
-            Some(AGENT_MANAGER_IFACE),
-            "RequestDefaultAgent",
-            &(agent_obj_path.clone(),),
-        ),
-    )
-    .await;
+    // Do NOT call RequestDefaultAgent: BlueZ uses the agent registered by the application
+    // that invokes Pair(), and claiming the system-wide default would route unrelated
+    // (including remotely initiated) pairing requests into this settings window.
 
     // Bridge blocking UI mpsc::Receiver<String> into non-blocking async_channel without stalling
     // zbus's async executor (which must remain free to dispatch Agent1.* callbacks!).
@@ -1067,6 +1078,7 @@ mod tests {
         DisplayPasskey(u32),
         Pin,
         WaitCancel,
+        WrongDevice,
     }
 
     struct MockBluezState {
@@ -1290,6 +1302,26 @@ mod tests {
                     let _ = self.cancel_wait.recv().await;
                     Err(zbus::fdo::Error::Failed("AuthenticationCanceled".into()))
                 }
+                MockPairMode::WrongDevice => {
+                    let wrong =
+                        OwnedObjectPath::try_from("/org/bluez/hci0/dev_11_22_33_44_55_66").unwrap();
+                    let result = self
+                        .conn
+                        .call_method(
+                            Some(agent_dest.as_str()),
+                            agent_path.as_str(),
+                            Some("org.bluez.Agent1"),
+                            "RequestConfirmation",
+                            &(wrong, 123456_u32),
+                        )
+                        .await;
+                    if result.is_ok() {
+                        return Err(zbus::fdo::Error::Failed(
+                            "UnexpectedConfirmationAccepted".into(),
+                        ));
+                    }
+                    Err(zbus::fdo::Error::Failed("AuthenticationRejected".into()))
+                }
             }
         }
     }
@@ -1475,6 +1507,28 @@ mod tests {
             assert!(!outcome.ok);
             assert!(outcome.message.contains("cancelled"));
             assert!(state.lock().unwrap().cancel_called);
+
+            // 5b. Agent requests for a different device must be rejected without prompting.
+            state.lock().unwrap().pair_mode = MockPairMode::WrongDevice;
+            let (prompt_tx, prompt_rx) = mpsc::channel();
+            let (_input_tx, input_rx) = mpsc::channel();
+            let outcome = run_pairing_session_on(
+                &client_conn,
+                &mock_dest,
+                "AA:BB:CC:DD:EE:FF",
+                "Test Keyboard",
+                input_rx,
+                move |p| {
+                    let _ = prompt_tx.send(p);
+                },
+                Duration::from_secs(5),
+            )
+            .await;
+            assert!(!outcome.ok, "wrong-device agent request must fail pairing");
+            assert!(
+                prompt_rx.try_recv().is_err(),
+                "agent must not prompt for a different device"
+            );
 
             // 6. Trust + Connect actions over native D-Bus.
             assert!(

@@ -9,7 +9,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{Read, Write};
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -489,11 +489,28 @@ struct TempPasswdFile {
 }
 
 impl TempPasswdFile {
+    /// Resolve a private runtime directory. Never fall back to `/tmp`: a crash could leave the
+    /// PSK on a disk-backed filesystem, and the runtime dir is tmpfs + user-private on systemd.
     fn create(key: &str, secret: &str) -> Result<Self, String> {
-        static SEQ: AtomicU64 = AtomicU64::new(0);
         let dir = std::env::var_os("XDG_RUNTIME_DIR")
+            .filter(|value| !value.is_empty())
             .map(PathBuf::from)
-            .unwrap_or_else(std::env::temp_dir);
+            .ok_or_else(|| {
+                "XDG_RUNTIME_DIR is not set; refusing to write a Wi-Fi PSK to a temporary file"
+                    .to_string()
+            })?;
+        let meta = fs::metadata(&dir).map_err(|err| format!("cannot stat XDG_RUNTIME_DIR: {err}"))?;
+        if !meta.is_dir() {
+            return Err("XDG_RUNTIME_DIR is not a directory".into());
+        }
+        if meta.permissions().mode() & 0o077 != 0 {
+            return Err("XDG_RUNTIME_DIR is accessible to other users".into());
+        }
+        Self::create_in_dir(&dir, key, secret)
+    }
+
+    fn create_in_dir(dir: &Path, key: &str, secret: &str) -> Result<Self, String> {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
         let seq = SEQ.fetch_add(1, Ordering::Relaxed);
         let path = dir.join(format!("sigv-nm-psk-{}-{seq}.tmp", std::process::id()));
         let mut content = format!("{key}:{secret}\n");
@@ -2093,7 +2110,11 @@ mod tests {
         assert!(!is_valid_bt_mac("AA:BB:CC:DD:EE"));
         assert!(!is_valid_bt_mac("GG:BB:CC:DD:EE:FF"));
 
-        let f = TempPasswdFile::create("802-11-wireless-security.psk", "s3cr3t-pass")
+        let dir = std::env::temp_dir().join(format!("sigv-psk-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create test runtime dir");
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).expect("chmod test dir");
+        let f = TempPasswdFile::create_in_dir(&dir, "802-11-wireless-security.psk", "s3cr3t-pass")
             .expect("create ephemeral passwd file");
         let path = f.path.clone();
         let mode = fs::metadata(&path).expect("stat").permissions().mode() & 0o777;
@@ -2102,5 +2123,6 @@ mod tests {
         assert_eq!(raw, "802-11-wireless-security.psk:s3cr3t-pass\n");
         drop(f);
         assert!(!path.exists(), "ephemeral passwd file must be unlinked on drop");
+        let _ = fs::remove_dir_all(&dir);
     }
 }
