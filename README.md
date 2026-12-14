@@ -1,16 +1,33 @@
 # SIGV
 
-> **Signal · Vector · Velocity** — A high-efficiency Wayland desktop shell for **Niri**, built in **Rust** with event-driven **Python** helpers.  
-> *前卫 · 硬朗 · 干净利落 · 简约风格背后的堆料主义 — Built in Rust, codenamed SIGV, never segfaults.*
+> **Signal · Vector · Velocity** — A Zero-Idle Wayland desktop shell for **Niri 26.04**, built in **100% safe Rust** (`#![deny(unsafe_code)]`) with native `wgpu` rendering and event-driven D-Bus integration.
+
+[![CI](https://github.com/mqf080-bit/sigv/actions/workflows/ci.yml/badge.svg)](https://github.com/mqf080-bit/sigv/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/mqf080-bit/sigv?style=flat-square&color=e06c75)](https://github.com/mqf080-bit/sigv/releases/latest)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue?style=flat-square)](LICENSE)
+[![Website](https://img.shields.io/badge/site-github.io%2Fsigv-111111?style=flat-square)](https://mqf080-bit.github.io/sigv/)
 
 ![SIGV desktop on Niri 26.04](docs/images/sigv-desktop.png)
 
-*SIGV: clock, agenda, workspace bar, and the Niri overview backdrop.*
+*SIGV on Niri 26.04: floating workspace bar with Sliding Vernier aperture, corner widgets, blurred overview backdrop, and live OKLCH wallpaper chroma.*
 
-## Install
+---
 
-Download the latest release bundle from
-[GitHub Releases](https://github.com/mqf080-bit/sigv/releases/latest):
+## Why SIGV?
+
+Most Wayland desktop shells assemble Electron, GTK/WebKit, or QtQuick layers with background polling scripts. SIGV is engineered as a **single native Rust daemon** (`sigv-daemon`) plus a standalone settings workbench (`sigv-settings`) and zero-GPU CLI (`sigv`):
+
+- **Zero-Idle iGPU & CPU Discipline** — Strictly event-driven over Niri's blocking `EventStream`, native `zbus` D-Bus signals, `inotify` config watchers, and minute-aligned single-shot timers. At rest, `sigv-daemon` sits at `0%` GPU / `0%` CPU wakeups.
+- **100% Safe Rust Core** — `[workspace.lints.rust] unsafe_code = "deny"` across all 9 crates (`wgpu`, `smithay-client-toolkit`, `taffy`, `cosmic-text`, `zbus`). No Electron, no QtQuick runtime, no `sh -c` command interpolation.
+- **Native Wayland & Linux Protocol Stack** — `wlr-layer-shell`, `ext-background-effect-v1` (Niri 26.04 frosted blur), `ext-session-lock-v1` (`sigv-lock` with PAM `unix_chkpwd`), `wlr-gamma-control` (Night Light), `zwp_text_input_v3` (native Fcitx5 CJK IME), plus direct D-Bus backends for UPower, logind (lid/suspend/inhibitors), NetworkManager, scoped BlueZ `Agent1` pairing, MPRIS, StatusNotifierItem (`DBusMenu`), and `org.freedesktop.Notifications`.
+- **Swiss Architectural Visual Grammar** — Locked `0px` absolute right angles, `2px` Signal Blade indicators, `■` registration marks, single-decode **OKLCH 6-color dynamic chroma** extracted from wallpapers & album art, instant Dark/Light polarity switching, and live ecosystem theming (Niri focus rings, GTK3/4 + portal, `qt6ct`, `wofi`, and a live OKLCH **Starship** prompt).
+- **Fast On-Demand Launcher (`Mod+Space`)** — Four modes (`Apps /`, `Commands >`, `Calculator =`, `Files ~`) with Freedesktop locale-aware `.desktop` indexing, non-recursive 1-level directory browsing + Fish-style inline ghost autocomplete (`→` / `Ctrl+Enter`), BFS recursive search with strict boundary-aware fuzzy ranking, and cancellable off-UI-thread matching over 250k+ paths with zero background indexing when idle.
+
+---
+
+## Install (Arch Linux + Niri 26.04)
+
+Prebuilt release bundles ship binaries, helpers, session snippets, and fail-closed SHA-256 verification. **No Rust toolchain is needed on the target machine.**
 
 ```bash
 curl -fLO https://github.com/mqf080-bit/sigv/releases/latest/download/sigv-0.1.8-x86_64.tar.gz
@@ -20,61 +37,87 @@ sha256sum -c sha256sums.txt
 tar -xzf sigv-0.1.8-x86_64.tar.gz
 cd sigv-0.1.8-x86_64
 
-./install.sh --with-session --yes   # fresh Arch/Niri session
+./install.sh --with-session --yes   # fresh Arch / Niri session
 # ./install.sh --with-session --with-nirimod --yes  # optional NiriMod 0.5.0
 ```
 
-After the first install, update straight from GitHub Releases:
+### Update & Uninstall
+
+After the first install, update straight from GitHub Releases (no `sudo` required; preserves `~/.config/sigv` and `~/.config/niri/config.kdl`):
 
 ```bash
-sigv update
 sigv update --check
+sigv update
 ```
 
-Uninstall from an extracted release bundle:
+Uninstall cleanly from an extracted release bundle (keeps your config and shared system packages by default):
 
 ```bash
 cd sigv-0.1.8-x86_64
 ./uninstall.sh
 ```
 
-See [installer documentation](https://github.com/mqf080-bit/sigv/blob/main/contrib/install/README.md) for the VM bootstrap,
-KDE-present handling, `--sync-binds`, NiriMod, and uninstall policy.
-See [`CHANGELOG.md`](CHANGELOG.md) for the release notes.
+See [contrib/install/README.md](contrib/install/README.md) for the Arch VM bootstrap script, existing KDE Plasma coexistence, `--sync-binds`, NiriMod, and uninstall flags.
+
+---
+
+## Build from Source (Other Distros & Developers)
+
+SIGV builds on any modern Linux distribution running **Niri 26.04+** with Rust stable (Edition 2024, `>= 1.85`):
+
+**Build dependencies:** `pkg-config`, Wayland client libraries (`libwayland`), `libxkbcommon`, `fontconfig`, and a Vulkan or GLES GPU driver.  
+**Optional runtime tools:** `swayidle`, `brightnessctl`, `cliphist`, `wl-clipboard`, `wofi`, `grim`, `slurp`, `swappy`, `fish`, `starship`.
+
+```bash
+git clone https://github.com/mqf080-bit/sigv.git
+cd sigv
+
+# Build release binaries
+cargo build --release --locked -p sigv-daemon -p sigv-cli -p sigv-settings
+
+# Verify lints & full test suite
+cargo clippy --workspace --all-targets --locked -- -D warnings
+dbus-run-session -- cargo test --workspace --locked
+
+# Install into ~/.local and refresh a running Niri session
+./dev/refresh-shell.sh --install
+```
+
+---
+
+## Default Shortcuts (`Mod` = `Super`)
+
+| Shortcut | Action |
+| --- | --- |
+| `Mod+Space` | Launcher (`Apps /`, `Commands >`, `Calculator =`, `Files ~`) |
+| `Mod+A` | Spatial Dashboard (12-col telemetry, battery ETA, workspaces, media) |
+| `Mod+C` | Control Center (audio, brightness, Wi-Fi, Bluetooth, Night Light, power) |
+| `Mod+N` | Inbox (notifications, calendar, agenda, weather) |
+| `Mod+Shift+M` | Media Player (MPRIS, album-art OKLCH chroma, seek, transport) |
+| `Mod+I` | SIGV Settings Workbench (11 domains, live config diff) |
+| `Mod+Shift+L` | Two-stage Lock Screen (`ext-session-lock-v1`) |
+| `Mod+B` / `Mod+Shift+W` | Toggle Bar Form (Rail ↔ Tri-Island) / Cycle Widget Style |
+| `Mod+V` / `Mod+.` / `Mod+Shift+C` | Clipboard History / Emoji Picker / Screen Color Picker |
+| `Mod+S` / `Mod+Shift+S` / `Mod+Ctrl+S` | Screenshot Region / Screen / Capture & Edit |
+
+Full keymap: [`docs/KEYBINDINGS.md`](docs/KEYBINDINGS.md).
+
+---
 
 ## Documentation
 
-- [`docs/GETTING_STARTED.md`](docs/GETTING_STARTED.md) — install, first login,
-  configuration, updates, troubleshooting.
-- [`docs/KEYBINDINGS.md`](docs/KEYBINDINGS.md) — complete default Niri/SIGV keymap.
-- [`docs/INPUT_METHOD.md`](docs/INPUT_METHOD.md) — Fcitx5 + Rime + 雾凇拼音 setup.
-- [`docs/S4.md`](docs/S4.md) — S4 packaging, installer, and live acceptance record.
-- [installer documentation](https://github.com/mqf080-bit/sigv/blob/main/contrib/install/README.md) — installer, update,
-  uninstall, VM bootstrap, and NiriMod.
+Browse the complete documentation index at **[`docs/README.md`](docs/README.md)**:
+
+- **User Guides**: [`GETTING_STARTED.md`](docs/GETTING_STARTED.md) · [`KEYBINDINGS.md`](docs/KEYBINDINGS.md) · [`INPUT_METHOD.md`](docs/INPUT_METHOD.md) · [`contrib/install/README.md`](contrib/install/README.md)
+- **Design & Architecture**: [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) · [`design/LANGUAGE.md`](design/LANGUAGE.md) · [`design/SURFACES.md`](design/SURFACES.md) · [`design/SETTINGS_SPEC.md`](design/SETTINGS_SPEC.md)
+- **Project**: [`CHANGELOG.md`](CHANGELOG.md) · [`CONTRIBUTING.md`](CONTRIBUTING.md) · [`SECURITY.md`](SECURITY.md)
+
+---
 
 ## Current Release: `v0.1.8`
 
-`v0.1.8` hardens the v0.1.7 self-update and launcher release with non-recursive 1-level
-explicit-path browsing and Fish-style inline ghost completion (`→` / `Ctrl+Enter`), BFS
-recursive indexing, noise-free boundary-aware fuzzy ranking, and cancellable off-UI-thread
-matching over large (`> 10k`) file trees, alongside systemd-safe self-update restarts,
-sudo-free `sigv update`, and `SIGV_ISOLATED=1` safety guards. File indexing remains
-session-scoped and memory-only: nothing scans while the launcher is idle. It keeps the
-security hardening and native D-Bus, BlueZ, suspend/lid, `sigv-idle`, battery ETA, and
-notification work from v0.1.4–v0.1.7.
-Earlier releases are recorded in [`CHANGELOG.md`](CHANGELOG.md). The `design-v1.0`
-visual, motion, and surface baseline remains
-locked:
+`v0.1.8` hardens the self-update and launcher release with non-recursive 1-level explicit-path browsing and Fish-style inline ghost completion (`→` / `Ctrl+Enter`), BFS recursive indexing, noise-free boundary-aware fuzzy ranking, and cancellable off-UI-thread matching over large (`> 10k`) file trees, alongside systemd-safe self-update restarts, sudo-free `sigv update`, and `SIGV_ISOLATED=1` safety guards. See [`CHANGELOG.md`](CHANGELOG.md) for full release history.
 
-- **Design Constitution (`design/`)**
-  - [`design/LANGUAGE.md`](design/LANGUAGE.md) — Locked v1.0 visual grammar (`0px` absolute right angles, `2px` signal blade, `■` registration marks, `1px` polarity-matched `--outline`, OKLCH 6-color dynamic wallpaper chroma, `SIGV Expo` `200ms/155ms` zero-overshoot motion tokens, Zero-Idle iGPU laws)
-  - [`design/SURFACES.md`](design/SURFACES.md) — 8 locked `wlr-layer-shell` surfaces (`sigv-bar`, `sigv-control`, `sigv-inbox`, `sigv-media`, `sigv-tray`, `sigv-launcher`, `sigv-osd`, `sigv-notify`), `sigv-settings`, and future `sigv-widget-*` extension contract
-  - [`design/SETTINGS_SPEC.md`](design/SETTINGS_SPEC.md) — Full desktop control center specification (11 domains, three-pane workbench, live `LIVE STAGE ↔ CONFIG DIFF` inspector)
-  - [`design/MOCKUP_PLAN.md`](design/MOCKUP_PLAN.md) — Stage 1–3 completion record and engineering handoff
+## License
 
-- **Interactive Mockups & Baselines (`design/mockups/`)**
-  - **Stage 1 Static Baseline**: [`design/mockups/static-v1/`](design/mockups/static-v1/README.md) (archived snapshot + 15 previews) & [`design/mockups/static/`](design/mockups/static/index.html)
-  - **Stage 2 Desktop Simulation & Motion Lab**: [`design/mockups/desktop-sim/`](design/mockups/desktop-sim/README.md) (interactive 8-surface sandbox, live client-side OKLCH wallpaper extractor, Win8 non-linear Motion Lab, `motion-tokens.json` & `chroma-tokens.json` export)
-  - **Stage 3 Full Desktop Control Center**: [`design/mockups/settings/`](design/mockups/settings/README.md) (11-domain three-pane workbench + 11 previews)
-
-> **Note on local wallpapers**: The interactive mockups reference local high-resolution wallpapers in `/Wallpapers/` (ignored by Git to keep repository history lightweight). Drop your own wallpapers into `Wallpapers/` or drag-and-drop any image directly onto the Stage 2 / Stage 3 mockups to run live OKLCH extraction.
+MIT — see [`LICENSE`](LICENSE).

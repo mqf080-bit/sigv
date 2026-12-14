@@ -62,8 +62,9 @@ Choose **Niri** in SDDM. SIGV starts automatically from the Niri config:
   reboots and does not depend on `.bashrc`/`.profile`.
 
 The first login may show the **Important Hotkeys** overlay; SIGV disables it by default.
-`Super+T` opens kitty, which starts **fish** with the starship prompt. The login shell
-itself stays `/bin/bash`.
+`Super+T` opens kitty, which starts **fish** with the starship prompt (using SIGV's live
+OKLCH-tinted preset at `~/.config/sigv/starship.toml` whenever you have not created your
+own `~/.config/starship.toml`). The login shell itself stays `/bin/bash`.
 
 ## 4. Essential shortcuts
 

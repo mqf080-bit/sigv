@@ -1,0 +1,347 @@
+<!doctype html>
+<html lang="en" data-polarity="dark" data-scheme="vivid">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>SIGV — Zero-Idle Wayland Desktop Shell for Niri</title>
+  <meta
+    name="description"
+    content="SIGV (Signal · Vector · Velocity) — A Zero-Idle Wayland desktop shell for Niri 26.04 built in 100% safe Rust with native wgpu rendering and live OKLCH wallpaper chroma."
+  />
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <header class="top-rail" role="banner">
+    <div class="rail-inner">
+      <a class="brand" href="#top" aria-label="SIGV home">
+        <span class="reg-square" aria-hidden="true"></span>
+        <span class="brand-name">SIGV</span>
+        <span class="brand-sep" aria-hidden="true">·</span>
+        <span class="brand-sub">NIRI 26.04</span>
+      </a>
+
+      <nav class="rail-nav" aria-label="Primary">
+        <a href="#architecture">ARCHITECTURE</a>
+        <a href="#surfaces">SURFACES</a>
+        <a href="#install">INSTALL</a>
+        <a href="#docs">DOCS</a>
+      </nav>
+
+      <div class="rail-controls">
+        <div class="scheme-picker" role="group" aria-label="OKLCH chroma scheme">
+          <button class="swatch is-active" data-scheme="vivid" title="Vivid Coral" aria-label="Vivid Coral"></button>
+          <button class="swatch" data-scheme="adjacent" title="Cobalt Signal" aria-label="Cobalt Signal"></button>
+          <button class="swatch" data-scheme="industrial" title="Amber Industrial" aria-label="Amber Industrial"></button>
+          <button class="swatch" data-scheme="obsidian" title="Teal Mineral" aria-label="Teal Mineral"></button>
+        </div>
+        <button id="polarity-toggle" class="rail-btn" type="button" aria-pressed="false">DARK</button>
+        <a class="rail-btn rail-btn-primary" href="https://github.com/mqf080-bit/sigv" target="_blank" rel="noreferrer">GITHUB ↗</a>
+      </div>
+    </div>
+  </header>
+
+  <main id="top">
+    <section class="hero">
+      <div class="container">
+        <div class="hero-meta mono">
+          <span class="reg-square"></span>
+          <span>SIGNAL · VECTOR · VELOCITY</span>
+          <span class="muted">·</span>
+          <span>RUST EDITION 2024</span>
+          <span class="muted">·</span>
+          <span>MIT LICENSE</span>
+        </div>
+
+        <h1 class="hero-title">
+          Zero-Idle Wayland Shell<br />
+          for <span class="accent-text">Niri 26.04</span>.
+        </h1>
+
+        <p class="hero-lead">
+          Built in 100% safe Rust (<code>#![deny(unsafe_code)]</code>) with native <code>wgpu</code>
+          rendering, event-driven D-Bus integration, single-decode OKLCH wallpaper chroma, and locked
+          <code>0px</code> Swiss architectural geometry. No Electron. No QtQuick. Zero idle wakeups.
+        </p>
+
+        <div class="hero-actions">
+          <a class="btn btn-primary" href="#install">INSTALL ON ARCH / NIRI</a>
+          <a class="btn btn-ghost" href="https://github.com/mqf080-bit/sigv/releases/latest" target="_blank" rel="noreferrer">LATEST RELEASE ↗</a>
+          <a class="btn btn-ghost" href="https://github.com/mqf080-bit/sigv" target="_blank" rel="noreferrer">SOURCE CODE</a>
+        </div>
+
+        <div class="metrics-strip" aria-label="Key technical metrics">
+          <div class="metric-cell">
+            <span class="metric-val mono">0%</span>
+            <span class="metric-lbl mono">IDLE GPU / CPU WAKEUPS</span>
+          </div>
+          <div class="metric-cell">
+            <span class="metric-val mono">0</span>
+            <span class="metric-lbl mono">UNSAFE RUST BLOCKS</span>
+          </div>
+          <div class="metric-cell">
+            <span class="metric-val mono">9</span>
+            <span class="metric-lbl mono">WORKSPACE CRATES</span>
+          </div>
+          <div class="metric-cell">
+            <span class="metric-val mono">0px</span>
+            <span class="metric-lbl mono">LOCKED CORNER RADIUS</span>
+          </div>
+        </div>
+
+        <figure class="hero-frame">
+          <span class="corner tl" aria-hidden="true"></span>
+          <span class="corner tr" aria-hidden="true"></span>
+          <span class="corner bl" aria-hidden="true"></span>
+          <span class="corner br" aria-hidden="true"></span>
+          <img
+            src="images/sigv-desktop.png"
+            alt="SIGV Wayland desktop shell running on Niri 26.04 with floating bar, corner widgets, and blurred overview backdrop"
+            loading="eager"
+          />
+          <figcaption class="mono">
+            <span>FIG 01 · SIGV ON NIRI 26.04</span>
+            <span class="muted">W4 SLIDING VERNIER · OKLCH CHROMA · EXT-BACKGROUND-EFFECT BLUR</span>
+          </figcaption>
+        </figure>
+      </div>
+    </section>
+
+    <section id="architecture" class="section">
+      <div class="container">
+        <div class="section-head">
+          <span class="section-num mono">01</span>
+          <h2>ENGINEERING PILLARS</h2>
+          <span class="section-tag mono">NATIVE RUST · EVENT-DRIVEN</span>
+        </div>
+
+        <div class="pillar-grid">
+          <article class="pillar-card">
+            <div class="pillar-kicker mono">01 · POWER &amp; THERMALS</div>
+            <h3>Zero-Idle Discipline</h3>
+            <p>
+              Driven strictly by Niri's blocking <code>EventStream</code>, native <code>zbus</code>
+              D-Bus signal drainers, <code>inotify</code> config watches, and minute-aligned
+              single-shot timers. Resting GPU/CPU overhead stays at zero.
+            </p>
+          </article>
+
+          <article class="pillar-card">
+            <div class="pillar-kicker mono">02 · MEMORY SAFETY</div>
+            <h3>100% Safe Rust Core</h3>
+            <p>
+              Enforces <code>unsafe_code = "deny"</code> across the entire Cargo workspace. Renders
+              directly with <code>wgpu</code>, Taffy flex layout, and <code>cosmic-text</code>—zero
+              browser engine or JS runtime overhead.
+            </p>
+          </article>
+
+          <article class="pillar-card">
+            <div class="pillar-kicker mono">03 · PROTOCOL STACK</div>
+            <h3>Native Wayland &amp; D-Bus</h3>
+            <p>
+              <code>wlr-layer-shell</code>, <code>ext-background-effect-v1</code>,
+              <code>ext-session-lock-v1</code> (PAM <code>unix_chkpwd</code>),
+              <code>wlr-gamma-control</code> Night Light, <code>zwp_text_input_v3</code> CJK IME,
+              UPower, logind, NM, scoped BlueZ <code>Agent1</code>, MPRIS, and SNI tray.
+            </p>
+          </article>
+
+          <article class="pillar-card">
+            <div class="pillar-kicker mono">04 · CHROMATIC SYSTEM</div>
+            <h3>Live OKLCH Ecosystem Sync</h3>
+            <p>
+              Single-decode OKLCH extraction calibrates 6 WCAG-checked tokens from your wallpaper
+              and album art, syncing live into Niri focus rings, GTK3/4, <code>qt6ct</code>,
+              <code>wofi</code>, and a SIGV Starship prompt.
+            </p>
+          </article>
+
+          <article class="pillar-card">
+            <div class="pillar-kicker mono">05 · LAUNCHER v2</div>
+            <h3>On-Demand Files &amp; Commands</h3>
+            <p>
+              <code>Apps /</code>, <code>Commands &gt;</code>, <code>Calculator =</code>, and
+              <code>Files ~</code> with 1-level explicit-path browsing, Fish-style inline ghost
+              autocomplete (<code>→</code>), BFS indexing, and cancellable off-UI-thread matching
+              across 250k+ paths.
+            </p>
+          </article>
+
+          <article class="pillar-card">
+            <div class="pillar-kicker mono">06 · OPERATIONS</div>
+            <h3>First-Class Self-Update</h3>
+            <p>
+              <code>sigv update</code> resolves GitHub Releases, enforces fail-closed
+              <code>sha256sums.txt</code> verification, writes manifests atomically, handles systemd
+              &amp; <code>daemon.lock</code> safely, and runs without <code>sudo</code>.
+            </p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <section id="surfaces" class="section section-grid-bg">
+      <div class="container">
+        <div class="section-head">
+          <span class="section-num mono">02</span>
+          <h2>LIVE GRAMMAR PREVIEW</h2>
+          <span class="section-tag mono">TRY THE CHROMA &amp; POLARITY CONTROLS ABOVE</span>
+        </div>
+
+        <div class="preview-split">
+          <div class="deck-mock" aria-label="Interactive SIGV Launcher preview">
+            <div class="deck-tabs mono">
+              <button class="deck-tab" data-mode="apps" type="button">APPS</button>
+              <button class="deck-tab" data-mode="commands" type="button">COMMANDS</button>
+              <button class="deck-tab" data-mode="calc" type="button">CALCULATOR</button>
+              <button class="deck-tab is-active" data-mode="files" type="button">FILES</button>
+              <span class="deck-tab-hint">TAB · MODE +</span>
+            </div>
+            <div class="deck-search">
+              <span id="mock-prefix" class="deck-prefix mono">~</span>
+              <div id="mock-input" class="deck-query">
+                <span>/mnt/data/ba</span><span class="caret"></span><span class="ghost">iduNetdiskDownload/</span>
+              </div>
+              <span id="mock-count" class="deck-count mono">2 MATCHES</span>
+              <span class="keycap mono">ESC</span>
+            </div>
+            <div id="mock-sec" class="deck-sec mono">DIR · /mnt/data</div>
+            <div id="mock-list" class="deck-list"></div>
+            <div id="mock-footer" class="deck-footer mono">
+              <span><span class="reg-square sm"></span> ↑↓ SELECT · ↵ OPEN · → COMPLETE · CTRL+H HIDDEN · TAB · ESC</span>
+              <span id="mock-mode-lbl">FILES</span>
+            </div>
+          </div>
+
+          <div class="terminal-column">
+            <div class="term-mock">
+              <div class="term-head mono">
+                <span>KITTY · FISH + LIVE OKLCH STARSHIP</span>
+                <span>~/.config/sigv/starship.toml</span>
+              </div>
+              <div class="term-body mono">
+                <div class="term-line">
+                  <span class="t-vivid">■</span>
+                  <span class="t-bold">~/d/r/sigv</span>
+                  <span class="t-dim">·</span>
+                  <span class="t-sec">main</span>
+                  <span class="t-vivid">*</span>
+                  <span class="t-dim">· rs v1.100.1</span>
+                  <span class="t-bold">❯</span>
+                  <span>sigv doctor</span>
+                </div>
+                <div class="term-out t-dim">
+                  [ok] wayland: wlr-layer-shell, ext-background-effect, ext-session-lock, gamma-control<br />
+                  [ok] dbus: UPower, login1, NetworkManager, BlueZ Agent1, MPRIS, Notifications<br />
+                  [ok] daemon: cli.sock alive · backend=niri · idle_wakeups=0<br />
+                  <span class="t-vivid">READY</span>
+                </div>
+                <div class="term-line">
+                  <span class="t-vivid">■</span>
+                  <span class="t-bold">~/d/r/sigv</span>
+                  <span class="t-dim">·</span>
+                  <span class="t-sec">main</span>
+                  <span class="t-dim">· rs v1.100.1</span>
+                  <span class="t-bold">❯</span>
+                  <span>sigv update --check</span>
+                </div>
+                <div class="term-out t-dim">
+                  [install] installed: 0.1.8<br />
+                  [install] latest:    0.1.8<br />
+                  [install] SIGV 0.1.8 is up to date
+                </div>
+              </div>
+            </div>
+
+            <div class="surface-table mono">
+              <div class="st-row"><span>Mod+Space</span><span>Command Deck Launcher</span></div>
+              <div class="st-row"><span>Mod+A</span><span>12-Col Spatial Dashboard</span></div>
+              <div class="st-row"><span>Mod+C</span><span>Control Center (Audio · Wi-Fi · BT · Power)</span></div>
+              <div class="st-row"><span>Mod+N</span><span>Inbox (Notifications · Calendar · Weather)</span></div>
+              <div class="st-row"><span>Mod+Shift+M</span><span>Media Player (Per-Track OKLCH Chroma)</span></div>
+              <div class="st-row"><span>Mod+I</span><span>11-Domain Settings Workbench</span></div>
+              <div class="st-row"><span>Mod+Shift+L</span><span>Two-Stage Session Lock</span></div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="install" class="section">
+      <div class="container">
+        <div class="section-head">
+          <span class="section-num mono">03</span>
+          <h2>INSTALL &amp; BUILD</h2>
+          <span class="section-tag mono">ARCH LINUX PREBUILT OR SOURCE</span>
+        </div>
+
+        <div class="code-panel">
+          <div class="code-tabs mono">
+            <button class="code-tab is-active" data-code="arch" type="button">ARCH RELEASE BUNDLE</button>
+            <button class="code-tab" data-code="update" type="button">SELF-UPDATE</button>
+            <button class="code-tab" data-code="source" type="button">BUILD FROM SOURCE</button>
+            <button id="copy-code" class="copy-btn" type="button">COPY</button>
+          </div>
+          <pre id="code-block" class="mono"></pre>
+        </div>
+      </div>
+    </section>
+
+    <section id="docs" class="section">
+      <div class="container">
+        <div class="section-head">
+          <span class="section-num mono">04</span>
+          <h2>DOCUMENTATION</h2>
+          <span class="section-tag mono">GUIDES · SPECS · SECURITY</span>
+        </div>
+
+        <div class="doc-grid">
+          <a class="doc-card" href="https://github.com/mqf080-bit/sigv/blob/main/docs/GETTING_STARTED.md" target="_blank" rel="noreferrer">
+            <span class="doc-kicker mono">GUIDE</span>
+            <strong>Getting Started</strong>
+            <span>First install, Niri startup, launcher modes, updates &amp; troubleshooting.</span>
+          </a>
+          <a class="doc-card" href="https://github.com/mqf080-bit/sigv/blob/main/docs/KEYBINDINGS.md" target="_blank" rel="noreferrer">
+            <span class="doc-kicker mono">REFERENCE</span>
+            <strong>Default Keybindings</strong>
+            <span>Complete Mod/Super shortcut map shipped in sigv-session.kdl.</span>
+          </a>
+          <a class="doc-card" href="https://github.com/mqf080-bit/sigv/blob/main/contrib/install/README.md" target="_blank" rel="noreferrer">
+            <span class="doc-kicker mono">PACKAGING</span>
+            <strong>Installer &amp; Uninstall</strong>
+            <span>VM bootstrap, KDE coexistence, --sync-binds, NiriMod, and safe removal.</span>
+          </a>
+          <a class="doc-card" href="https://github.com/mqf080-bit/sigv/blob/main/docs/ARCHITECTURE.md" target="_blank" rel="noreferrer">
+            <span class="doc-kicker mono">INTERNALS</span>
+            <strong>Architecture</strong>
+            <span>9-crate layout, Zero-Idle event loop, IPC contracts, and render pipeline.</span>
+          </a>
+          <a class="doc-card" href="https://github.com/mqf080-bit/sigv/blob/main/CONTRIBUTING.md" target="_blank" rel="noreferrer">
+            <span class="doc-kicker mono">OPEN SOURCE</span>
+            <strong>Contributing</strong>
+            <span>Local dev workflow, nested Niri sandbox, invariants, and PR checklist.</span>
+          </a>
+          <a class="doc-card" href="https://github.com/mqf080-bit/sigv/blob/main/SECURITY.md" target="_blank" rel="noreferrer">
+            <span class="doc-kicker mono">TRUST</span>
+            <strong>Security Policy</strong>
+            <span>PAM lock boundary, scoped BlueZ Agent1, fail-closed checksums, and disclosure.</span>
+          </a>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer mono">
+    <div class="container footer-inner">
+      <span><span class="reg-square sm"></span> SIGV · SIGNAL · VECTOR · VELOCITY</span>
+      <div class="footer-links">
+        <a href="https://github.com/mqf080-bit/sigv" target="_blank" rel="noreferrer">GITHUB</a>
+        <a href="https://github.com/mqf080-bit/sigv/blob/main/CHANGELOG.md" target="_blank" rel="noreferrer">CHANGELOG</a>
+        <a href="https://github.com/mqf080-bit/sigv/blob/main/LICENSE" target="_blank" rel="noreferrer">MIT LICENSE</a>
+      </div>
+    </div>
+  </footer>
+
+  <script src="app.js"></script>
+</body>
+</html>

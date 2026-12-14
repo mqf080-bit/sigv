@@ -1,0 +1,62 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check-and-test:
+    name: Clippy, Tests & Shell Lint
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install system libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            libwayland-dev \
+            libxkbcommon-dev \
+            libfontconfig1-dev \
+            fonts-dejavu-core \
+            dbus
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Validate shell scripts
+        run: |
+          bash -n \
+            contrib/install/install.sh \
+            contrib/install/update.sh \
+            contrib/install/uninstall.sh \
+            contrib/install/bootstrap-arch-vm.sh \
+            contrib/niri/sigv-idle \
+            contrib/niri/sigv-bt-keyboard \
+            dev/refresh-shell.sh \
+            dev/reload-daemon.sh \
+            dev/release.sh
+
+      - name: Clippy (-D warnings)
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Workspace test suite (with isolated D-Bus session)
+        run: |
+          export XDG_RUNTIME_DIR="${RUNNER_TEMP}/sigv-xdg-runtime"
+          mkdir -p "$XDG_RUNTIME_DIR"
+          chmod 700 "$XDG_RUNTIME_DIR"
+          dbus-run-session -- cargo test --workspace --locked
