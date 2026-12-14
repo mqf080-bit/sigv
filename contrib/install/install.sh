@@ -51,7 +51,7 @@ Options:
                        Back up and replace an existing Niri config with the SIGV default.
   --sync-binds         Replace only the existing Niri `binds {}` block with the full
                        SIGV/host-reference keymap; keep outputs, input, layout, and rules.
-  --restart            Restart sigv-daemon after an update when it is running.
+  --restart            Restart sigv-daemon after install/update (starts it if stopped).
   --yes                Pass --noconfirm to pacman.
   --dry-run            Print the plan without changing anything.
   -h, --help           Show this message.
@@ -821,11 +821,57 @@ restart_if_requested() {
     [[ "$RESTART" -eq 1 ]] || return 0
     local sigv="$PREFIX/bin/sigv"
     [[ -x "$sigv" ]] || return 0
+
+    local runtime_dir
+    if [[ -n "${SIGV_RUNTIME_DIR:-}" ]]; then
+        runtime_dir="$SIGV_RUNTIME_DIR"
+    elif [[ -n "${XDG_RUNTIME_DIR:-}" ]]; then
+        runtime_dir="$XDG_RUNTIME_DIR/sigv"
+    else
+        runtime_dir="/tmp/sigv-runtime"
+    fi
+    local runtime_lock="$runtime_dir/daemon.lock"
+
     if "$sigv" ping >/dev/null 2>&1; then
         log "restarting sigv-daemon"
         "$sigv" shutdown || true
-        sleep 0.4
-        setsid -f sh -c 'exec "$1/bin/sigv-daemon" >>"$HOME/.cache/sigv-daemon.log" 2>&1' _ "$PREFIX" >/dev/null 2>&1 || true
+        # The new daemon takes daemon.lock before it can serve; a fixed sleep raced the
+        # old instance's shutdown and made the replacement exit immediately. Wait for the
+        # old instance to release the lock instead.
+        local waited=0
+        while (( waited < 50 )); do
+            if command -v flock >/dev/null 2>&1; then
+                if flock -n "$runtime_lock" true 2>/dev/null; then
+                    break
+                fi
+            elif ! "$sigv" ping >/dev/null 2>&1; then
+                break
+            fi
+            sleep 0.1
+            waited=$((waited + 1))
+        done
+        if command -v flock >/dev/null 2>&1 && ! flock -n "$runtime_lock" true 2>/dev/null; then
+            warn "old sigv-daemon still holds $runtime_lock; not starting a second instance"
+            return 0
+        fi
+    else
+        log "starting sigv-daemon"
+    fi
+
+    setsid -f sh -c 'exec "$1/bin/sigv-daemon" >>"$HOME/.cache/sigv-daemon.log" 2>&1' _ "$PREFIX" >/dev/null 2>&1 || true
+
+    local started=0
+    for _ in $(seq 1 50); do
+        if "$sigv" ping >/dev/null 2>&1; then
+            started=1
+            break
+        fi
+        sleep 0.1
+    done
+    if [[ "$started" -eq 1 ]]; then
+        log "sigv-daemon is running"
+    else
+        warn "sigv-daemon did not come up; see ~/.cache/sigv-daemon.log"
     fi
 }
 
