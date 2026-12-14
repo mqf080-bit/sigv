@@ -3,6 +3,16 @@
 All notable changes to SIGV are documented here. This project follows
 [Semantic Versioning](https://semver.org/).
 
+## [0.1.6] - 2026-12-14
+
+### Fixed
+
+- `install.sh` / `update.sh --restart` no longer races the old daemon's shutdown: it waits
+  for `daemon.lock` to be released before starting the replacement, starts the daemon when
+  it was stopped, and verifies `sigv ping` before reporting success. This fixes the
+  `another sigv-daemon instance already holds ...` failure that could leave the session
+  without a daemon after updating.
+
 ## [0.1.5] - 2026-12-14
 
 Security hardening follow-up to v0.1.4.

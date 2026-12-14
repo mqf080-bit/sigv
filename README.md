@@ -13,12 +13,12 @@ Download the latest release bundle from
 [GitHub Releases](https://github.com/mqf080-bit/sigv/releases/latest):
 
 ```bash
-curl -fLO https://github.com/mqf080-bit/sigv/releases/latest/download/sigv-0.1.5-x86_64.tar.gz
+curl -fLO https://github.com/mqf080-bit/sigv/releases/latest/download/sigv-0.1.6-x86_64.tar.gz
 curl -fLO https://github.com/mqf080-bit/sigv/releases/latest/download/sha256sums.txt
 sha256sum -c sha256sums.txt
 
-tar -xzf sigv-0.1.5-x86_64.tar.gz
-cd sigv-0.1.5-x86_64
+tar -xzf sigv-0.1.6-x86_64.tar.gz
+cd sigv-0.1.6-x86_64
 
 ./install.sh --with-session --yes   # fresh Arch/Niri session
 # ./install.sh --with-session --with-nirimod --yes  # optional NiriMod 0.5.0
@@ -45,9 +45,9 @@ See [`CHANGELOG.md`](CHANGELOG.md) for the release notes.
 - [installer documentation](https://github.com/mqf080-bit/sigv/blob/main/contrib/install/README.md) — installer, update,
   uninstall, VM bootstrap, and NiriMod.
 
-## Current Release: `v0.1.5`
+## Current Release: `v0.1.6`
 
-`v0.1.5` is the current Arch Linux + Niri security hardening release: `org.bluez.Agent1` requests are scoped to the device selected in Settings (no system-wide default agent), the lock helper rejects empty-password accounts, and the Wi-Fi fallback `passwd-file` requires a private `XDG_RUNTIME_DIR`. It builds on `v0.1.4` (native `zbus` BlueZ, D-Bus signal/RPC separation, suspend/lid reliability, live `sigv-idle` reload, Dashboard battery ETA, notification signals). Earlier releases are recorded in [`CHANGELOG.md`](CHANGELOG.md). The `design-v1.0` visual, motion, and surface baseline remains
+`v0.1.6` is the current Arch Linux + Niri hotfix: `install.sh`/`update.sh --restart` now waits for the old daemon to release `daemon.lock` and starts it when stopped, fixing the v0.1.5 update race. It keeps the security hardening from `v0.1.5` and the native `zbus` BlueZ, D-Bus signal/RPC separation, suspend/lid reliability, live `sigv-idle` reload, Dashboard battery ETA, and notification signals from `v0.1.4`. Earlier releases are recorded in [`CHANGELOG.md`](CHANGELOG.md). The `design-v1.0` visual, motion, and surface baseline remains
 locked:
 
 - **Design Constitution (`design/`)**
