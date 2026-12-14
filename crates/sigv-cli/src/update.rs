@@ -14,9 +14,6 @@ pub fn run(check: bool, force: bool, no_restart: bool) -> Result<i32, String> {
     cmd.arg(&script);
     if check {
         cmd.arg("--check");
-        if force {
-            cmd.arg("--force");
-        }
     } else {
         cmd.arg("--latest");
         if force {

@@ -1304,7 +1304,14 @@ impl DaemonState {
                 let _ = self.compositor.focus_window(id);
             }
             LauncherAction::NiriRawAction(val) => {
-                let _ = self.compositor.send_raw_action(&val);
+                if let Err(err) = self.compositor.send_raw_action(&val) {
+                    self.push_system_toast(
+                        "SIGV · NIRI",
+                        "Action Failed",
+                        err.to_string(),
+                        Instant::now(),
+                    );
+                }
             }
             LauncherAction::ToggleDashboard => {
                 let _ = self.toggle_surface("dashboard");
@@ -1369,7 +1376,7 @@ impl DaemonState {
             LauncherAction::CopyClipboard(value) => copy_to_wayland_clipboard(&value),
             LauncherAction::RunSigv(args) => {
                 let command = format!("sigv {}", args.join(" "));
-                if let Err(err) = spawn_sigv_command(&args) {
+                if let Err(err) = spawn_sigv_command(&args, &self.runtime_dir, &self.config_dir) {
                     self.push_system_toast(
                         "SIGV · COMMAND",
                         "Command Failed",
@@ -1380,7 +1387,18 @@ impl DaemonState {
             }
             LauncherAction::RunSigvTerminal(args) => {
                 let command = format!("sigv {}", args.join(" "));
-                if let Err(err) = spawn_sigv_in_terminal(&args) {
+                let is_mutating_update = args.first().map(String::as_str) == Some("update")
+                    && !args.iter().any(|a| a == "--check");
+                if is_mutating_update && std::env::var_os("SIGV_ISOLATED").is_some() {
+                    self.push_system_toast(
+                        "SIGV · UPDATE",
+                        "Blocked in Sandbox",
+                        "Host self-update is disabled while SIGV_ISOLATED=1 is active.".into(),
+                        Instant::now(),
+                    );
+                } else if let Err(err) =
+                    spawn_sigv_in_terminal(&args, &self.runtime_dir, &self.config_dir)
+                {
                     self.push_system_toast(
                         "SIGV · COMMAND",
                         "Terminal Unavailable",

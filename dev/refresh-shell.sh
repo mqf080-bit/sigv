@@ -75,7 +75,13 @@ if [[ "$DO_INSTALL" == "1" ]]; then
     rm -rf "$DATA_DIR/helpers"
     tar -C "$REPO_ROOT/helpers" --exclude=.venv --exclude=__pycache__ --exclude='*.pyc' -cf - . \
         | tar -C "$DATA_DIR" -xf - --one-top-level=helpers
-    echo "[refresh] installed binaries -> $PREFIX/bin and helpers -> $DATA_DIR/helpers"
+    SCRIPTS_DIR="$PREFIX/share/sigv/scripts"
+    mkdir -p "$SCRIPTS_DIR"
+    for script in install.sh update.sh; do
+        install -m755 "$REPO_ROOT/contrib/install/$script" "$SCRIPTS_DIR/.$script.new.$$"
+        mv -f -- "$SCRIPTS_DIR/.$script.new.$$" "$SCRIPTS_DIR/$script"
+    done
+    echo "[refresh] installed binaries -> $PREFIX/bin, helpers -> $DATA_DIR/helpers, scripts -> $SCRIPTS_DIR"
 fi
 if [[ "$NO_RESTART" == "1" ]]; then
     echo "[refresh] --no-restart: install/build complete; shell left running"
@@ -111,38 +117,63 @@ if command -v systemctl >/dev/null 2>&1 && systemctl --user is-active --quiet "$
     systemctl --user restart "$SERVICE"
 else
     echo "[refresh] stopping current daemon (if any)"
+    LOCK_FILE="$RUNTIME_DIR/daemon.lock"
     if [[ -S "$RUNTIME_DIR/cli.sock" ]]; then
         "$SIGV_BIN" --runtime-dir "$RUNTIME_DIR" shutdown >/dev/null 2>&1 || true
-        sleep 0.2
     fi
+    # Wait for graceful shutdown to release daemon.lock before sending SIGTERM.
+    waited=0
+    while (( waited < 25 )); do
+        if command -v flock >/dev/null 2>&1; then
+            if flock -n "$LOCK_FILE" true 2>/dev/null; then
+                break
+            fi
+        elif ! pgrep -x sigv-daemon >/dev/null 2>&1; then
+            break
+        fi
+        sleep 0.1
+        waited=$((waited + 1))
+    done
     if pgrep -x sigv-daemon >/dev/null 2>&1; then
         pkill -TERM -x sigv-daemon 2>/dev/null || true
-        sleep 0.2
+        waited=0
+        while (( waited < 25 )); do
+            if command -v flock >/dev/null 2>&1; then
+                if flock -n "$LOCK_FILE" true 2>/dev/null; then
+                    break
+                fi
+            elif ! pgrep -x sigv-daemon >/dev/null 2>&1; then
+                break
+            fi
+            sleep 0.1
+            waited=$((waited + 1))
+        done
     fi
+    if command -v flock >/dev/null 2>&1 && ! flock -n "$LOCK_FILE" true 2>/dev/null; then
+        echo "[refresh] old sigv-daemon still holds $LOCK_FILE; aborting start" >&2
+        exit 1
+    fi
+    rm -f -- "$RUNTIME_DIR/cli.sock"
     LOG="$RUNTIME_DIR/daemon.log"
     echo "[refresh] starting $DAEMON_BIN (log: $LOG)"
     nohup "$DAEMON_BIN" >"$LOG" 2>&1 &
     echo $! > "$RUNTIME_DIR/daemon.pid"
 fi
 
+alive=0
 for _ in $(seq 1 50); do
-    if [[ -S "$RUNTIME_DIR/cli.sock" ]]; then
+    if "$SIGV_BIN" --runtime-dir "$RUNTIME_DIR" ping >/dev/null 2>&1; then
+        alive=1
         break
     fi
     sleep 0.1
 done
-if [[ ! -S "$RUNTIME_DIR/cli.sock" ]]; then
-    echo "[refresh] daemon socket did not appear; tail $RUNTIME_DIR/daemon.log" >&2
+if [[ "$alive" -eq 1 ]]; then
+    echo "[refresh] daemon is alive"
+else
+    echo "[refresh] daemon is not answering ping; tail $RUNTIME_DIR/daemon.log:" >&2
+    tail -n 30 "$RUNTIME_DIR/daemon.log" >&2 || true
     exit 1
-fi
-
-if [[ -x "$SIGV_BIN" ]]; then
-    if "$SIGV_BIN" --runtime-dir "$RUNTIME_DIR" ping >/dev/null 2>&1; then
-        echo "[refresh] daemon is alive"
-    else
-        echo "[refresh] daemon is not answering ping; check $RUNTIME_DIR/daemon.log" >&2
-        exit 1
-    fi
 fi
 if [[ "$DO_INSTALL" == "1" && -x "$PREFIX/bin/sigv-idle" ]]; then
     "$PREFIX/bin/sigv-idle" --restart >/dev/null 2>&1 || true

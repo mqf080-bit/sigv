@@ -18,7 +18,8 @@ REPO_SLUG="${SIGV_REPO_SLUG:-mqf080-bit/sigv}"
 NIRIMOD_REPO="${SIGV_NIRIMOD_REPO:-https://github.com/srinivasr/nirimod}"
 # NiriMod 0.5.0 (2026-12-08). Keep the installer pinned; upstream main can move.
 NIRIMOD_COMMIT="${SIGV_NIRIMOD_COMMIT:-cacb543eabeb09f5a43a48cc764001294e3903b6}"
-PREFIX_EXPLICIT="${PREFIX:+1}"
+PREFIX_EXPLICIT=0
+[[ -n "${PREFIX:-}" ]] && PREFIX_EXPLICIT=1
 PREFIX="${PREFIX:-$HOME/.local}"
 WITH_SESSION=0
 WITH_NIRIMOD=0
@@ -131,12 +132,8 @@ cleanup() {
 trap cleanup EXIT
 
 ROOT_CMD=()
-if [[ "$EUID" -eq 0 ]]; then
-    ROOT_CMD=()
-elif command -v sudo >/dev/null 2>&1; then
+if [[ "$EUID" -ne 0 ]] && command -v sudo >/dev/null 2>&1; then
     ROOT_CMD=(sudo)
-else
-    die "sudo is required for --with-session / package installation"
 fi
 
 need_cmd() {
@@ -144,7 +141,14 @@ need_cmd() {
 }
 
 run_root() {
-    printf '[install] root: %q ' "${ROOT_CMD[@]}" 2>/dev/null || true
+    if [[ "$EUID" -ne 0 && ${#ROOT_CMD[@]} -eq 0 ]]; then
+        die "sudo is required for --with-session / package installation"
+    fi
+    if [[ ${#ROOT_CMD[@]} -gt 0 ]]; then
+        printf '[install] root: %q ' "${ROOT_CMD[@]}"
+    else
+        printf '[install] root: '
+    fi
     printf '%q ' "$@"
     printf '\n'
     "${ROOT_CMD[@]}" "$@"
@@ -232,8 +236,17 @@ installed_version() {
     fi
 }
 
+binary_version_fallback() {
+    local sigv_bin="$PREFIX/bin/sigv"
+    if [[ -x "$sigv_bin" ]]; then
+        "$sigv_bin" --version 2>/dev/null | awk '{print $2; exit}' || true
+    fi
+}
+
 version_from_asset_url() {
-    local name="${1##*/}"
+    local clean="${1%%\?*}"
+    clean="${clean%%#*}"
+    local name="${clean##*/}"
     printf '%s' "$name" | sed -n 's/^sigv-\(.*\)-x86_64\.tar\.gz$/\1/p'
 }
 
@@ -257,14 +270,16 @@ resolve_latest_release() {
     local api json url sums_url tag
     api="https://api.github.com/repos/$REPO_SLUG/releases/latest"
     log "resolving latest GitHub release for $REPO_SLUG"
-    json="$(curl -fsSL "$api")" || die "cannot query GitHub releases"
+    json="$(curl -fsSL --connect-timeout 20 --max-time 60 "$api")" || die "cannot query GitHub releases"
     url="$(printf '%s' "$json" | grep -oE '"browser_download_url"[[:space:]]*:[[:space:]]*"[^"]+"' \
         | grep -oE 'https://[^"]+' | grep -E 'x86_64\.tar\.gz$' | head -1 || true)"
     sums_url="$(printf '%s' "$json" | grep -oE '"browser_download_url"[[:space:]]*:[[:space:]]*"[^"]+"' \
         | grep -oE 'https://[^"]+' | grep -E 'sha256sums\.txt$' | head -1 || true)"
     [[ -n "$url" ]] || die "no x86_64 release tarball found; pass --release-url"
     if [[ -z "$sums_url" && "$url" == https://* ]]; then
-        sums_url="${url%/*}/sha256sums.txt"
+        local clean_url="${url%%\?*}"
+        clean_url="${clean_url%%#*}"
+        sums_url="${clean_url%/*}/sha256sums.txt"
     fi
     tag="$(printf '%s' "$json" | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -1)"
     LATEST_VERSION="$(version_from_asset_url "$url")"
@@ -277,10 +292,18 @@ resolve_latest_release() {
 
 check_latest_release() {
     resolve_latest_release
-    local installed latest cmp
+    local installed latest cmp from_binary=0
     installed="$(installed_version)"
+    if [[ -z "$installed" || "$installed" == "unknown" ]]; then
+        installed="$(binary_version_fallback)"
+        [[ -n "$installed" ]] && from_binary=1
+    fi
     latest="$LATEST_VERSION"
-    log "installed: ${installed:-not installed}"
+    if [[ "$from_binary" -eq 1 ]]; then
+        log "installed: $installed (from $PREFIX/bin/sigv; no install manifest)"
+    else
+        log "installed: ${installed:-not installed}"
+    fi
     log "latest:    ${latest:-unknown}"
     if [[ -z "$installed" || "$installed" == "unknown" ]]; then
         warn "no installed SIGV version found in $MANIFEST"
@@ -330,19 +353,26 @@ download_release() {
         LATEST_VERSION="$(version_from_asset_url "$url")"
         LATEST_TARBALL_URL="$url"
     fi
-    if [[ -z "$sums_url" && "$url" == https://* ]]; then
-        sums_url="${url%/*}/sha256sums.txt"
+    local clean_url="${url%%\?*}"
+    clean_url="${clean_url%%#*}"
+    if [[ -z "$sums_url" && "$clean_url" == https://* ]]; then
+        sums_url="${clean_url%/*}/sha256sums.txt"
     fi
-    TARBALL="$TMP_DIR/${url##*/}"
+    if [[ "$DRY_RUN" -eq 1 ]]; then
+        LATEST_TARBALL_URL="$url"
+        LATEST_SUMS_URL="$sums_url"
+        return 0
+    fi
+    TARBALL="$TMP_DIR/${clean_url##*/}"
     log "downloading $url"
-    curl -fL --retry 3 --connect-timeout 20 -o "$TARBALL" "$url"
+    curl -fL --retry 3 --connect-timeout 20 --max-time 600 -o "$TARBALL" "$url"
 
     if [[ -n "$EXPECTED_SHA256" ]]; then
         local actual
         actual="$(sha256sum "$TARBALL" | awk '{print $1}')"
         [[ "$actual" == "$EXPECTED_SHA256" ]] || die "sha256 mismatch: expected $EXPECTED_SHA256, got $actual"
     elif [[ -n "$sums_url" ]]; then
-        curl -fsSL "$sums_url" -o "$TMP_DIR/sha256sums.txt" \
+        curl -fsSL --connect-timeout 20 --max-time 60 "$sums_url" -o "$TMP_DIR/sha256sums.txt" \
             || die "failed to download release checksums ($sums_url); pass --sha256 explicitly if mirroring"
         [[ -s "$TMP_DIR/sha256sums.txt" ]] || die "downloaded sha256sums.txt is empty"
         (cd "$TMP_DIR" && sha256sum -c sha256sums.txt --ignore-missing) \
@@ -364,6 +394,9 @@ resolve_bundle() {
             BUNDLE_DIR="$(cd "$BUNDLE_DIR" && pwd)"
         elif [[ -f "$BUNDLE_DIR" && "$BUNDLE_DIR" == *.tar.gz ]]; then
             TARBALL="$BUNDLE_DIR"
+            if [[ "$DRY_RUN" -eq 1 ]]; then
+                return 0
+            fi
             if [[ -n "$EXPECTED_SHA256" ]]; then
                 local actual
                 actual="$(sha256sum "$TARBALL" | awk '{print $1}')"
@@ -963,38 +996,60 @@ restart_if_requested() {
         runtime_dir="/tmp/sigv-runtime"
     fi
     local runtime_lock="$runtime_dir/daemon.lock"
+    local sigv_cmd=("$sigv" --runtime-dir "$runtime_dir")
 
-    if "$sigv" ping >/dev/null 2>&1; then
-        log "restarting sigv-daemon"
-        "$sigv" shutdown || true
-        # The new daemon takes daemon.lock before it can serve; a fixed sleep raced the
-        # old instance's shutdown and made the replacement exit immediately. Wait for the
-        # old instance to release the lock instead.
-        local waited=0
-        while (( waited < 50 )); do
-            if command -v flock >/dev/null 2>&1; then
-                if flock -n "$runtime_lock" true 2>/dev/null; then
-                    break
-                fi
-            elif ! "$sigv" ping >/dev/null 2>&1; then
-                break
-            fi
-            sleep 0.1
-            waited=$((waited + 1))
-        done
-        if command -v flock >/dev/null 2>&1 && ! flock -n "$runtime_lock" true 2>/dev/null; then
-            warn "old sigv-daemon still holds $runtime_lock; not starting a second instance"
-            return 0
-        fi
-    else
-        log "starting sigv-daemon"
+    # Restart running sigv-idle supervisor so updated idle policy script takes effect.
+    if [[ -x "$PREFIX/bin/sigv-idle" ]]; then
+        "$PREFIX/bin/sigv-idle" --restart >/dev/null 2>&1 || true
     fi
 
-    setsid -f sh -c 'exec "$1/bin/sigv-daemon" >>"$HOME/.cache/sigv-daemon.log" 2>&1' _ "$PREFIX" >/dev/null 2>&1 || true
+    # When sigv-daemon is managed by systemd user service, restart through systemd so
+    # we do not spawn an unmanaged duplicate or get killed mid-update before relaunch.
+    if command -v systemctl >/dev/null 2>&1 \
+        && systemctl --user is-active --quiet sigv-daemon.service 2>/dev/null; then
+        log "restarting systemd user unit sigv-daemon.service"
+        systemctl --user restart --no-block sigv-daemon.service || true
+    else
+        if "${sigv_cmd[@]}" ping >/dev/null 2>&1; then
+            log "restarting sigv-daemon"
+            "${sigv_cmd[@]}" shutdown || true
+            # The new daemon takes daemon.lock before it can serve; a fixed sleep raced the
+            # old instance's shutdown and made the replacement exit immediately. Wait for the
+            # old instance to release the lock instead.
+            local waited=0
+            while (( waited < 50 )); do
+                if command -v flock >/dev/null 2>&1; then
+                    if flock -n "$runtime_lock" true 2>/dev/null; then
+                        break
+                    fi
+                elif ! "${sigv_cmd[@]}" ping >/dev/null 2>&1; then
+                    break
+                fi
+                sleep 0.1
+                waited=$((waited + 1))
+            done
+            if command -v flock >/dev/null 2>&1 && ! flock -n "$runtime_lock" true 2>/dev/null; then
+                warn "old sigv-daemon still holds $runtime_lock; not starting a second instance"
+                return 0
+            fi
+        elif [[ -z "${WAYLAND_DISPLAY:-}" ]]; then
+            log "WAYLAND_DISPLAY is unset; skipping sigv-daemon start"
+            return 0
+        else
+            log "starting sigv-daemon"
+        fi
+
+        if [[ -z "${WAYLAND_DISPLAY:-}" ]]; then
+            log "WAYLAND_DISPLAY is unset; skipping sigv-daemon start"
+            return 0
+        fi
+        mkdir -p "$HOME/.cache"
+        setsid -f sh -c 'exec "$1/bin/sigv-daemon" >>"$HOME/.cache/sigv-daemon.log" 2>&1' _ "$PREFIX" >/dev/null 2>&1 || true
+    fi
 
     local started=0
     for _ in $(seq 1 50); do
-        if "$sigv" ping >/dev/null 2>&1; then
+        if "${sigv_cmd[@]}" ping >/dev/null 2>&1; then
             started=1
             break
         fi
@@ -1057,6 +1112,9 @@ main() {
     if [[ "$CHECK_ONLY" -eq 1 && ( -n "$BUNDLE_DIR" || -n "$RELEASE_URL" ) ]]; then
         die "--check compares with the latest GitHub release and cannot be combined with --bundle/--release-url"
     fi
+    if [[ "$CHECK_ONLY" -eq 1 && "$FORCE" -eq 1 ]]; then
+        die "--force cannot be combined with --check"
+    fi
     if [[ "$LATEST" -eq 1 && -n "$BUNDLE_DIR" ]]; then
         die "--latest cannot be combined with --bundle"
     fi
@@ -1078,7 +1136,8 @@ main() {
     fi
 
     if [[ "$DRY_RUN" -eq 1 ]]; then
-        log "bundle: $BUNDLE_DIR"
+        log "bundle: ${BUNDLE_DIR:-${LATEST_TARBALL_URL:-${TARBALL:-unresolved}}}"
+        [[ -n "$LATEST_VERSION" ]] && log "version: $LATEST_VERSION"
         log "prefix: $PREFIX"
         [[ "$WITH_SESSION" -eq 1 ]] && log "session packages: ${PACKAGES[*]}"
         [[ "$WITH_NIRIMOD" -eq 1 ]] && log "NiriMod: pinned $NIRIMOD_COMMIT + user-local uv environment"
@@ -1099,8 +1158,8 @@ main() {
         sync_existing_niri_binds
     fi
     install_nirimod
-    restart_if_requested
     write_manifest
+    restart_if_requested
 
     log "done"
     if [[ "$WITH_SESSION" -eq 1 ]]; then

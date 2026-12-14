@@ -13,6 +13,7 @@
 //! - 100% preservation of native Fcitx5 Chinese IME (`zwp_text_input_v3` preedit underline +
 //!   caret cursor rect), static non-blinking `2px` Signal Blade caret, and `.desktop` indexing
 
+use std::ffi::OsString;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -41,8 +42,10 @@ use sigv_render::wayland::{
 use sigv_render::{PhysicalRect, SurfaceId, snap_hairline_px};
 
 use crate::files::{
-    FileCandidate, FileIndex, FileScanHandle, FilesQuery, MAX_FILE_SEARCH_RESULTS, ScanOutcome,
-    ScanPoll, fuzzy_text_score, parse_query, search_index, spawn_scan,
+    FileCandidate, FileIndex, FileQueryHandle, FileScanHandle, FileSearchHits, FilesQuery,
+    MAX_FILE_SEARCH_RESULTS, ScanOutcome, ScanPoll, fuzzy_text_score, is_explicit_path,
+    list_directory_entries, parse_query, search_index_filtered, spawn_scan, spawn_search_query,
+    term_requests_hidden,
 };
 
 /// Canonical launcher label shared by the pin, running-window rows, and commands.
@@ -184,6 +187,17 @@ enum LauncherPhase {
     Exiting,
 }
 
+/// Indexes above this entry count match off the Wayland UI thread so rapid typing
+/// stays strictly non-blocking even on 250k-file trees.
+const ASYNC_FILE_QUERY_THRESHOLD: usize = 10_000;
+
+struct CachedFileHits {
+    root: PathBuf,
+    term: String,
+    include_hidden: bool,
+    hits: FileSearchHits,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 enum FilesSearchPhase {
     #[default]
@@ -220,10 +234,13 @@ pub struct LauncherController {
     refresh_apps_on_open: bool,
     apps: Vec<DesktopApp>,
     files_hidden: bool,
-    files_index: Option<FileIndex>,
+    files_index: Option<Arc<FileIndex>>,
     files_scan: Option<FileScanHandle>,
     files_pending: Option<PendingFileScan>,
+    files_query: Option<FileQueryHandle>,
+    files_cached_hits: Option<CachedFileHits>,
     files_phase: FilesSearchPhase,
+    files_browse_dir: Option<PathBuf>,
     files_last_query: String,
     files_total_matches: usize,
     files_wake: Option<Arc<dyn Fn() + Send + Sync>>,
@@ -261,7 +278,10 @@ impl Default for LauncherController {
             files_index: None,
             files_scan: None,
             files_pending: None,
+            files_query: None,
+            files_cached_hits: None,
             files_phase: FilesSearchPhase::Idle,
+            files_browse_dir: None,
             files_last_query: String::new(),
             files_total_matches: 0,
             files_wake: None,
@@ -449,18 +469,22 @@ impl LauncherController {
     }
 
     fn reset_file_search(&mut self) {
-        // Dropping the handle flips its cancellation flag and stops the worker after
-        // its current directory entry. No thread, timer, or index survives Files mode.
+        // Dropping the handles flips their cancellation flags and stops background workers
+        // promptly. No thread, timer, or index survives Files mode.
         self.files_scan = None;
         self.files_index = None;
         self.files_pending = None;
+        self.files_query = None;
+        self.files_cached_hits = None;
         self.files_phase = FilesSearchPhase::Idle;
+        self.files_browse_dir = None;
         self.files_total_matches = 0;
     }
 
     fn cancel_file_scan(&mut self) {
         self.files_scan = None;
         self.files_pending = None;
+        self.files_query = None;
     }
 
     fn files_search_busy(&self) -> bool {
@@ -471,12 +495,13 @@ impl LauncherController {
     }
 
     fn files_effective_hidden(&self, query: &str) -> bool {
-        // A leading dot is the explicit "include dot-directories" gesture; Ctrl+H
-        // toggles the same state for the current launcher session.
-        self.files_hidden || query.starts_with('.')
+        // A leading dot on any search term component (including scoped queries like
+        // `~/project/.../.env`) enables dot-directories; Ctrl+H toggles the same state
+        // for the current launcher session without touching disk.
+        self.files_hidden || files_query_requests_hidden(query)
     }
 
-    fn sync_file_search(&mut self) {
+    fn sync_file_search(&mut self) -> Option<(PathBuf, FilesQuery)> {
         let query = self.effective_query().to_string();
         if !self.is_open_or_entering() || self.effective_mode() != LauncherMode::Files {
             if self.files_index.is_some()
@@ -487,30 +512,34 @@ impl LauncherController {
                 self.reset_file_search();
             }
             self.files_last_query.clear();
-            return;
+            return None;
         }
 
         let query_changed = query != self.files_last_query;
         let now = Instant::now();
         let deadline = now + Duration::from_millis(FILE_SEARCH_DEBOUNCE_MS);
-        let parsed = parse_query(&query, &home_dir());
-        match parsed {
+        let home = home_dir();
+        let parsed = parse_query(&query, &home);
+        match &parsed {
             FilesQuery::Recursive { root, term } => {
-                let include_hidden = self.files_effective_hidden(&query);
+                self.files_browse_dir = None;
+                let include_hidden = self.files_hidden || term_requests_hidden(term);
                 if let FilesSearchPhase::Failed {
                     root: failed_root,
                     include_hidden: failed_hidden,
                     ..
                 } = &self.files_phase
-                    && *failed_root == root
+                    && failed_root == root
                     && *failed_hidden == include_hidden
                 {
                     self.files_last_query = query;
-                    return;
+                    return Some((home, parsed));
                 }
+                // A completed hidden index is a superset that also serves non-hidden queries
+                // (filtered in `search_index_filtered`), avoiding a full re-scan on backspace.
                 if !term.is_empty()
                     && self.files_index.as_ref().is_some_and(|index| {
-                        index.root == root && index.include_hidden == include_hidden
+                        index.root == *root && (index.include_hidden || !include_hidden)
                     })
                 {
                     self.files_pending = None;
@@ -518,15 +547,13 @@ impl LauncherController {
                     // same scope must not keep using CPU.
                     self.files_scan = None;
                     self.files_phase = FilesSearchPhase::Idle;
-                } else if self
-                    .files_scan
-                    .as_ref()
-                    .is_some_and(|scan| scan.root == root && scan.include_hidden == include_hidden)
-                {
+                } else if self.files_scan.as_ref().is_some_and(|scan| {
+                    scan.root == *root && (scan.include_hidden || !include_hidden)
+                }) {
                     self.files_pending = None;
                     self.files_phase = FilesSearchPhase::Scanning;
                 } else if let Some(pending) = self.files_pending.as_mut()
-                    && pending.root == root
+                    && pending.root == *root
                     && pending.include_hidden == include_hidden
                 {
                     if query_changed {
@@ -537,24 +564,34 @@ impl LauncherController {
                     self.reset_file_search();
                     self.files_pending = Some(PendingFileScan {
                         deadline,
-                        root,
+                        root: root.clone(),
                         include_hidden,
                     });
                     self.files_phase = FilesSearchPhase::Pending;
                 }
             }
+            FilesQuery::Directory { dir, .. } => {
+                if self.files_scan.is_some() || self.files_pending.is_some() {
+                    self.cancel_file_scan();
+                }
+                self.files_browse_dir = Some(dir.clone());
+                self.files_phase = FilesSearchPhase::Idle;
+            }
             FilesQuery::MissingRoot { root } => {
                 self.cancel_file_scan();
-                self.files_phase = FilesSearchPhase::MissingRoot(root);
+                self.files_browse_dir = None;
+                self.files_phase = FilesSearchPhase::MissingRoot(root.clone());
             }
             FilesQuery::Direct { .. } | FilesQuery::RootOnly { .. } | FilesQuery::Empty => {
                 if self.files_scan.is_some() || self.files_pending.is_some() {
                     self.cancel_file_scan();
                 }
+                self.files_browse_dir = None;
                 self.files_phase = FilesSearchPhase::Idle;
             }
         }
         self.files_last_query = query;
+        Some((home, parsed))
     }
 
     /// Poll the active scan, start a debounced scan, and recompute entries when new
@@ -564,6 +601,7 @@ impl LauncherController {
             if self.files_scan.is_some()
                 || self.files_index.is_some()
                 || self.files_pending.is_some()
+                || self.files_query.is_some()
             {
                 self.reset_file_search();
                 return true;
@@ -572,6 +610,25 @@ impl LauncherController {
         }
 
         let mut changed = false;
+        let query_hits = self
+            .files_query
+            .as_ref()
+            .and_then(FileQueryHandle::poll);
+        if let Some(hits) = query_hits {
+            if let Some(handle) = self.files_query.take()
+                && let Some(index) = self.files_index.as_ref()
+            {
+                self.files_cached_hits = Some(CachedFileHits {
+                    root: index.root.clone(),
+                    term: handle.term.clone(),
+                    include_hidden: handle.include_hidden,
+                    hits,
+                });
+            }
+            self.refresh_entries(comp);
+            changed = true;
+        }
+
         let finished = self.files_scan.as_ref().and_then(|scan| match scan.poll() {
             ScanPoll::Pending => None,
             ScanPoll::Done(outcome) => Some((outcome, scan.root.clone(), scan.include_hidden)),
@@ -581,7 +638,9 @@ impl LauncherController {
             match outcome {
                 ScanOutcome::Ready(index) => {
                     if index.root == root && index.include_hidden == include_hidden {
-                        self.files_index = Some(index);
+                        self.files_index = Some(Arc::new(index));
+                        self.files_query = None;
+                        self.files_cached_hits = None;
                         self.files_phase = FilesSearchPhase::Idle;
                     }
                 }
@@ -590,6 +649,8 @@ impl LauncherController {
                 }
                 ScanOutcome::Failed(message) => {
                     self.files_index = None;
+                    self.files_query = None;
+                    self.files_cached_hits = None;
                     self.files_phase = FilesSearchPhase::Failed {
                         root,
                         include_hidden,
@@ -628,6 +689,11 @@ impl LauncherController {
 
     fn effective_mode(&self) -> LauncherMode {
         let q = self.input.text();
+        // When the user explicitly selected the Files tab, keep Files mode so filenames
+        // beginning with `>` or `=` do not hijack the active tab.
+        if self.mode == LauncherMode::Files {
+            return LauncherMode::Files;
+        }
         if q.starts_with('>') {
             LauncherMode::Commands
         } else if q.starts_with('=') {
@@ -646,9 +712,10 @@ impl LauncherController {
             LauncherMode::Commands => q.strip_prefix('>').unwrap_or(q),
             LauncherMode::Calculator => q.strip_prefix('=').unwrap_or(q),
             LauncherMode::Files => {
-                // Files must preserve `/...` and `~/...` path syntax. Only the bare
-                // `~` mode hint (not a trailing slash) is stripped.
-                if q.starts_with("~/") {
+                // Keep explicit `~`, `~/...`, and `/...` intact when already on the Files
+                // tab so bare `~` resolves directly to `$HOME`. Only strip a bare `~`
+                // prefix used to jump into Files from another tab.
+                if self.mode == LauncherMode::Files || q.starts_with("~/") {
                     q
                 } else {
                     q.strip_prefix('~').unwrap_or(q)
@@ -884,20 +951,26 @@ impl LauncherController {
     }
 
     pub fn refresh_entries(&mut self, comp: &CompositorSnapshot) {
-        self.sync_file_search();
-        let icon_px = self.icon_raster_px();
-        self.cached_pins = build_pinned_launch(
-            &self.apps,
-            comp,
-            self.configured_pins.as_deref(),
-            &mut self.icon_cache,
-            icon_px,
-        );
-        self.cached_entries = self.compute_entries(comp);
+        let parsed_files = self.sync_file_search();
+        if self.effective_mode() == LauncherMode::Apps {
+            let icon_px = self.icon_raster_px();
+            self.cached_pins = build_pinned_launch(
+                &self.apps,
+                comp,
+                self.configured_pins.as_deref(),
+                &mut self.icon_cache,
+                icon_px,
+            );
+        }
+        self.cached_entries = self.compute_entries(comp, parsed_files);
         self.sync_scroll_to_selection();
     }
 
-    fn compute_entries(&mut self, comp: &CompositorSnapshot) -> Vec<LauncherEntry> {
+    fn compute_entries(
+        &mut self,
+        comp: &CompositorSnapshot,
+        parsed_files: Option<(PathBuf, FilesQuery)>,
+    ) -> Vec<LauncherEntry> {
         let mode = self.effective_mode();
         let query = self.effective_query().to_string();
 
@@ -1037,11 +1110,14 @@ impl LauncherController {
             }
             LauncherMode::Calculator => Vec::new(),
             LauncherMode::Files => {
-                let home = home_dir();
-                let parsed = parse_query(&query, &home);
-                let include_hidden = self.files_effective_hidden(&query);
+                let (home, parsed) = parsed_files.unwrap_or_else(|| {
+                    let home = home_dir();
+                    let parsed = parse_query(&query, &home);
+                    (home, parsed)
+                });
                 match parsed {
                     FilesQuery::Empty => {
+                        let include_hidden = self.files_effective_hidden(&query);
                         let mut entries = curated_config_files();
                         entries.extend(home_top_level_entries(&home, include_hidden));
                         self.files_total_matches = entries.len();
@@ -1051,11 +1127,35 @@ impl LauncherController {
                         self.files_total_matches = 1;
                         vec![file_entry_for_path(&path, None)]
                     }
+                    FilesQuery::Directory { dir, filter } => {
+                        let include_hidden = self.files_hidden || filter.starts_with('.');
+                        match list_directory_entries(
+                            &dir,
+                            &filter,
+                            include_hidden,
+                            MAX_FILE_SEARCH_RESULTS,
+                        ) {
+                            Ok(listing) => {
+                                self.files_total_matches = listing.total_matches;
+                                listing.entries.iter().map(file_candidate_entry).collect()
+                            }
+                            Err(message) => {
+                                self.files_phase = FilesSearchPhase::Failed {
+                                    root: dir,
+                                    include_hidden,
+                                    message,
+                                };
+                                self.files_total_matches = 0;
+                                Vec::new()
+                            }
+                        }
+                    }
                     FilesQuery::MissingRoot { .. } => {
                         self.files_total_matches = 0;
                         Vec::new()
                     }
                     FilesQuery::Recursive { root, term } => {
+                        let include_hidden = self.files_hidden || term_requests_hidden(&term);
                         let mut entries = Vec::new();
                         if root == home && !term.is_empty() {
                             for entry in curated_config_files() {
@@ -1064,24 +1164,85 @@ impl LauncherController {
                                 }
                             }
                         }
+                        let curated_len = entries.len();
                         let mut indexed_total = 0usize;
-                        if let Some(index) = self.files_index.as_ref()
+                        if let Some(index) = self.files_index.as_ref().cloned()
                             && index.root == root
-                            && index.include_hidden == include_hidden
+                            && (index.include_hidden || !include_hidden)
                         {
-                            let hits = search_index(index, &term, MAX_FILE_SEARCH_RESULTS);
-                            indexed_total = hits.total_matches;
-                            for candidate_idx in hits.indices {
-                                let candidate = &index.entries[candidate_idx];
-                                if entries.iter().any(|entry| {
-                                    matches!(
-                                        &entry.action,
-                                        LauncherAction::OpenPath(path) if path == &candidate.path
-                                    )
-                                }) {
-                                    continue;
+                            let ready_hits: Option<&FileSearchHits> = if index.entries.len()
+                                > ASYNC_FILE_QUERY_THRESHOLD
+                            {
+                                let cache_matches = self.files_cached_hits.as_ref().is_some_and(
+                                    |cached| {
+                                        cached.root == root
+                                            && cached.term == term
+                                            && cached.include_hidden == include_hidden
+                                    },
+                                );
+                                if cache_matches {
+                                    self.files_query = None;
+                                    self.files_cached_hits.as_ref().map(|c| &c.hits)
+                                } else {
+                                    let job_matches = self.files_query.as_ref().is_some_and(
+                                        |job| {
+                                            job.term == term
+                                                && job.include_hidden == include_hidden
+                                        },
+                                    );
+                                    if !job_matches {
+                                        // Drop previous query handle first so its worker cancels immediately.
+                                        self.files_query = None;
+                                        if let Ok(handle) = spawn_search_query(
+                                            Arc::clone(&index),
+                                            term.clone(),
+                                            include_hidden,
+                                            MAX_FILE_SEARCH_RESULTS,
+                                            self.files_wake.clone(),
+                                        ) {
+                                            self.files_query = Some(handle);
+                                        }
+                                    }
+                                    // Keep the previous file rows visible while the background
+                                    // query computes, eliminating both input stall and list flicker.
+                                    if !self.cached_entries.is_empty()
+                                        && self.cached_entries.iter().all(|entry| {
+                                            matches!(&entry.action, LauncherAction::OpenPath(_))
+                                        })
+                                    {
+                                        return self.cached_entries.clone();
+                                    }
+                                    None
                                 }
-                                entries.push(file_candidate_entry(candidate));
+                            } else {
+                                None
+                            };
+
+                            let sync_hits = if index.entries.len() <= ASYNC_FILE_QUERY_THRESHOLD {
+                                Some(search_index_filtered(
+                                    &index,
+                                    &term,
+                                    include_hidden,
+                                    MAX_FILE_SEARCH_RESULTS,
+                                ))
+                            } else {
+                                None
+                            };
+
+                            if let Some(hits) = ready_hits.or(sync_hits.as_ref()) {
+                                indexed_total = hits.total_matches;
+                                for &candidate_idx in &hits.indices {
+                                    let candidate = &index.entries[candidate_idx];
+                                    if entries[..curated_len].iter().any(|entry| {
+                                        matches!(
+                                            &entry.action,
+                                            LauncherAction::OpenPath(path) if path == &candidate.path
+                                        )
+                                    }) {
+                                        continue;
+                                    }
+                                    entries.push(file_candidate_entry(candidate));
+                                }
                             }
                         }
                         self.files_total_matches = indexed_total.max(entries.len());
@@ -1090,6 +1251,77 @@ impl LauncherController {
                 }
             }
         }
+    }
+
+    fn files_ghost_suffix(&self) -> Option<String> {
+        if self.effective_mode() != LauncherMode::Files || self.files_browse_dir.is_none() {
+            return None;
+        }
+        let raw = self.input.text();
+        if raw.is_empty() || raw.ends_with(char::is_whitespace) {
+            return None;
+        }
+        let entry = self.cached_entries.get(self.selected)?;
+        let is_dir = entry.keycap.as_deref() == Some("DIR");
+        let leaf = if raw.ends_with('/') {
+            ""
+        } else {
+            let (_, tail) = raw.rsplit_once('/')?;
+            tail
+        };
+        let rest = strip_prefix_case_insensitive(&entry.title, leaf)?;
+        let suffix = if is_dir {
+            format!("{rest}/")
+        } else {
+            rest.to_string()
+        };
+        (!suffix.is_empty()).then_some(suffix)
+    }
+
+    fn complete_selected_file_entry(&mut self, comp: &CompositorSnapshot) -> bool {
+        let Some(entry) = self.cached_entries.get(self.selected) else {
+            return false;
+        };
+        let LauncherAction::OpenPath(path) = &entry.action else {
+            return false;
+        };
+        let is_dir = entry.keycap.as_deref() == Some("DIR");
+        let home = home_dir();
+        let prefer_tilde = self.input.text().starts_with('~') || self.input.text().is_empty();
+        let next_input = if prefer_tilde && let Ok(rel) = path.strip_prefix(&home) {
+            if is_dir {
+                if rel.as_os_str().is_empty() {
+                    "~/".to_string()
+                } else {
+                    format!("~/{}/", rel.display())
+                }
+            } else {
+                format!("~/{}", rel.display())
+            }
+        } else {
+            let raw = path.display().to_string();
+            if is_dir {
+                if raw == "/" {
+                    "/".to_string()
+                } else {
+                    format!("{}/", raw.trim_end_matches('/'))
+                }
+            } else {
+                raw
+            }
+        };
+        if self.input.text() == next_input {
+            return false;
+        }
+        self.mode = LauncherMode::Files;
+        self.input.clear();
+        self.input.insert_text(&next_input);
+        self.selected = 0;
+        self.scroll_offset = 0;
+        self.wheel_accum = 0.0;
+        self.last_copied = None;
+        self.refresh_entries(comp);
+        true
     }
 
     pub fn on_ime_done(&mut self, pending: PendingImeUpdate, comp: &CompositorSnapshot) -> bool {
@@ -1260,6 +1492,12 @@ impl LauncherController {
                 return (false, None);
             }
             KEY_RETURN | KEY_KP_ENTER if !preedit_active => {
+                if event.ctrl
+                    && self.effective_mode() == LauncherMode::Files
+                    && self.complete_selected_file_entry(comp)
+                {
+                    return (true, None);
+                }
                 let act = self.activate_index(self.selected, event.ctrl, motion, now);
                 return (true, Some(act));
             }
@@ -1334,7 +1572,17 @@ impl LauncherController {
                 return (changed, None);
             }
             KEY_LEFT if !preedit_active => return (self.input.move_left(), None),
-            KEY_RIGHT if !preedit_active => return (self.input.move_right(), None),
+            KEY_RIGHT if !preedit_active => {
+                if self.input.move_right() {
+                    return (true, None);
+                }
+                if self.effective_mode() == LauncherMode::Files
+                    && self.complete_selected_file_entry(comp)
+                {
+                    return (true, None);
+                }
+                return (false, None);
+            }
             KEY_HOME if !preedit_active => {
                 if self.input.text().is_empty() && !self.cached_entries.is_empty() {
                     let prev = self.selected;
@@ -1720,6 +1968,14 @@ impl LauncherController {
                 text_line = text_line.child(
                     text(after, FontRole::SansLight, 24.0, v2.text_primary).shrink(0.0),
                 );
+            } else if preedit_opt.is_none()
+                && active_mode == LauncherMode::Files
+                && let Some(ghost) = self.files_ghost_suffix()
+            {
+                // Fish-style inline completion preview accepted via `→` or `Ctrl+Enter`.
+                text_line = text_line.child(
+                    text(ghost, FontRole::SansLight, 24.0, v2.text_muted).shrink(0.0),
+                );
             }
         }
 
@@ -1806,8 +2062,9 @@ impl LauncherController {
 
         let footer_hint = match active_mode {
             LauncherMode::Apps => "↑↓ SELECT · ↵ OPEN · CTRL+↵ JUMP · ALT+P PIN · TAB MODE · ESC",
-            LauncherMode::Files => "↑↓ SELECT · ↵ OPEN · CTRL+H HIDDEN · TAB MODE · ESC",
-            _ => "↑↓ SELECT · ↵ OPEN · CTRL+↵ COLUMN · TAB MODE · ESC",
+            LauncherMode::Commands => "↑↓ SELECT · ↵ RUN · TAB MODE · ESC",
+            LauncherMode::Calculator => "↵ COPY RESULT · TAB MODE · ESC",
+            LauncherMode::Files => "↑↓ SELECT · ↵ OPEN · → COMPLETE · CTRL+H HIDDEN · TAB · ESC",
         };
         let footer = row()
             .full_w()
@@ -2290,7 +2547,13 @@ impl LauncherController {
             let sec_left = match active_mode {
                 LauncherMode::Apps => format!("APPLICATIONS · \"{}\"", query.to_uppercase()),
                 LauncherMode::Commands => "COMMANDS".to_string(),
-                LauncherMode::Files => "FILES".to_string(),
+                LauncherMode::Files => {
+                    if let Some(dir) = &self.files_browse_dir {
+                        format!("DIR · {}", truncate_chars(&dir.display().to_string(), 46))
+                    } else {
+                        "FILES".to_string()
+                    }
+                }
                 LauncherMode::Calculator => String::new(),
             };
             let mut sec_hdr = row()
@@ -2321,7 +2584,15 @@ impl LauncherController {
                         format!("SEARCH FAILED · {message}")
                     }
                     FilesSearchPhase::Idle => {
-                        format!("NO MATCHES FOR \"{}\"", query.to_uppercase())
+                        if let Some(dir) = &self.files_browse_dir {
+                            if query.ends_with('/') {
+                                format!("EMPTY DIRECTORY · {}", dir.display())
+                            } else {
+                                format!("NO MATCHES IN {}", dir.display())
+                            }
+                        } else {
+                            format!("NO MATCHES FOR \"{}\"", query.to_uppercase())
+                        }
                     }
                 }
             } else {
@@ -2759,34 +3030,144 @@ fn resolve_sigv_binary() -> PathBuf {
     PathBuf::from("sigv")
 }
 
-pub fn spawn_sigv_command(args: &[String]) -> Result<(), String> {
+fn build_sigv_argv(args: &[String], runtime_dir: &Path, config_dir: &Path) -> Vec<OsString> {
+    let mut argv = Vec::with_capacity(args.len() + 4);
+    argv.push(OsString::from("--runtime-dir"));
+    argv.push(runtime_dir.as_os_str().to_os_string());
+    for arg in args {
+        argv.push(OsString::from(arg));
+    }
+    if args.first().map(String::as_str) == Some("doctor")
+        && !args
+            .iter()
+            .any(|arg| arg == "--config-dir" || arg.starts_with("--config-dir="))
+    {
+        argv.push(OsString::from("--config-dir"));
+        argv.push(config_dir.as_os_str().to_os_string());
+    }
+    argv
+}
+
+pub fn spawn_sigv_command(
+    args: &[String],
+    runtime_dir: &Path,
+    config_dir: &Path,
+) -> Result<(), String> {
     let mut cmd = Command::new(resolve_sigv_binary());
-    cmd.args(args);
+    cmd.args(build_sigv_argv(args, runtime_dir, config_dir))
+        .env("SIGV_RUNTIME_DIR", runtime_dir);
     spawn_and_reap(cmd)
 }
 
-/// Open a terminal that holds the window after `sigv <args>` exits, so update and
-/// doctor output is readable after failures as well as successes.
-pub fn spawn_sigv_in_terminal(args: &[String]) -> Result<(), String> {
-    let sigv = resolve_sigv_binary();
-    const TERMINALS: &[(&str, &[&str])] = &[
+fn known_terminal_hold_args(program: &str) -> &'static [&'static str] {
+    let base = Path::new(program)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or(program);
+    match base {
+        "kitty" | "foot" => &["--hold"],
+        "alacritty" | "konsole" => &["--hold", "-e"],
+        "xterm" => &["-hold", "-e"],
+        _ => &["-e"],
+    }
+}
+
+fn terminal_candidates(env_terminal: Option<&str>) -> Vec<(String, &'static [&'static str])> {
+    let mut out: Vec<(String, &'static [&'static str])> = Vec::new();
+    if let Some(term) = env_terminal.map(str::trim).filter(|t| !t.is_empty()) {
+        out.push((term.to_string(), known_terminal_hold_args(term)));
+    }
+    const DEFAULTS: &[(&str, &[&str])] = &[
         ("kitty", &["--hold"]),
         ("foot", &["--hold"]),
         ("alacritty", &["--hold", "-e"]),
         ("konsole", &["--hold", "-e"]),
         ("xterm", &["-hold", "-e"]),
     ];
+    for (program, flags) in DEFAULTS {
+        let already = out.iter().any(|(existing, _)| {
+            Path::new(existing)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(existing)
+                == *program
+        });
+        if !already {
+            out.push(((*program).to_string(), flags));
+        }
+    }
+    out
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    fs::metadata(path)
+        .map(|meta| meta.is_file() && (meta.permissions().mode() & 0o111 != 0))
+        .unwrap_or(false)
+}
+
+fn find_executable_in_path(program: &str) -> Option<PathBuf> {
+    let path = Path::new(program);
+    if path.components().count() > 1 {
+        return is_executable_file(path).then(|| path.to_path_buf());
+    }
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        let candidate = dir.join(program);
+        if is_executable_file(&candidate) {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+/// Open a terminal that holds the window after `sigv <args>` exits, so update and
+/// doctor output is readable after failures as well as successes. When `sigv-daemon`
+/// runs under a systemd user unit (`INVOCATION_ID` set), launch the terminal inside
+/// a separate transient user scope so `sigv update` restarting `sigv-daemon.service`
+/// cannot terminate the updater terminal mid-flight.
+pub fn spawn_sigv_in_terminal(
+    args: &[String],
+    runtime_dir: &Path,
+    config_dir: &Path,
+) -> Result<(), String> {
+    let sigv = resolve_sigv_binary();
+    let full_args = build_sigv_argv(args, runtime_dir, config_dir);
+    let env_terminal = std::env::var("TERMINAL").ok();
+    let candidates = terminal_candidates(env_terminal.as_deref());
+    let detach_via_systemd = std::env::var_os("INVOCATION_ID").is_some()
+        && find_executable_in_path("systemd-run").is_some();
+
     let mut last_error = None;
-    for (program, args_prefix) in TERMINALS {
-        let mut cmd = Command::new(program);
-        cmd.args(*args_prefix).arg(&sigv).args(args);
+    for (program, args_prefix) in candidates {
+        let Some(resolved_term) = find_executable_in_path(&program) else {
+            continue;
+        };
+        if detach_via_systemd {
+            let mut scoped = Command::new("systemd-run");
+            scoped
+                .args(["--user", "--scope", "--quiet", "--"])
+                .arg(&resolved_term)
+                .args(args_prefix)
+                .arg(&sigv)
+                .args(&full_args)
+                .env("SIGV_RUNTIME_DIR", runtime_dir);
+            if spawn_and_reap(scoped).is_ok() {
+                return Ok(());
+            }
+        }
+        let mut cmd = Command::new(&resolved_term);
+        cmd.args(args_prefix)
+            .arg(&sigv)
+            .args(&full_args)
+            .env("SIGV_RUNTIME_DIR", runtime_dir);
         match spawn_and_reap(cmd) {
             Ok(()) => return Ok(()),
             Err(err) => last_error = Some(format!("{program}: {err}")),
         }
     }
     Err(format!(
-        "no supported terminal found (kitty, foot, alacritty, konsole, xterm){}",
+        "no supported terminal found ($TERMINAL, kitty, foot, alacritty, konsole, xterm){}",
         last_error.map(|err| format!("; {err}")).unwrap_or_default()
     ))
 }
@@ -3118,17 +3499,51 @@ fn home_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("/home"))
 }
 
+fn strip_prefix_case_insensitive<'a>(target: &'a str, prefix: &str) -> Option<&'a str> {
+    if prefix.is_empty() {
+        return Some(target);
+    }
+    let mut t_iter = target.char_indices();
+    for p_ch in prefix.chars() {
+        let (_, t_ch) = t_iter.next()?;
+        if !t_ch.to_lowercase().eq(p_ch.to_lowercase()) {
+            return None;
+        }
+    }
+    let rest_start = t_iter.next().map_or(target.len(), |(idx, _)| idx);
+    Some(&target[rest_start..])
+}
+
+fn files_query_requests_hidden(query: &str) -> bool {
+    if let Some(marker) = query.find("/...") {
+        term_requests_hidden(&query[marker + 4..])
+    } else if is_explicit_path(query) {
+        query
+            .rsplit_once('/')
+            .map(|(_, leaf)| leaf.starts_with('.'))
+            .unwrap_or(false)
+    } else {
+        term_requests_hidden(query)
+    }
+}
+
 fn file_entry_for_path(path: &Path, subtitle: Option<String>) -> LauncherEntry {
-    let is_dir = path.is_dir();
+    // Use `symlink_metadata` (`lstat`) so symlinks pointing into stalled FUSE/NFS/SSHFS
+    // mounts never block the Wayland UI thread.
+    let meta = fs::symlink_metadata(path).ok();
+    let is_symlink = meta.as_ref().is_some_and(|m| m.file_type().is_symlink());
+    let is_dir = meta.as_ref().is_some_and(|m| m.file_type().is_dir());
     let name = path
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .filter(|name| !name.is_empty())
         .unwrap_or_else(|| path.display().to_string());
     let keycap = if is_dir {
-        "DIR".to_string()
+        Some("DIR".to_string())
+    } else if is_symlink {
+        Some("LINK".to_string())
     } else {
-        format_file_size(path.metadata().ok().map(|meta| meta.len()).unwrap_or(0))
+        meta.map(|m| format_file_size(m.len()))
     };
     let icon_candidates = if is_dir {
         vec!["folder".into(), "inode-directory".into()]
@@ -3144,18 +3559,46 @@ fn file_entry_for_path(path: &Path, subtitle: Option<String>) -> LauncherEntry {
         title: name,
         subtitle: subtitle.unwrap_or_else(|| path.display().to_string()),
         ws_tag: None,
-        keycap: Some(keycap),
+        keycap,
         action: LauncherAction::OpenPath(path.to_path_buf()),
         ctrl_action: None,
     }
 }
 
 fn file_candidate_entry(candidate: &FileCandidate) -> LauncherEntry {
-    let mut entry = file_entry_for_path(&candidate.path, None);
-    if candidate.is_dir {
-        entry.keycap = Some("DIR".into());
+    // Strictly zero-syscall on the Wayland UI thread: rely on file-type flags captured
+    // by the background walk instead of calling `stat()` for every ranked hit.
+    let name = candidate
+        .path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| candidate.path.display().to_string());
+    let keycap = if candidate.is_dir {
+        Some("DIR".to_string())
+    } else if candidate.is_symlink {
+        Some("LINK".to_string())
+    } else {
+        None
+    };
+    let icon_candidates = if candidate.is_dir {
+        vec!["folder".into(), "inode-directory".into()]
+    } else {
+        vec!["text-x-generic".into(), "application-x-generic".into()]
+    };
+    LauncherEntry {
+        badge: "~".into(),
+        icon: None,
+        icon_candidates,
+        icon_resolved: false,
+        pin_id: None,
+        title: name,
+        subtitle: candidate.path.display().to_string(),
+        ws_tag: None,
+        keycap,
+        action: LauncherAction::OpenPath(candidate.path.clone()),
+        ctrl_action: None,
     }
-    entry
 }
 
 fn home_top_level_entries(home: &Path, include_hidden: bool) -> Vec<LauncherEntry> {
@@ -3254,8 +3697,9 @@ fn command_keywords(title: &str) -> &'static str {
         "Toggle Window Fullscreen" => "fullscreen window maximize 全屏 窗口",
         "Toggle Column Maximized" => "maximize column window 最大化 列 窗口",
         "Toggle Window Floating" => "floating window tile 浮动 窗口",
-        "Focus Previous Workspace" => "workspace previous switch 工作区 上一个 切换",
-        "Focus Next Workspace" => "workspace next switch 工作区 下一个 切换",
+        "Focus Previous Workspace" => "workspace previous up switch 工作区 上一个 向上 切换",
+        "Focus Next Workspace" => "workspace next down switch 工作区 下一个 向下 切换",
+        "Toggle Last Workspace" => "workspace last previous mru back toggle 工作区 上次 返回 切换",
         "Power Off Monitors" => "monitor displays dpms power off screen 显示器 关屏 节能",
         _ => "",
     }
@@ -3566,7 +4010,7 @@ fn builtin_commands() -> Vec<LauncherEntry> {
             title: "Cycle Desktop Widget Style (Wireframe / Frosted / Matte)".into(),
             subtitle: "sigv widget style toggle · Layer::Bottom corner widgets".into(),
             ws_tag: None,
-            keycap: Some("Mod+W".into()),
+            keycap: Some("Mod+Shift+W".into()),
             action: LauncherAction::CycleWidgetStyle,
             ctrl_action: None,
         },
@@ -3747,7 +4191,7 @@ fn builtin_commands() -> Vec<LauncherEntry> {
         ),
         command_entry(
             "Toggle Media Panel",
-            "sigv toggle media · MPRIS now playing and lyrics",
+            "sigv toggle media · MPRIS now playing and transport",
             Some("Mod+Shift+M"),
             LauncherAction::ToggleSurface("media".into()),
         ),
@@ -3783,15 +4227,21 @@ fn builtin_commands() -> Vec<LauncherEntry> {
         ),
         command_entry(
             "Focus Previous Workspace",
-            "niri msg action focus-workspace-previous",
+            "niri msg action focus-workspace-up",
             Some("Mod+Page_Up"),
-            LauncherAction::NiriRawAction(serde_json::json!({"FocusWorkspacePrevious": {}})),
+            LauncherAction::NiriRawAction(serde_json::json!({"FocusWorkspaceUp": {}})),
         ),
         command_entry(
             "Focus Next Workspace",
             "niri msg action focus-workspace-down",
             Some("Mod+Page_Down"),
             LauncherAction::NiriRawAction(serde_json::json!({"FocusWorkspaceDown": {}})),
+        ),
+        command_entry(
+            "Toggle Last Workspace",
+            "niri msg action focus-workspace-previous",
+            None,
+            LauncherAction::NiriRawAction(serde_json::json!({"FocusWorkspacePrevious": {}})),
         ),
         command_entry(
             "Power Off Monitors",
@@ -4535,5 +4985,379 @@ mod tests {
             Some(pending) if pending.include_hidden
         ));
         assert_eq!(lc.files_phase, FilesSearchPhase::Pending);
+    }
+
+    #[test]
+    fn files_mode_scoped_hidden_query_and_superset_index_reuse() {
+        let root = files_temp_tree("scoped-hidden");
+        fs::write(root.join(".env"), b"SECRET=1").unwrap();
+        fs::write(root.join("visible.txt"), b"ok").unwrap();
+
+        let comp = MockCompositorBackend::default().snapshot();
+        let motion = MotionSpec::default();
+        let now = Instant::now();
+        let mut lc = LauncherController::default();
+        lc.open(&comp, motion, now);
+        lc.set_tab(LauncherMode::Files as u8, &comp, motion, now);
+        lc.input
+            .insert_text(&format!("{}/.../.env", root.display()));
+        lc.refresh_entries(&comp);
+        assert!(matches!(
+            lc.files_pending.as_ref(),
+            Some(pending) if pending.root == root && pending.include_hidden
+        ));
+
+        std::thread::sleep(Duration::from_millis(FILE_SEARCH_DEBOUNCE_MS + 40));
+        lc.tick_file_search(&comp, Instant::now());
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline && lc.files_index.is_none() {
+            lc.tick_file_search(&comp, Instant::now());
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(lc.files_index.as_ref().is_some_and(|i| i.include_hidden));
+        assert!(lc.cached_entries.iter().any(|e| e.title == ".env"));
+
+        // Switching to a non-dot term under the same root reuses the superset index
+        // without spawning a new scan and filters out hidden items.
+        lc.input.clear();
+        lc.input.insert_text(&format!("{}/...env", root.display()));
+        lc.refresh_entries(&comp);
+        assert!(lc.files_pending.is_none());
+        assert!(lc.files_scan.is_none());
+        assert!(!lc.cached_entries.iter().any(|e| e.title == ".env"));
+
+        lc.input.clear();
+        lc.input
+            .insert_text(&format!("{}/...visible", root.display()));
+        lc.refresh_entries(&comp);
+        assert!(lc.cached_entries.iter().any(|e| e.title == "visible.txt"));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn files_mode_explicit_tab_keeps_tilde_and_prefix_chars() {
+        let comp = MockCompositorBackend::default().snapshot();
+        let motion = MotionSpec::default();
+        let now = Instant::now();
+        let mut lc = LauncherController::default();
+        lc.open(&comp, motion, now);
+
+        // From Apps, `~` switches into Files and strips the mode-switch prefix.
+        lc.input.insert_text("~theme");
+        assert_eq!(lc.effective_mode(), LauncherMode::Files);
+        assert_eq!(lc.effective_query(), "theme");
+
+        // On the explicit Files tab, bare `~`, `>foo`, and `=bar` stay in Files mode.
+        lc.set_tab(LauncherMode::Files as u8, &comp, motion, now);
+        lc.input.insert_text("~");
+        assert_eq!(lc.effective_mode(), LauncherMode::Files);
+        assert_eq!(lc.effective_query(), "~");
+
+        lc.input.clear();
+        lc.input.insert_text(">draft");
+        assert_eq!(lc.effective_mode(), LauncherMode::Files);
+        assert_eq!(lc.effective_query(), ">draft");
+
+        lc.input.clear();
+        lc.input.insert_text("=budget");
+        assert_eq!(lc.effective_mode(), LauncherMode::Files);
+        assert_eq!(lc.effective_query(), "=budget");
+    }
+
+    #[test]
+    fn files_entries_handle_symlinks_without_following() {
+        let root = files_temp_tree("symlink");
+        let link = root.join("dangling-mount-link");
+        std::os::unix::fs::symlink(root.join("nonexistent-target"), &link).unwrap();
+
+        let direct = file_entry_for_path(&link, None);
+        assert_eq!(direct.keycap.as_deref(), Some("LINK"));
+
+        let cand = FileCandidate {
+            path: link.clone(),
+            rel_lower: "dangling-mount-link".into(),
+            is_dir: false,
+            is_symlink: true,
+            is_hidden: false,
+            depth: 1,
+        };
+        let entry = file_candidate_entry(&cand);
+        assert_eq!(entry.keycap.as_deref(), Some("LINK"));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn commands_workspace_actions_and_keycaps_match_session_kdl() {
+        let cmds = builtin_commands();
+        let prev = cmds
+            .iter()
+            .find(|c| c.title == "Focus Previous Workspace")
+            .expect("Focus Previous Workspace");
+        assert_eq!(prev.keycap.as_deref(), Some("Mod+Page_Up"));
+        assert!(matches!(
+            &prev.action,
+            LauncherAction::NiriRawAction(val) if val.get("FocusWorkspaceUp").is_some()
+        ));
+
+        let last = cmds
+            .iter()
+            .find(|c| c.title == "Toggle Last Workspace")
+            .expect("Toggle Last Workspace");
+        assert!(matches!(
+            &last.action,
+            LauncherAction::NiriRawAction(val) if val.get("FocusWorkspacePrevious").is_some()
+        ));
+
+        let widget = cmds
+            .iter()
+            .find(|c| c.title.starts_with("Cycle Desktop Widget Style"))
+            .expect("Cycle Desktop Widget Style");
+        assert_eq!(widget.keycap.as_deref(), Some("Mod+Shift+W"));
+    }
+
+    #[test]
+    fn sigv_argv_and_terminal_candidates_respect_dirs_and_env() {
+        let rt = Path::new("/tmp/custom-rt");
+        let cfg = Path::new("/tmp/custom-cfg");
+        let doc = build_sigv_argv(&["doctor".into()], rt, cfg);
+        assert_eq!(
+            doc,
+            vec![
+                OsString::from("--runtime-dir"),
+                OsString::from("/tmp/custom-rt"),
+                OsString::from("doctor"),
+                OsString::from("--config-dir"),
+                OsString::from("/tmp/custom-cfg"),
+            ]
+        );
+        let upd = build_sigv_argv(&["update".into(), "--check".into()], rt, cfg);
+        assert_eq!(
+            upd,
+            vec![
+                OsString::from("--runtime-dir"),
+                OsString::from("/tmp/custom-rt"),
+                OsString::from("update"),
+                OsString::from("--check"),
+            ]
+        );
+
+        let terms = terminal_candidates(Some("/usr/bin/foot"));
+        assert_eq!(terms[0].0, "/usr/bin/foot");
+        assert_eq!(terms[0].1, &["--hold"]);
+        assert_eq!(
+            terms
+                .iter()
+                .filter(|(p, _)| p.ends_with("foot"))
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn files_mode_non_recursive_directory_filter_and_drill_down() {
+        use sigv_render::wayland::Keysym;
+
+        let root = files_temp_tree("dir-nav");
+        let data_dir = root.join("data");
+        fs::create_dir_all(&data_dir).unwrap();
+        fs::write(data_dir.join("inside.rs"), b"fn main() {}").unwrap();
+        fs::write(root.join("other.txt"), b"other").unwrap();
+        fs::write(root.join(".hidden"), b"dot").unwrap();
+
+        let comp = MockCompositorBackend::default().snapshot();
+        let motion = MotionSpec::default();
+        let now = Instant::now();
+        let mut lc = LauncherController::default();
+        lc.open(&comp, motion, now);
+        lc.set_tab(LauncherMode::Files as u8, &comp, motion, now);
+
+        // Typing `<root>/dat` filters `<root>` one level deep (no background scan).
+        lc.input.insert_text(&format!("{}/dat", root.display()));
+        lc.refresh_entries(&comp);
+        assert!(lc.files_pending.is_none());
+        assert!(lc.files_scan.is_none());
+        assert_eq!(lc.files_browse_dir.as_deref(), Some(root.as_path()));
+        assert_eq!(lc.cached_entries.len(), 1);
+        assert_eq!(lc.cached_entries[0].title, "data");
+        assert_eq!(lc.cached_entries[0].keycap.as_deref(), Some("DIR"));
+
+        // Pressing Right arrow at end of input drills into `<root>/data/`.
+        let right_key = ShellKeyEvent {
+            keysym: Keysym::new(0xff53),
+            utf8: None,
+            ctrl: false,
+            alt: false,
+            shift: false,
+        };
+        let (changed, action) = lc.on_key(right_key, &comp, motion, now);
+        assert!(changed);
+        assert!(action.is_none());
+        assert_eq!(lc.input.text(), format!("{}/", data_dir.display()));
+        assert_eq!(lc.files_browse_dir.as_deref(), Some(data_dir.as_path()));
+        assert_eq!(lc.cached_entries.len(), 1);
+        assert_eq!(lc.cached_entries[0].title, "inside.rs");
+
+        // Dot prefix on final segment shows hidden entries in that directory automatically.
+        lc.input.clear();
+        lc.input.insert_text(&format!("{}/.hid", root.display()));
+        lc.refresh_entries(&comp);
+        assert!(lc.files_effective_hidden(lc.effective_query()));
+        assert_eq!(lc.cached_entries.len(), 1);
+        assert_eq!(lc.cached_entries[0].title, ".hidden");
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn files_mode_inline_ghost_and_completion_cover_dirs_files_and_fuzzy_matches() {
+        use sigv_render::wayland::Keysym;
+
+        let root = files_temp_tree("ghost");
+        let baidu = root.join("BaiduNetdiskDownload");
+        let blender = root.join("Blender_assets");
+        let steam = root.join("SteamLibrary");
+        let notes = root.join("Notes.md");
+        fs::create_dir_all(&baidu).unwrap();
+        fs::create_dir_all(&blender).unwrap();
+        fs::create_dir_all(&steam).unwrap();
+        fs::write(&notes, b"hello").unwrap();
+
+        let comp = MockCompositorBackend::default().snapshot();
+        let motion = MotionSpec::default();
+        let now = Instant::now();
+        let mut lc = LauncherController::default();
+        lc.open(&comp, motion, now);
+        lc.set_tab(LauncherMode::Files as u8, &comp, motion, now);
+
+        // Case-insensitive prefix match shows Fish-style ghost suffix with trailing `/`.
+        // Noisy mid-word match `SteamLibrary` is filtered out, while boundary acronym `Blender_assets` stays.
+        lc.input.insert_text(&format!("{}/ba", root.display()));
+        lc.refresh_entries(&comp);
+        assert_eq!(lc.cached_entries[0].title, "BaiduNetdiskDownload");
+        assert!(
+            !lc.cached_entries
+                .iter()
+                .any(|e| e.title == "SteamLibrary")
+        );
+        assert_eq!(
+            lc.files_ghost_suffix().as_deref(),
+            Some("iduNetdiskDownload/")
+        );
+
+        // Selecting a boundary fuzzy match (`Blender_assets` for `ba`) hides ghost text, while `→` still completes it.
+        let blender_idx = lc
+            .cached_entries
+            .iter()
+            .position(|e| e.title == "Blender_assets")
+            .expect("Blender_assets boundary fuzzy hit");
+        lc.selected = blender_idx;
+        assert_eq!(lc.files_ghost_suffix(), None);
+
+        let right_key = ShellKeyEvent {
+            keysym: Keysym::new(0xff53),
+            utf8: None,
+            ctrl: false,
+            alt: false,
+            shift: false,
+        };
+        let (changed, action) = lc.on_key(right_key.clone(), &comp, motion, now);
+        assert!(changed);
+        assert!(action.is_none());
+        assert_eq!(lc.input.text(), format!("{}/", blender.display()));
+
+        // File prefix match shows ghost suffix without `/` and completes to exact file path.
+        lc.input.clear();
+        lc.input.insert_text(&format!("{}/not", root.display()));
+        lc.refresh_entries(&comp);
+        assert_eq!(lc.cached_entries[0].title, "Notes.md");
+        assert_eq!(lc.files_ghost_suffix().as_deref(), Some("es.md"));
+
+        let (changed, action) = lc.on_key(right_key.clone(), &comp, motion, now);
+        assert!(changed);
+        assert!(action.is_none());
+        assert_eq!(lc.input.text(), notes.display().to_string());
+        assert_eq!(lc.files_ghost_suffix(), None);
+
+        // Pressing `→` again on the already-complete file is a no-op.
+        let (changed, _) = lc.on_key(right_key, &comp, motion, now);
+        assert!(!changed);
+
+        // UTF-8 case-insensitive prefix stripping stays char-boundary safe.
+        assert_eq!(
+            strip_prefix_case_insensitive("中文文档", "中文"),
+            Some("文档")
+        );
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn large_file_index_matches_asynchronously_without_blocking_ui() {
+        let root = files_temp_tree("async-query");
+        let target = root.join("sub/needle_file.rs");
+        let mut entries = Vec::with_capacity(ASYNC_FILE_QUERY_THRESHOLD + 64);
+        for i in 0..ASYNC_FILE_QUERY_THRESHOLD + 63 {
+            let rel = format!("dir{}/item_{i}.txt", i / 200);
+            entries.push(FileCandidate {
+                path: root.join(&rel),
+                rel_lower: rel,
+                is_dir: false,
+                is_symlink: false,
+                is_hidden: false,
+                depth: 2,
+            });
+        }
+        entries.push(FileCandidate {
+            path: target.clone(),
+            rel_lower: "sub/needle_file.rs".into(),
+            is_dir: false,
+            is_symlink: false,
+            is_hidden: false,
+            depth: 2,
+        });
+
+        let comp = MockCompositorBackend::default().snapshot();
+        let motion = MotionSpec::default();
+        let now = Instant::now();
+        let mut lc = LauncherController::default();
+        lc.open(&comp, motion, now);
+        lc.set_tab(LauncherMode::Files as u8, &comp, motion, now);
+        lc.files_index = Some(Arc::new(FileIndex {
+            root: root.clone(),
+            include_hidden: false,
+            entries,
+            truncated: false,
+        }));
+
+        lc.input
+            .insert_text(&format!("{}/...needle", root.display()));
+        lc.refresh_entries(&comp);
+        assert!(
+            lc.files_query.is_some(),
+            "queries over large indexes must run asynchronously"
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut found = false;
+        while Instant::now() < deadline {
+            lc.tick_file_search(&comp, Instant::now());
+            if lc
+                .cached_entries
+                .iter()
+                .any(|e| matches!(&e.action, LauncherAction::OpenPath(p) if p == &target))
+            {
+                found = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(found, "async query over large index did not deliver hits");
+        assert!(lc.files_query.is_none());
+
+        // Closing launcher drops the Arc<FileIndex>, cached hits, and any query handle.
+        lc.close(motion, Instant::now());
+        assert!(lc.files_index.is_none());
+        assert!(lc.files_cached_hits.is_none());
+        let _ = fs::remove_dir_all(root);
     }
 }

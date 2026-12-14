@@ -19,7 +19,7 @@ use sigv_ipc::{CLI_SOCKET_NAME, CliRequest, CliResponse};
 use sigv_motion::{MotionEdge, MotionPersonality, MotionSpec};
 
 #[derive(Debug, Parser)]
-#[command(name = "sigv", about = "Control client and utility toolkit for SIGV")]
+#[command(name = "sigv", version, about = "Control client and utility toolkit for SIGV")]
 struct Args {
     /// Override SIGV runtime socket directory (defaults to $SIGV_RUNTIME_DIR).
     #[arg(long)]
@@ -135,7 +135,7 @@ enum Command {
         #[arg(long)]
         check: bool,
         /// Reinstall even when the installed version already matches latest.
-        #[arg(long)]
+        #[arg(long, conflicts_with = "check")]
         force: bool,
         /// Install files without restarting the running sigv-daemon.
         #[arg(long)]
