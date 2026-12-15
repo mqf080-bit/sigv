@@ -7,9 +7,15 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue?style=flat-square)](LICENSE)
 [![Website](https://img.shields.io/badge/site-github.io%2Fsigv-111111?style=flat-square)](https://mqf080-bit.github.io/sigv/)
 
-![SIGV desktop on Niri 26.04](docs/images/sigv-desktop.png)
+![SIGV Spatial Dashboard on Niri 26.04](docs/images/sigv-dashboard.jpg)
 
-*SIGV on Niri 26.04: floating workspace bar with Sliding Vernier aperture, corner widgets, blurred overview backdrop, and live OKLCH wallpaper chroma.*
+*SIGV Spatial Dashboard (`Mod+A`) on Niri 26.04: 12-column live telemetry, per-track album-art OKLCH spectrum, solar daylight rail, workspace switcher, and floating bottom bar.*
+
+| Launcher (`Mod+Space`) & Corner Widgets | Control Center (`Mod+C`) |
+| :---: | :---: |
+| ![SIGV Launcher and desktop widgets](docs/images/sigv-launcher.jpg) | ![SIGV Control Center](docs/images/sigv-control.jpg) |
+| **Inbox (`Mod+N`) — Weather, Calendar & Notifications** | **Live OKLCH Starship Prompt & Frosted Terminal** |
+| ![SIGV Inbox](docs/images/sigv-inbox.jpg) | ![SIGV live OKLCH Starship prompt](docs/images/sigv-starship.jpg) |
 
 ---
 

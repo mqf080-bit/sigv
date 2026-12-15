@@ -88,20 +88,60 @@
           </div>
         </div>
 
-        <figure class="hero-frame">
+        <figure class="hero-frame" aria-label="SIGV live desktop gallery">
           <span class="corner tl" aria-hidden="true"></span>
           <span class="corner tr" aria-hidden="true"></span>
           <span class="corner bl" aria-hidden="true"></span>
           <span class="corner br" aria-hidden="true"></span>
-          <img
-            src="images/sigv-desktop.png"
-            alt="SIGV Wayland desktop shell running on Niri 26.04 with floating bar, corner widgets, and blurred overview backdrop"
-            loading="eager"
-          />
+
+          <div class="gallery-bar mono" role="tablist" aria-label="Surface captures">
+            <button class="gallery-tab is-active" data-shot="0" role="tab" aria-selected="true" type="button">01 DASHBOARD</button>
+            <button class="gallery-tab" data-shot="1" role="tab" aria-selected="false" type="button">02 LAUNCHER</button>
+            <button class="gallery-tab" data-shot="2" role="tab" aria-selected="false" type="button">03 CONTROL</button>
+            <button class="gallery-tab" data-shot="3" role="tab" aria-selected="false" type="button">04 INBOX</button>
+            <button class="gallery-tab" data-shot="4" role="tab" aria-selected="false" type="button">05 STARSHIP</button>
+            <div class="gallery-nav">
+              <button id="gallery-prev" class="gallery-step" type="button" aria-label="Previous screenshot">←</button>
+              <button id="gallery-next" class="gallery-step" type="button" aria-label="Next screenshot">→</button>
+            </div>
+          </div>
+
+          <div class="gallery-stage">
+            <img
+              id="gallery-main"
+              src="images/sigv-dashboard.jpg"
+              alt="SIGV Spatial Dashboard running on Niri 26.04 with 12-column telemetry, per-track album-art OKLCH spectrum, weather rail, and workspace switcher"
+              loading="eager"
+            />
+          </div>
+
           <figcaption class="mono">
-            <span>FIG 01 · SIGV ON NIRI 26.04</span>
-            <span class="muted">W4 SLIDING VERNIER · OKLCH CHROMA · EXT-BACKGROUND-EFFECT BLUR</span>
+            <span id="gallery-fig">FIG 01 · SPATIAL DASHBOARD (MOD+A)</span>
+            <span id="gallery-meta" class="muted">12-COL TELEMETRY · PER-TRACK OKLCH SPECTRUM · SOLAR RAIL · NIRI WORKSPACES</span>
           </figcaption>
+
+          <div class="gallery-thumbs" aria-label="Screenshot thumbnails">
+            <button class="thumb is-active" data-shot="0" type="button">
+              <img src="images/sigv-dashboard.jpg" alt="Spatial Dashboard thumbnail" loading="lazy" />
+              <span class="mono">01 · DASHBOARD</span>
+            </button>
+            <button class="thumb" data-shot="1" type="button">
+              <img src="images/sigv-launcher.jpg" alt="Command Deck Launcher thumbnail" loading="lazy" />
+              <span class="mono">02 · LAUNCHER</span>
+            </button>
+            <button class="thumb" data-shot="2" type="button">
+              <img src="images/sigv-control.jpg" alt="Control Center thumbnail" loading="lazy" />
+              <span class="mono">03 · CONTROL</span>
+            </button>
+            <button class="thumb" data-shot="3" type="button">
+              <img src="images/sigv-inbox.jpg" alt="Inbox thumbnail" loading="lazy" />
+              <span class="mono">04 · INBOX</span>
+            </button>
+            <button class="thumb" data-shot="4" type="button">
+              <img src="images/sigv-starship.jpg" alt="Starship prompt thumbnail" loading="lazy" />
+              <span class="mono">05 · STARSHIP</span>
+            </button>
+          </div>
         </figure>
       </div>
     </section>
