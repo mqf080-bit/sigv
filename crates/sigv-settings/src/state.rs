@@ -1342,7 +1342,7 @@ impl SettingsApp {
                 let modes_extra = self
                     .displays
                     .get(self.selected_display)
-                    .map_or(0.0, |d| if d.available_modes.len() > 1 { 64.0 } else { 0.0 });
+                    .map_or(0.0, |d| if !d.available_modes.is_empty() { 64.0 } else { 0.0 });
                 let pos_extra = if self.displays.len() > 1 { 64.0 } else { 0.0 };
                 // 24px safety covers subtitle re-wrapping on narrower settings windows
                 // (e.g. the "Ease-in-out Fade" caption grows to two lines).
