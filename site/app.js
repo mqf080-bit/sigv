@@ -193,12 +193,12 @@
 
   // Install snippets + copy button
   const SNIPPETS = {
-    arch: `curl -fLO https://github.com/mqf080-bit/sigv/releases/latest/download/sigv-0.1.8-x86_64.tar.gz
+    arch: `curl -fLO https://github.com/mqf080-bit/sigv/releases/latest/download/sigv-0.1.9-x86_64.tar.gz
 curl -fLO https://github.com/mqf080-bit/sigv/releases/latest/download/sha256sums.txt
 sha256sum -c sha256sums.txt
 
-tar -xzf sigv-0.1.8-x86_64.tar.gz
-cd sigv-0.1.8-x86_64
+tar -xzf sigv-0.1.9-x86_64.tar.gz
+cd sigv-0.1.9-x86_64
 
 ./install.sh --with-session --yes`,
     update: `# Compare installed vs. latest GitHub release (no sudo required)

@@ -78,7 +78,7 @@ cp -a "$REPO_ROOT/docs/README.md" "$REPO_ROOT/docs/ARCHITECTURE.md" \
 mkdir -p "$OUT/docs/images"
 cp -a "$REPO_ROOT/docs/GETTING_STARTED.md" "$REPO_ROOT/docs/KEYBINDINGS.md" \
     "$REPO_ROOT/docs/INPUT_METHOD.md" "$OUT/docs/"
-cp -a "$REPO_ROOT/docs/images/sigv-desktop.png" "$OUT/docs/images/"
+cp -a "$REPO_ROOT/docs/images/." "$OUT/docs/images/"
 cp -a "$REPO_ROOT/README.md" "$OUT/README.md"
 cp -a "$REPO_ROOT/CHANGELOG.md" "$OUT/CHANGELOG.md"
 cp -a "$REPO_ROOT/LICENSE" "$OUT/LICENSE"

@@ -3,6 +3,46 @@
 All notable changes to SIGV are documented here. This project follows
 [Semantic Versioning](https://semver.org/).
 
+## [0.1.9] - 2026-12-15
+
+### Added
+
+- **Live OKLCH Starship prompt integration**: `sigv-daemon` now generates a live theme-synced
+  Starship config at `~/.config/sigv/starship.toml` using `[palettes.sigv]` and terminal-adaptive
+  styles (`bold`/`dimmed`), alongside a static fallback at `contrib/starship/sigv.toml` and
+  non-destructive `fish` auto-activation in `install.sh` (only active when `STARSHIP_CONFIG` is
+  unset and `~/.config/starship.toml` does not exist).
+- **GitHub Actions CI & GitHub Pages showcase**: automated shell syntax checks, `cargo clippy
+  --workspace --all-targets --locked -- -D warnings`, and isolated `dbus-run-session` test runs
+  on `ubuntu-latest`, plus an interactive SIGV-styled showcase site at
+  `https://mqf080-bit.github.io/sigv/` with a 5-surface live gallery, `CONTRIBUTING.md`,
+  `SECURITY.md`, and an updated English `docs/ARCHITECTURE.md`.
+
+### Changed
+
+- **Freedesktop locale-aware Launcher indexing**: removed hardcoded Chinese keywords from the
+  Commands palette and replaced hardcoded `Name[zh_CN]` parsing with standard Freedesktop
+  `LC_ALL` → `LC_MESSAGES` → `LANG` `.desktop` locale resolution.
+- **Zero Cargo warnings workspace-wide**: wired `authors.workspace = true` and
+  `repository.workspace = true` across all 9 crates.
+- **Documentation hygiene**: archived completed historical milestone notes under `docs/archive/`
+  and bundled active docs and gallery captures in release tarballs.
+
+### Fixed
+
+- **Installer & daemon restart hardening**:
+  - `install.sh` now performs blocking `systemctl --user restart` outside `INVOCATION_ID` (and
+    `--no-block` with immediate return inside `INVOCATION_ID`), checks `daemon.lock` even when
+    `sigv ping` fails, adds a `SIGTERM` fallback, unlinks stale `cli.sock`, and passes
+    `--runtime-dir`.
+  - `bootstrap-arch-vm.sh` enforces fail-closed `sha256sums.txt` verification with `curl`
+    timeouts and strict `"browser_download_url"` filtering.
+  - `uninstall.sh` disables/stops `sigv-daemon.service` cleanly and passes `--runtime-dir`;
+    `dev/reload-daemon.sh` waits on `daemon.lock` via `flock`.
+- **Settings Displays scroll estimate**: accounted for single-mode displays (`!available_modes.is_empty()`)
+  in `estimated_content_height()` and made the `night_light` scroll assertions resilient to
+  fallback system font metrics on headless Linux/CI runners.
+
 ## [0.1.8] - 2026-12-14
 
 ### Added

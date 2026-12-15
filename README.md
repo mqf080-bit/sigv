@@ -36,12 +36,12 @@ Most Wayland desktop shells assemble Electron, GTK/WebKit, or QtQuick layers wit
 Prebuilt release bundles ship binaries, helpers, session snippets, and fail-closed SHA-256 verification. **No Rust toolchain is needed on the target machine.**
 
 ```bash
-curl -fLO https://github.com/mqf080-bit/sigv/releases/latest/download/sigv-0.1.8-x86_64.tar.gz
+curl -fLO https://github.com/mqf080-bit/sigv/releases/latest/download/sigv-0.1.9-x86_64.tar.gz
 curl -fLO https://github.com/mqf080-bit/sigv/releases/latest/download/sha256sums.txt
 sha256sum -c sha256sums.txt
 
-tar -xzf sigv-0.1.8-x86_64.tar.gz
-cd sigv-0.1.8-x86_64
+tar -xzf sigv-0.1.9-x86_64.tar.gz
+cd sigv-0.1.9-x86_64
 
 ./install.sh --with-session --yes   # fresh Arch / Niri session
 # ./install.sh --with-session --with-nirimod --yes  # optional NiriMod 0.5.0
@@ -59,7 +59,7 @@ sigv update
 Uninstall cleanly from an extracted release bundle (keeps your config and shared system packages by default):
 
 ```bash
-cd sigv-0.1.8-x86_64
+cd sigv-0.1.9-x86_64
 ./uninstall.sh
 ```
 
@@ -120,9 +120,9 @@ Browse the complete documentation index at **[`docs/README.md`](docs/README.md)*
 
 ---
 
-## Current Release: `v0.1.8`
+## Current Release: `v0.1.9`
 
-`v0.1.8` hardens the self-update and launcher release with non-recursive 1-level explicit-path browsing and Fish-style inline ghost completion (`→` / `Ctrl+Enter`), BFS recursive indexing, noise-free boundary-aware fuzzy ranking, and cancellable off-UI-thread matching over large (`> 10k`) file trees, alongside systemd-safe self-update restarts, sudo-free `sigv update`, and `SIGV_ISOLATED=1` safety guards. See [`CHANGELOG.md`](CHANGELOG.md) for full release history.
+`v0.1.9` adds live OKLCH **Starship** prompt theming (`~/.config/sigv/starship.toml`), switches Launcher `.desktop` indexing to standard Freedesktop locale resolution (`LC_ALL`/`LC_MESSAGES`/`LANG`), closes remaining `daemon.lock` / systemd restart and fail-closed VM bootstrap gaps, brings workspace Cargo/Clippy warnings to zero, and ships GitHub Actions CI + the live showcase site at [`mqf080-bit.github.io/sigv`](https://mqf080-bit.github.io/sigv/). See [`CHANGELOG.md`](CHANGELOG.md) for full release history.
 
 ## License
 
