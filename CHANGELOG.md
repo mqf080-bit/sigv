@@ -3,6 +3,27 @@
 All notable changes to SIGV are documented here. This project follows
 [Semantic Versioning](https://semver.org/).
 
+## [0.1.10] - 2026-12-17
+
+### Changed
+
+- **Battery lid policy on AC unplug while closed**: unplugging AC power while the laptop lid is
+  already closed (e.g. `lid_action_ac = "lock-screen-off"` or `"ignore"`, `lid_action_battery =
+  "suspend"`) now immediately evaluates `lid_action_battery` via UPower `OnBattery` state
+  transitions—honoring `Wait for media to finish before sleep` (`defer_sleep_while_media`),
+  `Keep Awake` (`inhibit_idle_lock`), and re-plug cancellation without spurious suspend on daemon
+  startup.
+- **Repository agent guide**: added `AGENTS.md` documenting workspace layout, non-negotiable
+  invariants, architecture pitfalls, and verification commands.
+
+### Fixed
+
+- **Dashboard media CJK overflow**: replaced char-count truncation in `sigv-dashboard` with
+  display-width-aware pixel truncation (`truncate_to_px`) and explicit `min_w(0.0)` / `max_w` /
+  `clip()` flex constraints on the media stage (plus agenda rows and workspace cards), preventing
+  long Chinese/CJK media titles from expanding past the card border and pushing `PREV` / `PAUSE` /
+  `NEXT` transport controls off-screen.
+
 ## [0.1.9] - 2026-12-15
 
 ### Added
