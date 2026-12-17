@@ -177,6 +177,7 @@ struct DaemonState {
     last_notified_bt: Option<BluetoothSnapshot>,
     last_notified_power_profile: Option<PowerProfile>,
     last_lid_closed: Option<bool>,
+    last_on_battery: Option<bool>,
     last_sleep_prepare_seq: u64,
     pending_sleep_release: bool,
     lock_frame_committed: bool,
@@ -595,15 +596,18 @@ struct LidPolicyDecision {
 }
 
 /// Pure AC/Battery lid-switch & media-deferred sleep state machine.
-/// - AC (`!on_battery`): follows `lid_action_ac` (default `"lock-screen-off"` -> lock + screen off, no sleep).
-/// - Battery (`on_battery`): follows `lid_action_battery` (default `"suspend"`). If `defer_sleep_while_media`
+/// - AC (`!cur_on_battery`): follows `lid_action_ac` (default `"lock-screen-off"` -> lock + screen off, no sleep).
+/// - Battery (`cur_on_battery`): follows `lid_action_battery` (default `"suspend"`). If `defer_sleep_while_media`
 ///   is enabled and MPRIS2 media is `Playing`, locks + turns off monitors and waits until media stops/pauses
 ///   before suspending.
+/// - Unplugging AC while the lid is already closed (`prev_on_battery == Some(false) -> true`) immediately
+///   re-evaluates `lid_action_battery` under the same media-deferral and `Keep Awake` rules.
 /// - `inhibit_idle_lock` (`Keep Awake`) inhibits automatic suspend while active.
 fn evaluate_lid_sleep_policy(
     prev_lid_closed: Option<bool>,
     cur_lid_closed: bool,
-    on_battery: bool,
+    prev_on_battery: Option<bool>,
+    cur_on_battery: bool,
     media_playing: bool,
     pending_media_suspend: bool,
     cfg: &sigv_config::PowerConfig,
@@ -624,9 +628,13 @@ fn evaluate_lid_sleep_policy(
         return dec;
     }
 
-    // Lid just closed: evaluate AC vs Battery policy.
-    if !prev_closed && cur_lid_closed {
-        let action = if on_battery {
+    // Lid just closed, OR AC power was unplugged while the lid is already closed:
+    // evaluate the active AC/Battery lid policy (including media-deferred sleep).
+    let lid_just_closed = !prev_closed && cur_lid_closed;
+    let unplugged_while_closed =
+        prev_closed && cur_lid_closed && prev_on_battery == Some(false) && cur_on_battery;
+    if lid_just_closed || unplugged_while_closed {
+        let action = if cur_on_battery {
             cfg.lid_action_battery.trim()
         } else {
             cfg.lid_action_ac.trim()
@@ -662,7 +670,7 @@ fn evaluate_lid_sleep_policy(
 
     // Lid remains closed while waiting for active media playback to finish.
     if cur_lid_closed && pending_media_suspend {
-        if cfg.inhibit_idle_lock || (!on_battery && cfg.lid_action_ac.trim() != "suspend") {
+        if cfg.inhibit_idle_lock || (!cur_on_battery && cfg.lid_action_ac.trim() != "suspend") {
             dec.next_pending_media_suspend = false;
         } else if !media_playing {
             dec.next_pending_media_suspend = false;
@@ -803,12 +811,14 @@ impl DaemonState {
         let decision = evaluate_lid_sleep_policy(
             self.last_lid_closed,
             sys.battery.lid_closed,
+            self.last_on_battery,
             sys.battery.on_battery,
             media_playing,
             self.pending_media_suspend,
             &self.config.power,
         );
         self.last_lid_closed = Some(sys.battery.lid_closed);
+        self.last_on_battery = Some(sys.battery.on_battery);
         let was_pending = self.pending_media_suspend;
         self.pending_media_suspend = decision.next_pending_media_suspend;
         if !was_pending && self.pending_media_suspend {
@@ -4002,6 +4012,7 @@ fn main() {
         last_notified_bt: None,
         last_notified_power_profile: None,
         last_lid_closed: None,
+        last_on_battery: None,
         last_sleep_prepare_seq: 0,
         pending_sleep_release: false,
         lock_frame_committed: false,
@@ -5768,41 +5779,151 @@ mod v2_phase3_snapshots {
         let cfg = sigv_config::PowerConfig::default();
 
         // 1) Plugged into AC: close lid -> lock + screen off, DO NOT sleep.
-        let d_ac = evaluate_lid_sleep_policy(Some(false), true, false, false, false, &cfg);
+        let d_ac = evaluate_lid_sleep_policy(Some(false), true, Some(false), false, false, false, &cfg);
         assert!(d_ac.lock_screen && d_ac.monitors_off);
         assert!(!d_ac.suspend_now && !d_ac.next_pending_media_suspend);
 
         // 2) On Battery + media Playing: close lid -> lock + screen off, DEFER sleep!
-        let d_bat_media = evaluate_lid_sleep_policy(Some(false), true, true, true, false, &cfg);
+        let d_bat_media =
+            evaluate_lid_sleep_policy(Some(false), true, Some(true), true, true, false, &cfg);
         assert!(d_bat_media.lock_screen && d_bat_media.monitors_off);
         assert!(!d_bat_media.suspend_now);
         assert!(d_bat_media.next_pending_media_suspend);
 
         // 3) While still closed on Battery, media finishes -> suspend immediately!
-        let d_bat_done = evaluate_lid_sleep_policy(Some(true), true, true, false, true, &cfg);
+        let d_bat_done =
+            evaluate_lid_sleep_policy(Some(true), true, Some(true), true, false, true, &cfg);
         assert!(d_bat_done.suspend_now);
         assert!(!d_bat_done.next_pending_media_suspend);
 
         // 4) On Battery + no media -> lock + screen off + suspend immediately.
-        let d_bat_idle = evaluate_lid_sleep_policy(Some(false), true, true, false, false, &cfg);
+        let d_bat_idle =
+            evaluate_lid_sleep_policy(Some(false), true, Some(true), true, false, false, &cfg);
         assert!(d_bat_idle.lock_screen && d_bat_idle.monitors_off && d_bat_idle.suspend_now);
 
         // 5) Lid opened while deferred -> cancel sleep & power monitors back on.
-        let d_open = evaluate_lid_sleep_policy(Some(true), false, true, true, true, &cfg);
+        let d_open = evaluate_lid_sleep_policy(Some(true), false, Some(true), true, true, true, &cfg);
         assert!(d_open.monitors_on && !d_open.suspend_now && !d_open.next_pending_media_suspend);
 
         // 6) Keep Awake (`inhibit_idle_lock = true`) blocks suspend even on battery.
         let mut cfg_awake = cfg.clone();
         cfg_awake.inhibit_idle_lock = true;
-        let d_awake = evaluate_lid_sleep_policy(Some(false), true, true, false, false, &cfg_awake);
+        let d_awake =
+            evaluate_lid_sleep_policy(Some(false), true, Some(true), true, false, false, &cfg_awake);
         assert!(!d_awake.suspend_now && !d_awake.next_pending_media_suspend);
 
         // 7) Ignore means no lock and no suspend, but the panel still blanks on lid close.
         let mut cfg_ignore = cfg.clone();
         cfg_ignore.lid_action_battery = "ignore".into();
-        let d_ignore = evaluate_lid_sleep_policy(Some(false), true, true, false, false, &cfg_ignore);
+        let d_ignore = evaluate_lid_sleep_policy(
+            Some(false),
+            true,
+            Some(true),
+            true,
+            false,
+            false,
+            &cfg_ignore,
+        );
         assert!(d_ignore.monitors_off);
         assert!(!d_ignore.lock_screen && !d_ignore.suspend_now);
+    }
+
+    #[test]
+    fn unplugging_ac_while_lid_already_closed_applies_battery_policy() {
+        use super::evaluate_lid_sleep_policy;
+        let cfg = sigv_config::PowerConfig::default();
+
+        // 1) Lid already closed on AC (`lock-screen-off`), then AC unplugged with no media -> suspend!
+        let d_unplug_idle =
+            evaluate_lid_sleep_policy(Some(true), true, Some(false), true, false, false, &cfg);
+        assert!(d_unplug_idle.lock_screen && d_unplug_idle.monitors_off);
+        assert!(d_unplug_idle.suspend_now);
+        assert!(!d_unplug_idle.next_pending_media_suspend);
+
+        // 2) Lid already closed on AC (`ignore`), then AC unplugged with no media -> lock + suspend!
+        let mut cfg_ac_ignore = cfg.clone();
+        cfg_ac_ignore.lid_action_ac = "ignore".into();
+        let d_ignore_unplug = evaluate_lid_sleep_policy(
+            Some(true),
+            true,
+            Some(false),
+            true,
+            false,
+            false,
+            &cfg_ac_ignore,
+        );
+        assert!(d_ignore_unplug.lock_screen && d_ignore_unplug.monitors_off);
+        assert!(d_ignore_unplug.suspend_now);
+
+        // 3) Lid already closed on AC, then AC unplugged while media is Playing -> defer sleep until media stops!
+        let d_unplug_media = evaluate_lid_sleep_policy(
+            Some(true),
+            true,
+            Some(false),
+            true,
+            true,
+            false,
+            &cfg_ac_ignore,
+        );
+        assert!(d_unplug_media.lock_screen && d_unplug_media.monitors_off);
+        assert!(!d_unplug_media.suspend_now);
+        assert!(d_unplug_media.next_pending_media_suspend);
+
+        // 3b) Plug AC back in while deferred -> cancel deferral.
+        let d_replug = evaluate_lid_sleep_policy(
+            Some(true),
+            true,
+            Some(true),
+            false,
+            true,
+            true,
+            &cfg_ac_ignore,
+        );
+        assert!(!d_replug.suspend_now && !d_replug.next_pending_media_suspend);
+
+        // 3c) Unplug AC again after media finishes -> suspend immediately!
+        let d_unplug_again = evaluate_lid_sleep_policy(
+            Some(true),
+            true,
+            Some(false),
+            true,
+            false,
+            false,
+            &cfg_ac_ignore,
+        );
+        assert!(d_unplug_again.suspend_now && !d_unplug_again.next_pending_media_suspend);
+
+        // 4) Lid already closed on AC + Keep Awake -> unplugging AC must NOT suspend.
+        let mut cfg_awake = cfg.clone();
+        cfg_awake.inhibit_idle_lock = true;
+        let d_awake = evaluate_lid_sleep_policy(
+            Some(true),
+            true,
+            Some(false),
+            true,
+            false,
+            false,
+            &cfg_awake,
+        );
+        assert!(!d_awake.suspend_now && !d_awake.next_pending_media_suspend);
+
+        // 5) Lid already closed on AC (`ignore`), battery policy is `lock-screen-off` -> locks without suspend.
+        let mut cfg_bat_lock = cfg_ac_ignore.clone();
+        cfg_bat_lock.lid_action_battery = "lock-screen-off".into();
+        let d_bat_lock = evaluate_lid_sleep_policy(
+            Some(true),
+            true,
+            Some(false),
+            true,
+            false,
+            false,
+            &cfg_bat_lock,
+        );
+        assert!(d_bat_lock.lock_screen && d_bat_lock.monitors_off && !d_bat_lock.suspend_now);
+
+        // 6) Daemon startup / hydration with lid already closed on battery must NOT spuriously suspend.
+        let d_boot = evaluate_lid_sleep_policy(None, true, None, true, false, false, &cfg);
+        assert!(!d_boot.suspend_now && !d_boot.lock_screen && !d_boot.monitors_off);
     }
 
     #[test]

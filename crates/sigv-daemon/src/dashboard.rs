@@ -601,17 +601,28 @@ impl DashboardController {
     ) -> Element {
         let media = &ctx.sys.media;
         let is_playing = media.is_actively_playing();
+        let art_size = if compact { 134.0 } else { 158.0 };
+        let body_gap = if compact { 14.0 } else { 20.0 };
+        let right_w = (w - px * 2.0 - art_size - body_gap).max(160.0);
+        let title_sz = if compact { 20.0 } else { 23.0 };
+        let sub_sz = 10.0;
+        let text_max_px = (right_w - 6.0).max(100.0);
+
         let title_str = if media.title.is_empty() {
             "No Active Player".to_string()
         } else {
-            truncate_chars(&media.title, if compact { 32 } else { 44 })
+            truncate_to_px(&media.title, title_sz, text_max_px)
         };
         let sub_str = if media.artist.is_empty() && media.album.is_empty() {
             "MPRIS2 · No Track".to_string()
         } else if media.album.is_empty() {
-            truncate_chars(&media.artist, 46)
+            truncate_to_px(&media.artist, sub_sz, text_max_px)
         } else {
-            truncate_chars(&format!("{} · {}", media.artist, media.album), 50)
+            truncate_to_px(
+                &format!("{} · {}", media.artist, media.album),
+                sub_sz,
+                text_max_px,
+            )
         };
 
         let head = self.module_header(
@@ -627,7 +638,6 @@ impl DashboardController {
             v2,
         );
 
-        let art_size = if compact { 134.0 } else { 158.0 };
         let artwork = match &ctx.album_art {
             Some((key, img_w, img_h, rgba)) => pixel_aperture_artwork(
                 key.clone(),
@@ -841,20 +851,25 @@ impl DashboardController {
         ]);
 
         let right_col = col()
+            .w(right_w)
+            .min_w(0.0)
+            .max_w(right_w)
             .grow(1.0)
+            .shrink(1.0)
             .gap(if compact { 8.0 } else { 10.0 })
             .clip()
             .children([
-                col().full_w().gap(2.0).clip().children([
-                    text(
-                        title_str,
-                        FontRole::SansLight,
-                        if compact { 20.0 } else { 23.0 },
-                        v2.text_primary,
-                    )
-                    .shrink(0.0),
-                    text(sub_str, FontRole::Mono, 10.0, v2.text_muted).shrink(0.0),
-                ]),
+                col()
+                    .full_w()
+                    .min_w(0.0)
+                    .max_w(right_w)
+                    .gap(2.0)
+                    .clip()
+                    .children([
+                        text(title_str, FontRole::SansLight, title_sz, v2.text_primary)
+                            .shrink(0.0),
+                        text(sub_str, FontRole::Mono, sub_sz, v2.text_muted).shrink(0.0),
+                    ]),
                 fft_box,
                 seek_rail,
                 foot_row,
@@ -862,9 +877,11 @@ impl DashboardController {
 
         let body = row()
             .full_w()
+            .min_w(0.0)
             .grow(1.0)
             .align_center()
-            .gap(if compact { 14.0 } else { 20.0 })
+            .gap(body_gap)
+            .clip()
             .children([artwork, right_col]);
 
         let card = col()
@@ -874,6 +891,7 @@ impl DashboardController {
             .py(py)
             .gap(if compact { 10.0 } else { 12.0 })
             .shrink(0.0)
+            .clip()
             .children([head, body]);
 
         // Use album_tokens border highlight on hover while preserving main surface material
@@ -1236,9 +1254,13 @@ impl DashboardController {
                         if is_next { v2.sig_vivid } else { v2.text_muted },
                     )
                     .shrink(0.0),
-                    row().grow(1.0).clip().child(
+                    row().grow(1.0).min_w(0.0).clip().child(
                         text(
-                            truncate_chars(&ev.title, if compact { 22 } else { 28 }),
+                            truncate_to_px(
+                                &ev.title,
+                                11.5,
+                                (w - px * 2.0 - 92.0).max(80.0),
+                            ),
                             if is_next {
                                 FontRole::SansMedium
                             } else {
@@ -1373,10 +1395,12 @@ impl DashboardController {
             ws_picks.push((next_idx, false, "Empty".into()));
         }
 
+        let ws_btn_text_max_px = ((w - px * 2.0 - 8.0) * 0.5 - 48.0).max(60.0);
         let mk_ws_btn = |idx: u8, active: bool, label: &str| {
             row()
                 .grow(1.0)
                 .basis(0.0)
+                .min_w(0.0)
                 .h(if compact { 34.0 } else { 38.0 })
                 .px(10.0)
                 .align_center()
@@ -1389,7 +1413,7 @@ impl DashboardController {
                 .children([
                     text(format!("{idx:02}"), FontRole::Mono, 10.5, v2.sig_vivid).shrink(0.0),
                     text(
-                        truncate_chars(label, if compact { 12 } else { 15 }),
+                        truncate_to_px(label, 11.5, ws_btn_text_max_px),
                         FontRole::SansMedium,
                         11.5,
                         v2.text_primary,
@@ -1637,6 +1661,53 @@ fn truncate_chars(s: &str, max: usize) -> String {
     }
 }
 
+fn is_wide_glyph(ch: char) -> bool {
+    let c = ch as u32;
+    matches!(
+        c,
+        0x1100..=0x115F
+            | 0x2E80..=0x303E
+            | 0x3040..=0x33FF
+            | 0x3400..=0x4DBF
+            | 0x4E00..=0x9FFF
+            | 0xAC00..=0xD7A3
+            | 0xF900..=0xFAFF
+            | 0xFE10..=0xFE6F
+            | 0xFF00..=0xFF60
+            | 0xFFE0..=0xFFE6
+            | 0x1F300..=0x1FAFF
+    )
+}
+
+fn truncate_to_px(s: &str, font_px: f32, max_px: f32) -> String {
+    let ellipsis_px = font_px * 0.90;
+    let budget = (max_px - ellipsis_px).max(font_px);
+    let mut used = 0.0_f32;
+    let mut out = String::new();
+    for ch in s.chars() {
+        let factor = if is_wide_glyph(ch) {
+            1.08
+        } else if matches!(
+            ch,
+            'i' | 'l' | 't' | 'f' | 'j' | 'I' | '1' | '.' | ',' | ':' | ';' | '\'' | '!' | ' ' | '·'
+        ) {
+            0.38
+        } else if ch.is_ascii_uppercase() {
+            0.70
+        } else {
+            0.58
+        };
+        let cw = font_px * factor;
+        if used + cw > budget {
+            let trimmed = out.trim_end();
+            return format!("{trimmed}…");
+        }
+        used += cw;
+        out.push(ch);
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1741,5 +1812,87 @@ mod tests {
             format_battery_dashboard(&ac_cap),
             ("80% · AC".into(), Some("Plugged in".into()))
         );
+    }
+
+    #[test]
+    fn dashboard_media_cjk_title_keeps_transport_buttons_inside_card() {
+        let cfg = SigvConfig::default();
+        let tokens = sigv_chroma::static_preset(sigv_chroma::ChromaScheme::Obsidian)
+            .for_polarity(sigv_chroma::ChromaPolarity::Dark)
+            .clone();
+        let comp = CompositorSnapshot::default();
+        let mut sys = SystemSnapshot::default();
+        sys.media.title =
+            "AI提示词怎么写？xQc用AI做游戏，提示词写得越乱反而越好？_哔哩哔哩_bilibili".into();
+        sys.media.artist = "哔哩哔哩超级长名字的创作者频道与副标题测试示例文本".into();
+        sys.media.album = "超长中文专辑名称用于验证仪表盘媒体卡片绝对不会溢出屏幕边界".into();
+        sys.media.status = sigv_sys::PlaybackStatus::Paused;
+        sys.media.length_us = 172_000_000;
+        sys.media.position_us = 93_000_000;
+
+        let telemetry = TelemetrySnapshot::default();
+        let ctx = DashboardContext {
+            config: &cfg,
+            tokens: &tokens,
+            album_tokens: &tokens,
+            comp: &comp,
+            sys: &sys,
+            telemetry: &telemetry,
+            weather: WeatherData::default(),
+            agenda: &[],
+            album_art: None,
+            fft_levels: [0.0; 32],
+            fft_peaks: [0.0; 32],
+            seek_frac: 0.54,
+            unread_count: 0,
+            dnd_enabled: false,
+            performance_mode: false,
+        };
+
+        let dash = DashboardController::default();
+        let mut engine = sigv_render::atlas::TextAndAtlasEngine::new();
+
+        for (logical_w, logical_h) in [(1600.0_f32, 1000.0_f32), (1280.0_f32, 800.0_f32)] {
+            let el = dash.build_element(&ctx, logical_w, logical_h);
+            let scene = sigv_render::layout::compute_scene(
+                el,
+                Some(logical_w),
+                Some(logical_h),
+                1.25,
+                None,
+                &mut engine,
+            );
+            let card = scene
+                .hits
+                .iter()
+                .find(|h| h.id == WidgetId::DashboardModule(1))
+                .expect("media module card hit rect");
+            assert!(
+                card.rect.x >= 0.0 && card.rect.x + card.rect.w <= logical_w + 0.5,
+                "media card overflowed viewport {logical_w}x{logical_h}: {:?}",
+                card.rect
+            );
+            for wid in [
+                WidgetId::MediaSeek,
+                WidgetId::MediaTransport(0),
+                WidgetId::MediaTransport(1),
+                WidgetId::MediaTransport(2),
+            ] {
+                let hit = scene
+                    .hits
+                    .iter()
+                    .find(|h| h.id == wid)
+                    .unwrap_or_else(|| panic!("missing hit rect for {wid:?}"));
+                assert!(
+                    hit.rect.x >= card.rect.x - 0.5
+                        && hit.rect.x + hit.rect.w <= card.rect.x + card.rect.w + 0.5
+                        && hit.rect.y >= card.rect.y - 0.5
+                        && hit.rect.y + hit.rect.h <= card.rect.y + card.rect.h + 0.5,
+                    "widget {wid:?} escaped media card on {logical_w}x{logical_h}: hit={:?} card={:?}",
+                    hit.rect,
+                    card.rect
+                );
+            }
+        }
     }
 }
