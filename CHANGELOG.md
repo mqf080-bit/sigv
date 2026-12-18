@@ -3,6 +3,45 @@
 All notable changes to SIGV are documented here. This project follows
 [Semantic Versioning](https://semver.org/).
 
+## [0.1.11] - 2026-12-18
+
+### Added
+
+- **Full multi-monitor Wayland shell support**: `sigv-daemon` and `sigv-render` now bind independent
+  per-output `sigv-wallpaper`, blurred `sigv-backdrop`, and `sigv-bar` layer surfaces to every
+  connected `wl_output` (with hotplug/unplug lifecycle and single-decode multi-resolution wallpaper
+  rasterization). Clicking a trigger on a secondary monitor's bar opens its popover on that monitor;
+  each bar scopes its W4 Vernier workspace strip and active window title to its own output (with
+  vivid vs. dimmed blade contrast for focused vs. unfocused monitors) and routes workspace clicks/scrolls
+  via Niri global workspace IDs.
+- **Interactive 2D multi-monitor Blueprint Topology & Primary rules (`sigv-settings`)**:
+  proportional real-coordinate drag-and-drop monitor arrangement with magnetic edge snapping, live
+  alignment guides, automatic zero-gap/zero-overlap settle, quick `LEFT` / `ABOVE` / `RIGHT` / `BELOW`
+  placement beneath the canvas, and an explicit `Primary Display` control (`focus-at-startup`, `(0,0)`
+  anchor, and SIGV widgets / lock prompt host).
+- **Custom Niri `modeline` preservation**: `sigv-settings` detects custom `modeline ...` directives
+  in `~/.config/niri/config.kdl`, exposes them as selectable `·ML` mode chips, and writes them
+  verbatim into the managed `sigv-outputs` block instead of overwriting them with non-EDID `mode`
+  entries.
+
+### Changed
+
+- **HiDPI album cover rendering**: preserved native square album cover resolution up to `776px`
+  without premature `388px` downscaling (Lanczos3 only when exceeding `776px`) and switched
+  `sigv-render` image upscaling from `Triangle` to `CatmullRom`.
+- **Matte Dashboard translucent veil**: `sigv-dashboard` now uses the calm translucent desktop veil
+  in Matte mode (keeping the 5 Swiss-grid cards 100% opaque Matte with blur disabled) so the
+  desktop remains visible behind the layout.
+
+### Fixed
+
+- **Session-lock primary prompt on lid-close suspend/resume**: `ext-session-lock-v1` now rebalances
+  the primary clock & password surface back to the preferred primary output when `eDP-1` reconnects
+  after opening the laptop lid, and clicking any secondary lock surface immediately promotes it to
+  primary as a safety fallback.
+- **Dashboard multi-output workspace scoping**: `sigv-dashboard` now filters its workspace cards to
+  the focused output instead of mixing duplicate indices across monitors.
+
 ## [0.1.10] - 2026-12-17
 
 ### Changed

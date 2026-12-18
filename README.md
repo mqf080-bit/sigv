@@ -36,12 +36,12 @@ Most Wayland desktop shells assemble Electron, GTK/WebKit, or QtQuick layers wit
 Prebuilt release bundles ship binaries, helpers, session snippets, and fail-closed SHA-256 verification. **No Rust toolchain is needed on the target machine.**
 
 ```bash
-curl -fLO https://github.com/mqf080-bit/sigv/releases/latest/download/sigv-0.1.10-x86_64.tar.gz
+curl -fLO https://github.com/mqf080-bit/sigv/releases/latest/download/sigv-0.1.11-x86_64.tar.gz
 curl -fLO https://github.com/mqf080-bit/sigv/releases/latest/download/sha256sums.txt
 sha256sum -c sha256sums.txt
 
-tar -xzf sigv-0.1.10-x86_64.tar.gz
-cd sigv-0.1.10-x86_64
+tar -xzf sigv-0.1.11-x86_64.tar.gz
+cd sigv-0.1.11-x86_64
 
 ./install.sh --with-session --yes   # fresh Arch / Niri session
 # ./install.sh --with-session --with-nirimod --yes  # optional NiriMod 0.5.0
@@ -59,7 +59,7 @@ sigv update
 Uninstall cleanly from an extracted release bundle (keeps your config and shared system packages by default):
 
 ```bash
-cd sigv-0.1.10-x86_64
+cd sigv-0.1.11-x86_64
 ./uninstall.sh
 ```
 
@@ -120,9 +120,9 @@ Browse the complete documentation index at **[`docs/README.md`](docs/README.md)*
 
 ---
 
-## Current Release: `v0.1.10`
+## Current Release: `v0.1.11`
 
-`v0.1.10` fixes long CJK media titles overflowing the Dashboard media stage (which previously pushed `PREV`/`PAUSE`/`NEXT` buttons off-screen) using pixel-width-aware truncation and strict flex bounds, and makes unplugging AC power while the laptop lid is already closed evaluate the battery lid policy (including media-deferred sleep and `Keep Awake`). See [`CHANGELOG.md`](CHANGELOG.md) for full release history.
+`v0.1.11` brings full multi-monitor Wayland shell support (per-output wallpapers, overview blur backdrops, per-output workspace bars with targeted popovers, and lid-resume lock-prompt rebalancing), an interactive 2D drag-and-drop Blueprint Topology with explicit Primary Display (`focus-at-startup`) and custom KDL `modeline` preservation in `sigv-settings`, translucent Matte Dashboard backdrop veils, and sharper HiDPI album cover rendering. See [`CHANGELOG.md`](CHANGELOG.md) for full release history.
 
 ## License
 
