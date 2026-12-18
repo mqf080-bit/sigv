@@ -488,7 +488,7 @@ impl TextAndAtlasEngine {
 
     /// Upload an arbitrary straight-RGBA8 bitmap (app icon or album artwork) into the RGBA atlas
     /// at exact physical pixel dimensions `(target_w, target_h)`. Resamples with premultiplied
-    /// Lanczos3/Triangle whenever source != target so the Nearest atlas sampler stays 1:1 crisp
+    /// Lanczos3/CatmullRom whenever source != target so the Nearest atlas sampler stays 1:1 crisp
     /// across all fractional scales (`1.0x`, `1.2x`, `1.25x`, `1.5x`, `2.0x`).
     pub fn ensure_rgba_image(
         &mut self,
@@ -551,7 +551,7 @@ impl TextAndAtlasEngine {
             let filter = if upload_w < src_w || upload_h < src_h {
                 image::imageops::FilterType::Lanczos3
             } else {
-                image::imageops::FilterType::Triangle
+                image::imageops::FilterType::CatmullRom
             };
             let mut resized =
                 image::imageops::resize(&src_img, upload_w, upload_h, filter).into_raw();

@@ -34,6 +34,10 @@ use crate::spectrum::LiveSpectrumCapture;
 
 const MEDIA_W: u32 = 388;
 const COVER_DIM: u32 = MEDIA_W;
+/// Upper bound for cached square album art textures (`2x` HiDPI cover slot).
+/// Smaller covers stay at native cropped resolution so `sigv-render` performs a single exact
+/// physical-pixel resample without double-blurring (`640 -> 388 -> 485`).
+const COVER_MAX_TEX_DIM: u32 = COVER_DIM * 2;
 const MEDIA_H: u32 = COVER_DIM + 258;
 const FFT_BANDS: usize = 32;
 
@@ -80,6 +84,7 @@ enum MediaPhase {
 struct CachedCover {
     art_url: String,
     extraction: ExtractionResult,
+    square_dim: u32,
     rgba_square: Arc<Vec<u8>>,
 }
 
@@ -142,19 +147,36 @@ impl Default for MediaController {
     }
 }
 
+fn prepare_square_cover(img: &image::DynamicImage) -> Option<(u32, Vec<u8>)> {
+    let side = img.width().min(img.height());
+    if side == 0 {
+        return None;
+    }
+    let crop_x = (img.width() - side) / 2;
+    let crop_y = (img.height() - side) / 2;
+    let cropped = img.crop_imm(crop_x, crop_y, side, side);
+    let (dim, rgba) = if side > COVER_MAX_TEX_DIM {
+        let resized = cropped
+            .resize_exact(
+                COVER_MAX_TEX_DIM,
+                COVER_MAX_TEX_DIM,
+                image::imageops::FilterType::Lanczos3,
+            )
+            .to_rgba8();
+        (COVER_MAX_TEX_DIM, resized.into_raw())
+    } else {
+        (side, cropped.to_rgba8().into_raw())
+    };
+    Some((dim, rgba))
+}
+
 fn decode_cover_sync(
     art_opt: Option<&str>,
     track_opt: Option<&str>,
 ) -> Option<CachedCover> {
     let img = crate::art::resolve_local_album_art(art_opt, track_opt)?;
     let extraction = extract_from_dynamic_image(&img, ChromaTuning::default()).ok()?;
-    let square_thumb = img
-        .resize_to_fill(
-            COVER_DIM,
-            COVER_DIM,
-            image::imageops::FilterType::Triangle,
-        )
-        .to_rgba8();
+    let (square_dim, rgba_square) = prepare_square_cover(&img)?;
     let cache_id = art_opt
         .or(track_opt)
         .unwrap_or("embedded")
@@ -162,7 +184,8 @@ fn decode_cover_sync(
     Some(CachedCover {
         art_url: cache_id,
         extraction,
-        rgba_square: Arc::new(square_thumb.into_raw()),
+        square_dim,
+        rgba_square: Arc::new(rgba_square),
     })
 }
 
@@ -353,9 +376,9 @@ impl MediaController {
     pub fn album_art_rgba(&self) -> Option<(String, u32, u32, Arc<Vec<u8>>)> {
         self.cached_cover.as_ref().map(|c| {
             (
-                format!("album:{}#sq{}", c.art_url, COVER_DIM),
-                COVER_DIM,
-                COVER_DIM,
+                format!("album:{}#sq{}", c.art_url, c.square_dim),
+                c.square_dim,
+                c.square_dim,
                 Arc::clone(&c.rgba_square),
             )
         })
@@ -743,9 +766,9 @@ impl MediaController {
 
         if let Some(cov) = &self.cached_cover {
             sleeve = sleeve.bg_image(
-                format!("album:{}#sq{}", cov.art_url, COVER_DIM),
-                COVER_DIM,
-                COVER_DIM,
+                format!("album:{}#sq{}", cov.art_url, cov.square_dim),
+                cov.square_dim,
+                cov.square_dim,
                 Arc::clone(&cov.rgba_square),
             );
         } else {
@@ -1456,5 +1479,26 @@ mod tests {
             texts.iter().any(|t| t == "--:--"),
             "expected --:-- total duration placeholder when length is unknown; got {texts:?}"
         );
+    }
+
+    #[test]
+    fn prepare_square_cover_preserves_hidpi_source_and_caps_huge_art() {
+        // 1) Spotify 640x640 stays native 640x640 (no premature downscale to 388px).
+        let spotify = image::DynamicImage::ImageRgba8(image::RgbaImage::new(640, 640));
+        let (dim, bytes) = prepare_square_cover(&spotify).expect("spotify square");
+        assert_eq!(dim, 640);
+        assert_eq!(bytes.len(), (640 * 640 * 4) as usize);
+
+        // 2) YouTube 336x188 center-crops to 188x188 without CPU pre-upscaling.
+        let yt = image::DynamicImage::ImageRgba8(image::RgbaImage::new(336, 188));
+        let (dim, bytes) = prepare_square_cover(&yt).expect("yt square");
+        assert_eq!(dim, 188);
+        assert_eq!(bytes.len(), (188 * 188 * 4) as usize);
+
+        // 3) High-res 1400x1400 FLAC cover caps at 2x HiDPI (`COVER_MAX_TEX_DIM`).
+        let flac = image::DynamicImage::ImageRgba8(image::RgbaImage::new(1400, 1400));
+        let (dim, bytes) = prepare_square_cover(&flac).expect("flac square");
+        assert_eq!(dim, COVER_MAX_TEX_DIM);
+        assert_eq!(bytes.len(), (COVER_MAX_TEX_DIM * COVER_MAX_TEX_DIM * 4) as usize);
     }
 }
