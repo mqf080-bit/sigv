@@ -37,6 +37,8 @@ pub struct WorkspaceInfo {
     pub is_active: bool,
     pub is_focused: bool,
     pub window_count: u32,
+    #[serde(default)]
+    pub active_window_id: Option<u64>,
 }
 
 /// Live compositor window entry driving `sigv-launcher v2` (`WS XX · RUNNING`)
@@ -66,6 +68,15 @@ pub trait CompositorBackend: Send {
     fn backend_name(&self) -> &'static str;
     fn snapshot(&self) -> CompositorSnapshot;
     fn focus_workspace(&mut self, idx: u8) -> Result<(), IpcError>;
+    /// Focus a specific workspace by its globally unique compositor ID (switches monitor focus too).
+    fn focus_workspace_id(&mut self, id: u64) -> Result<(), IpcError> {
+        if let Some(ws) = self.snapshot().workspaces.into_iter().find(|w| w.id == id) {
+            return self.focus_workspace(ws.idx);
+        }
+        Err(IpcError::Compositor(format!(
+            "workspace id {id} not found"
+        )))
+    }
     fn focus_window(&mut self, id: u64) -> Result<(), IpcError>;
     fn send_raw_action(&mut self, action_json: &serde_json::Value) -> Result<(), IpcError>;
 }
@@ -84,6 +95,8 @@ struct NiriWorkspaceWire {
     is_active: bool,
     #[serde(default)]
     is_focused: bool,
+    #[serde(default)]
+    active_window_id: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -126,6 +139,7 @@ impl NiriSharedState {
                 is_active: w.is_active,
                 is_focused: w.is_focused,
                 window_count: counts.get(&w.id).copied().unwrap_or(0),
+                active_window_id: w.active_window_id,
             })
             .collect();
         workspaces.sort_by_key(|w| (w.output.clone(), w.idx));
@@ -204,6 +218,19 @@ impl NiriSharedState {
                 }
             }
             return changed;
+        }
+
+        if let Some(active_win) = obj.get("WorkspaceActiveWindowChanged")
+            && let Some(ws_id) = active_win.get("workspace_id").and_then(|v| v.as_u64())
+        {
+            let next_win = active_win.get("active_window_id").and_then(|v| v.as_u64());
+            if let Some(ws) = self.workspaces.iter_mut().find(|w| w.id == ws_id)
+                && ws.active_window_id != next_win
+            {
+                ws.active_window_id = next_win;
+                return true;
+            }
+            return false;
         }
 
         if let Some(win_changed) = obj.get("WindowsChanged")
@@ -427,6 +454,18 @@ impl CompositorBackend for NiriBackend {
         Ok(())
     }
 
+    fn focus_workspace_id(&mut self, id: u64) -> Result<(), IpcError> {
+        let req = serde_json::json!({
+            "Action": {
+                "FocusWorkspace": {
+                    "reference": { "Id": id }
+                }
+            }
+        });
+        Self::rpc(&self.socket_path, &req)?;
+        Ok(())
+    }
+
     fn focus_window(&mut self, id: u64) -> Result<(), IpcError> {
         let req = serde_json::json!({
             "Action": {
@@ -465,6 +504,13 @@ impl Default for MockCompositorBackend {
                 is_active: idx == 1,
                 is_focused: idx == 1,
                 window_count: if matches!(idx, 1 | 2 | 3 | 5) { 1 } else { 0 },
+                active_window_id: match idx {
+                    1 => Some(101),
+                    2 => Some(102),
+                    3 => Some(103),
+                    5 => Some(104),
+                    _ => None,
+                },
             })
             .collect();
         let windows = vec![
@@ -530,14 +576,40 @@ impl CompositorBackend for MockCompositorBackend {
     }
 
     fn focus_workspace(&mut self, idx: u8) -> Result<(), IpcError> {
-        if !self.workspaces.iter().any(|w| w.idx == idx) {
+        let target_output = self
+            .workspaces
+            .iter()
+            .find(|w| w.is_focused)
+            .or_else(|| self.workspaces.first())
+            .map(|w| w.output.clone());
+        let Some(target_id) = self
+            .workspaces
+            .iter()
+            .find(|w| w.idx == idx && target_output.as_deref() == Some(w.output.as_str()))
+            .or_else(|| self.workspaces.iter().find(|w| w.idx == idx))
+            .map(|w| w.id)
+        else {
             return Err(IpcError::Compositor(format!(
                 "workspace index {idx} out of range"
             )));
-        }
+        };
+        self.focus_workspace_id(target_id)
+    }
+
+    fn focus_workspace_id(&mut self, id: u64) -> Result<(), IpcError> {
+        let Some(target_output) = self
+            .workspaces
+            .iter()
+            .find(|w| w.id == id)
+            .map(|w| w.output.clone())
+        else {
+            return Err(IpcError::Compositor(format!("workspace id {id} out of range")));
+        };
         for ws in &mut self.workspaces {
-            ws.is_active = ws.idx == idx;
-            ws.is_focused = ws.idx == idx;
+            if ws.output == target_output {
+                ws.is_active = ws.id == id;
+            }
+            ws.is_focused = ws.id == id;
         }
         Ok(())
     }
@@ -831,5 +903,35 @@ mod tests {
         assert!(state.apply_event(&serde_json::json!({
             "WorkspaceActivated": { "id": 2, "focused": true }
         })));
+    }
+
+    #[test]
+    fn niri_multi_output_workspace_activation_and_active_window_tracking() {
+        let mut state = NiriSharedState::default();
+        assert!(state.apply_event(&serde_json::json!({
+            "WorkspacesChanged": {
+                "workspaces": [
+                    {"id": 1, "idx": 1, "name": null, "output": "eDP-1", "is_active": true, "is_focused": true, "active_window_id": 10},
+                    {"id": 2, "idx": 2, "name": null, "output": "eDP-1", "is_active": false, "is_focused": false, "active_window_id": null},
+                    {"id": 3, "idx": 1, "name": null, "output": "HDMI-A-1", "is_active": true, "is_focused": false, "active_window_id": 20},
+                    {"id": 4, "idx": 2, "name": null, "output": "HDMI-A-1", "is_active": false, "is_focused": false, "active_window_id": null}
+                ]
+            }
+        })));
+        // Activating workspace 4 on HDMI-A-1 keeps eDP-1 ws 1 active (just unfocused).
+        assert!(state.apply_event(&serde_json::json!({
+            "WorkspaceActivated": { "id": 4, "focused": true }
+        })));
+        assert!(state.apply_event(&serde_json::json!({
+            "WorkspaceActiveWindowChanged": { "workspace_id": 4, "active_window_id": 25 }
+        })));
+        let snap = state.to_snapshot();
+        let edp1 = snap.workspaces.iter().find(|w| w.id == 1).unwrap();
+        let hdmi1 = snap.workspaces.iter().find(|w| w.id == 3).unwrap();
+        let hdmi2 = snap.workspaces.iter().find(|w| w.id == 4).unwrap();
+        assert!(edp1.is_active && !edp1.is_focused);
+        assert!(!hdmi1.is_active && !hdmi1.is_focused);
+        assert!(hdmi2.is_active && hdmi2.is_focused);
+        assert_eq!(hdmi2.active_window_id, Some(25));
     }
 }

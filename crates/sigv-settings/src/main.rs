@@ -407,6 +407,167 @@ mod tests {
     }
 
     #[test]
+    fn display_topology_drag_snaps_without_gap_and_primary_persists() {
+        use crate::state::{
+            DisplayOutputInfo, TopologyProjection, choose_primary_and_sort_displays,
+        };
+
+        // 1. Primary resolution must prefer (0,0) / eDP-* over alphabetical HDMI-A-1.
+        let mut raw = vec![
+            DisplayOutputInfo {
+                name: "HDMI-A-1".into(),
+                make_model: "Acer".into(),
+                mode: "1920x1080@60.00".into(),
+                available_modes: vec![],
+                logical_w: 1920,
+                logical_h: 1080,
+                pos_x: 1552,
+                pos_y: 0,
+                scale: 1.0,
+                transform: "normal".into(),
+                vrr_mode: "off".into(),
+                vrr_supported: false,
+                primary: false,
+                custom_modeline: None,
+                custom_modeline_mode: None,
+                use_custom_modeline: false,
+            },
+            DisplayOutputInfo {
+                name: "eDP-1".into(),
+                make_model: "Panel".into(),
+                mode: "2560x1600@120.00".into(),
+                available_modes: vec![],
+                logical_w: 1552,
+                logical_h: 970,
+                pos_x: 0,
+                pos_y: 0,
+                scale: 1.65,
+                transform: "normal".into(),
+                vrr_mode: "on-demand".into(),
+                vrr_supported: true,
+                primary: false,
+                custom_modeline: None,
+                custom_modeline_mode: None,
+                use_custom_modeline: false,
+            },
+        ];
+        choose_primary_and_sort_displays(&mut raw, None);
+        assert_eq!(raw[0].name, "eDP-1");
+        assert!(raw[0].primary);
+        assert!(!raw[1].primary);
+
+        // 2. Explicit KDL `focus-at-startup` overrides default (0,0) preference.
+        choose_primary_and_sort_displays(&mut raw, Some("HDMI-A-1"));
+        assert_eq!(raw[0].name, "HDMI-A-1");
+        assert!(raw[0].primary);
+
+        // 3. Interactive 2D drag on `pad2d:displays_topology` moves DP-1 to the left of eDP-1,
+        //    snaps flush with zero gap, normalizes Primary at (0,0), and writes KDL.
+        let root = temp_config_dir("disp-drag");
+        let niri = root.join("niri");
+        std::fs::create_dir_all(&niri).expect("niri dir");
+        std::fs::write(niri.join("config.kdl"), "layout {}\n").expect("seed kdl");
+        let now = Instant::now();
+        let mut app = SettingsApp::load(root.join("sigv"), Some(DomainId::Displays), None);
+        app.niri_bin = PathBuf::from("/bin/false");
+        assert_eq!(app.displays.len(), 2);
+        let (cw, ch) = (760.0_f32, 212.0_f32);
+        app.topo_canvas_size.set((cw, ch));
+        let proj = TopologyProjection::from_displays(&app.displays, cw, ch);
+        let (rx, ry, rw, rh) = proj.rect_for(&app.displays[1]);
+        let start_fx = (rx + rw * 0.5) / cw;
+        let start_fy = (ry + rh * 0.5) / ch;
+        let pad = WidgetId::Custom("pad2d:displays_topology".into());
+        assert!(app.on_drag_2d(pad.clone(), start_fx, start_fy, true, now));
+        assert_eq!(app.selected_display, 1);
+
+        // Drag far left of eDP-1 (0, 0).
+        let (tx, ty) = proj.world_to_canvas(-1800.0, 40.0);
+        let target_fx = (tx / cw).clamp(0.0, 1.0);
+        let target_fy = (ty / ch).clamp(0.0, 1.0);
+        assert!(app.on_drag_2d(pad.clone(), target_fx, target_fy, false, now));
+        assert!(app.on_drag_end(pad, now));
+
+        assert_eq!(app.displays[0].pos_x, 0);
+        assert_eq!(app.displays[0].pos_y, 0);
+        assert_eq!(
+            app.displays[1].pos_x + app.displays[1].logical_w as i32,
+            0,
+            "dragged display must snap flush to left edge of primary: {:?}",
+            app.displays[1]
+        );
+
+        // 4. Setting secondary as Primary writes `focus-at-startup` and normalizes new primary to (0,0).
+        app.selected_display = 1;
+        assert!(app.on_click(WidgetId::Custom("disp:set_primary".into()), now));
+        assert!(app.displays[1].primary);
+        assert_eq!((app.displays[1].pos_x, app.displays[1].pos_y), (0, 0));
+        let kdl = std::fs::read_to_string(niri.join("config.kdl")).expect("read kdl");
+        assert!(
+            kdl.contains("focus-at-startup"),
+            "KDL must include focus-at-startup for primary: {kdl}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn custom_kdl_modeline_is_preserved_across_settings_saves() {
+        let ml = "modeline 587.52 2560 2608 2640 2720 1600 1603 1609 1800 \"-hsync\" \"-vsync\"";
+        let root = temp_config_dir("disp-modeline");
+        let niri = root.join("niri");
+        std::fs::create_dir_all(&niri).expect("niri dir");
+        std::fs::write(
+            niri.join("config.kdl"),
+            format!("output \"eDP-1\" {{\n    {ml}\n}}\n"),
+        )
+        .expect("seed kdl");
+
+        let now = Instant::now();
+        let mut app = SettingsApp::load(root.join("sigv"), Some(DomainId::Displays), None);
+        app.niri_bin = PathBuf::from("/bin/false");
+        assert_eq!(app.displays[0].name, "eDP-1");
+        assert!(app.displays[0].use_custom_modeline);
+        assert_eq!(app.displays[0].mode, "2560x1600@120.00");
+
+        // Saving scale / Apply KDL must preserve the exact `modeline` instead of writing `mode`.
+        assert!(app.on_click(WidgetId::Custom("disp:scale:1.65".into()), now));
+        let kdl = std::fs::read_to_string(niri.join("config.kdl")).expect("read kdl");
+        let managed = kdl
+            .split("// >>> sigv-outputs >>>")
+            .nth(1)
+            .expect("managed sigv-outputs block");
+        assert!(
+            managed.contains(ml),
+            "managed block must preserve custom modeline: {managed}"
+        );
+        assert!(
+            !managed.contains("mode \"2560x1600@120.00\""),
+            "managed block must NOT overwrite modeline with EDID mode: {managed}"
+        );
+
+        // Explicitly picking an EDID mode switches to `mode "..."`, and picking index 0 returns to modeline.
+        assert!(app.on_click(WidgetId::Custom("disp:mode:1".into()), now));
+        assert!(!app.displays[0].use_custom_modeline);
+        let kdl_edid = std::fs::read_to_string(niri.join("config.kdl")).expect("read kdl");
+        let managed_edid = kdl_edid
+            .split("// >>> sigv-outputs >>>")
+            .nth(1)
+            .expect("managed block");
+        assert!(managed_edid.contains("mode \"1920x1080@144.00\""));
+        assert!(!managed_edid.contains(ml));
+
+        assert!(app.on_click(WidgetId::Custom("disp:mode:0".into()), now));
+        assert!(app.displays[0].use_custom_modeline);
+        let kdl_back = std::fs::read_to_string(niri.join("config.kdl")).expect("read kdl");
+        let managed_back = kdl_back
+            .split("// >>> sigv-outputs >>>")
+            .nth(1)
+            .expect("managed block");
+        assert!(managed_back.contains(ml));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn bt_pair_escape_cancels_and_does_not_hijack_other_domains() {
         use sigv_render::wayland::{Keysym, ShellKeyEvent};
         use crate::btpair::BtPairPrompt;

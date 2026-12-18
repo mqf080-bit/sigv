@@ -372,13 +372,33 @@ pub trait ShellApp {
     fn builtin_backdrop_path(&self) -> Option<PathBuf> {
         None
     }
-    fn on_wallpaper_viewport_size(&mut self, phys_w: u32, phys_h: u32);
+    /// Notify application of all active physical wallpaper viewport dimensions across outputs.
+    fn on_wallpaper_viewports(&mut self, sizes: &[(u32, u32)]);
     /// Notify application of the active output's logical viewport dimensions `(w, h)`.
     fn on_output_logical_size(&mut self, _logical_w: u32, _logical_h: u32) {}
+    /// Notify application of the primary output's logical viewport dimensions `(w, h)` (for desktop widgets).
+    fn on_primary_output_logical_size(&mut self, logical_w: u32, logical_h: u32) {
+        self.on_output_logical_size(logical_w, logical_h);
+    }
+    /// Optional preferred primary output name (e.g. from Niri `focus-at-startup`).
+    fn primary_output_name(&self) -> Option<String> {
+        None
+    }
+    /// Called when Wayland outputs change (hotplug or Niri `load-config-file`) so the app can
+    /// re-read Niri KDL output flags (e.g. `focus-at-startup`) without polling.
+    fn on_outputs_changed(&mut self) {}
+    /// Record which bar output originated the upcoming pointer/scroll interaction.
+    fn set_active_bar_output(&mut self, _output_name: Option<&str>) {}
     /// Notify application when a surface's Wayland fractional scale factor changes (e.g. 1.0 -> 1.2 / 1.25).
     fn on_surface_scale(&mut self, _surface: &SurfaceId, _scale: f32) {}
-    fn ready_wallpaper(&self) -> Option<ReadyWallpaper>;
-    fn build_bar(&self, logical_w: f32, logical_h: f32, scale: f32) -> Element;
+    fn ready_wallpaper_for(&self, phys_w: u32, phys_h: u32) -> Option<ReadyWallpaper>;
+    fn build_bar(
+        &self,
+        output_name: Option<&str>,
+        logical_w: f32,
+        logical_h: f32,
+        scale: f32,
+    ) -> Element;
 
     /// Advance animation clocks & expire completed exit animations or auto-dismiss timers.
     /// Returns `true` if any surface needs a redraw or lifecycle update.
@@ -476,11 +496,44 @@ pub enum WaylandError {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ScaleTarget {
-    Bar,
-    Wallpaper,
-    Backdrop,
+    Bar(u32),
+    Wallpaper(u32),
+    Backdrop(u32),
     Overlay(SurfaceId),
     Lock(u32),
+}
+
+/// Per-output floating `sigv-bar` layer surface.
+struct BarSurface {
+    output_name: Option<String>,
+    gpu_surface: Option<GpuSurface>,
+    layer: LayerSurface,
+    bg_effect: Option<ExtBackgroundEffectSurfaceV1>,
+    viewport: Option<WpViewport>,
+    _frac_scale: Option<WpFractionalScaleV1>,
+    logical_w: u32,
+    logical_h: u32,
+    scale: f32,
+    configured: bool,
+    dirty: bool,
+    frame_callback_pending: bool,
+    scene: Option<ComputedScene>,
+    c3: Concept3Tracker,
+    last_applied_blur: Option<Vec<(i32, i32, i32, i32)>>,
+    last_applied_input: Option<Vec<(i32, i32, i32, i32)>>,
+}
+
+impl Drop for BarSurface {
+    fn drop(&mut self) {
+        // Strictly drop wgpu swapchain before Wayland LayerSurface to prevent use-after-free.
+        self.gpu_surface.take();
+        if let Some(effect) = self.bg_effect.take() {
+            effect.destroy();
+        }
+        if let Some(vp) = self.viewport.take() {
+            vp.destroy();
+        }
+    }
 }
 
 /// Static zero-GPU `Layer::Background` wallpaper surface backed by a single `wl_shm` buffer.
@@ -693,23 +746,20 @@ struct HostState {
     // Drop GPU surfaces and wgpu context strictly BEFORE Wayland surfaces & Connection!
     active_lock: Option<ActiveSessionLock>,
     overlays: BTreeMap<SurfaceId, OverlaySurface>,
-    bar_gpu_surface: Option<GpuSurface>,
+    bars: BTreeMap<u32, BarSurface>,
     gpu_ctx: GpuContext,
 
-    bar_layer: LayerSurface,
-    wallpaper_surface: Option<WallpaperSurface>,
+    wallpaper_surfaces: BTreeMap<u32, WallpaperSurface>,
     desired_wallpaper: Option<PathBuf>,
-    backdrop_surface: Option<WallpaperSurface>,
+    backdrop_surfaces: BTreeMap<u32, WallpaperSurface>,
     desired_backdrop: Option<PathBuf>,
+    last_reported_wall_sizes: Vec<(u32, u32)>,
     text_engine: TextAndAtlasEngine,
 
     // Wayland extensions
     bg_effect_manager: Option<ExtBackgroundEffectManagerV1>,
-    bar_bg_effect: Option<ExtBackgroundEffectSurfaceV1>,
     frac_scale_manager: Option<WpFractionalScaleManagerV1>,
-    _bar_frac_scale: Option<WpFractionalScaleV1>,
     viewporter: Option<WpViewporter>,
-    bar_viewport: Option<WpViewport>,
     text_input_manager: Option<ZwpTextInputManagerV3>,
     text_input: Option<ZwpTextInputV3>,
     ime_focused: bool,
@@ -731,26 +781,20 @@ struct HostState {
     loop_signal: LoopSignal,
     deadline_token: Option<RegistrationToken>,
 
-    // Bar state & telemetry
+    // Bar & multi-output state
     bar_geom: BarGeometry,
-    logical_w: u32,
-    logical_h: u32,
-    scale: f32,
-    configured: bool,
+    default_scale: f32,
     dirty: bool,
     overlays_dirty: bool,
     lock_dirty: bool,
-    frame_callback_pending: bool,
+    overlay_target_output: Option<u32>,
+    active_primary_output_id: Option<u32>,
     telemetry: Arc<RenderTelemetry>,
-    bar_scene: Option<ComputedScene>,
     pointer_pos: (f32, f32),
     active_drag: Option<(SurfaceId, WidgetId, LogicalRect)>,
     pending_long_press: Option<PendingLongPress>,
     next_long_press_id: u64,
-    bar_c3: Concept3Tracker,
     lock_c3: Concept3Tracker,
-    last_applied_bar_blur: Option<Vec<(i32, i32, i32, i32)>>,
-    last_applied_bar_input: Option<Vec<(i32, i32, i32, i32)>>,
     app: Box<dyn ShellApp>,
 
     // Night Light: `zwlr_gamma_control_v1` output ramps + ease-in-out fade clock.
@@ -786,17 +830,11 @@ impl Drop for HostState {
             lock.unlock_and_teardown();
         }
         self.overlays.clear();
-        self.bar_gpu_surface.take();
-        self.wallpaper_surface.take();
-        self.backdrop_surface.take();
+        self.bars.clear();
+        self.wallpaper_surfaces.clear();
+        self.backdrop_surfaces.clear();
         if let Some(ti) = self.text_input.take() {
             ti.destroy();
-        }
-        if let Some(effect) = self.bar_bg_effect.take() {
-            effect.destroy();
-        }
-        if let Some(vp) = self.bar_viewport.take() {
-            vp.destroy();
         }
     }
 }
@@ -1087,24 +1125,119 @@ impl Concept3Tracker {
 }
 
 impl HostState {
-    fn surface_id_for_wl(&self, surface: &wl_surface::WlSurface) -> Option<SurfaceId> {
+    fn surface_target_for_wl(&self, surface: &wl_surface::WlSurface) -> Option<(SurfaceId, Option<u32>)> {
         let id = surface.id();
-        if id == self.bar_layer.wl_surface().id() {
-            return Some(SurfaceId::Bar);
+        for (&oid, bar) in &self.bars {
+            if bar.layer.wl_surface().id() == id {
+                return Some((SurfaceId::Bar, Some(oid)));
+            }
         }
         if let Some(lock) = &self.active_lock {
             for entry in &lock.surfaces {
                 if entry.lock_surface.wl_surface().id() == id {
-                    return Some(SurfaceId::Lock);
+                    return Some((SurfaceId::Lock, Some(entry.output_id)));
                 }
             }
         }
         for (sid, ov) in &self.overlays {
             if ov.layer.wl_surface().id() == id {
-                return Some(sid.clone());
+                return Some((sid.clone(), None));
             }
         }
         None
+    }
+
+    fn surface_id_for_wl(&self, surface: &wl_surface::WlSurface) -> Option<SurfaceId> {
+        self.surface_target_for_wl(surface).map(|(sid, _)| sid)
+    }
+
+    /// Resolve the preferred primary `wl_output` using:
+    /// 1) explicit name from `ShellApp::primary_output_name` (e.g. Niri `focus-at-startup`),
+    /// 2) output positioned at logical `(0, 0)` (preferring `eDP-*` on tie),
+    /// 3) built-in `eDP-*` panel,
+    /// 4) first connected output.
+    fn resolve_primary_output(&self) -> Option<wl_output::WlOutput> {
+        let outputs: Vec<wl_output::WlOutput> = self.output_state.outputs().collect();
+        if outputs.is_empty() {
+            return None;
+        }
+        if let Some(wanted) = self.app.primary_output_name()
+            && let Some(out) = outputs.iter().find(|o| {
+                self.output_state
+                    .info(o)
+                    .and_then(|i| i.name)
+                    .is_some_and(|n| n == wanted)
+            })
+        {
+            return Some(out.clone());
+        }
+        if let Some(out) = outputs.iter().find(|o| {
+            self.output_state.info(o).is_some_and(|i| {
+                i.logical_position == Some((0, 0))
+                    && i.name.as_deref().is_some_and(|n| n.starts_with("eDP"))
+            })
+        }) {
+            return Some(out.clone());
+        }
+        if let Some(out) = outputs.iter().find(|o| {
+            self.output_state
+                .info(o)
+                .is_some_and(|i| i.logical_position == Some((0, 0)))
+        }) {
+            return Some(out.clone());
+        }
+        if let Some(out) = outputs.iter().find(|o| {
+            self.output_state
+                .info(o)
+                .and_then(|i| i.name)
+                .is_some_and(|n| n.starts_with("eDP"))
+        }) {
+            return Some(out.clone());
+        }
+        outputs.into_iter().next()
+    }
+
+    fn output_by_id(&self, oid: u32) -> Option<wl_output::WlOutput> {
+        self.output_state
+            .outputs()
+            .find(|o| o.id().protocol_id() == oid)
+    }
+
+    fn mark_all_bars_dirty(&mut self) {
+        self.dirty = true;
+        for bar in self.bars.values_mut() {
+            bar.dirty = true;
+        }
+    }
+
+    /// Ensure the active `ext-session-lock-v1` primary prompt follows the preferred primary output
+    /// (e.g. reclaiming `eDP-1` when the laptop lid reopens after suspend).
+    fn rebalance_lock_primary(&mut self) -> bool {
+        let preferred_oid = self
+            .resolve_primary_output()
+            .map(|o| o.id().protocol_id());
+        let Some(lock) = &mut self.active_lock else {
+            return false;
+        };
+        if lock.surfaces.is_empty() {
+            return false;
+        }
+        let target_oid = preferred_oid
+            .filter(|pid| lock.surfaces.iter().any(|s| s.output_id == *pid))
+            .unwrap_or(lock.surfaces[0].output_id);
+        let mut changed = false;
+        for entry in &mut lock.surfaces {
+            let next = entry.output_id == target_oid;
+            if entry.is_primary != next {
+                entry.is_primary = next;
+                entry.paint_dirty = true;
+                changed = true;
+            }
+        }
+        if changed {
+            self.lock_dirty = true;
+        }
+        changed
     }
 
     fn create_lock_surface_entry(
@@ -1149,7 +1282,7 @@ impl HostState {
             _frac_scale: frac_scale,
             logical_w: 0,
             logical_h: 0,
-            scale: self.scale,
+            scale: self.default_scale,
             configured: false,
             paint_dirty: true,
             frame_callback_pending: false,
@@ -1164,12 +1297,17 @@ impl HostState {
                     Ok(session_lock) => {
                         let outputs: Vec<wl_output::WlOutput> =
                             self.output_state.outputs().collect();
+                        let primary_oid = self
+                            .resolve_primary_output()
+                            .map(|o| o.id().protocol_id());
                         let mut surfaces = Vec::with_capacity(outputs.len());
                         for (idx, output) in outputs.into_iter().enumerate() {
+                            let oid = output.id().protocol_id();
+                            let is_primary = primary_oid.map_or(idx == 0, |pid| pid == oid);
                             surfaces.push(self.create_lock_surface_entry(
                                 &session_lock,
                                 output,
-                                idx == 0,
+                                is_primary,
                                 qh,
                             ));
                         }
@@ -1306,8 +1444,11 @@ impl HostState {
         }
     }
 
-    fn apply_bar_layer_geometry(&mut self, geom: BarGeometry) {
-        self.bar_geom = geom;
+    fn apply_bar_layer_geometry_for(
+        compositor: &CompositorState,
+        bar: &mut BarSurface,
+        geom: BarGeometry,
+    ) {
         let (anchor, req_w, req_h, excl) = match geom.edge {
             BarEdge::Bottom => (
                 Anchor::BOTTOM | Anchor::LEFT | Anchor::RIGHT,
@@ -1329,24 +1470,110 @@ impl HostState {
             ),
         };
         let (mt, mr, mb, ml) = geom.margin;
-        self.bar_layer.set_anchor(anchor);
-        self.bar_layer.set_size(req_w, req_h);
-        self.bar_layer.set_margin(mt, mr, mb, ml);
+        bar.layer.set_anchor(anchor);
+        bar.layer.set_size(req_w, req_h);
+        bar.layer.set_margin(mt, mr, mb, ml);
         // Smithay / Niri LayerMap adds the anchored margin to `exclusive_zone` (`10 + 38 = 48px`
         // horizontal, `10 + 48 = 58px` Left), keeping windows and popovers cleanly outside the bar.
-        self.bar_layer.set_exclusive_zone(excl);
-        self.bar_layer
+        bar.layer.set_exclusive_zone(excl);
+        bar.layer
             .set_keyboard_interactivity(KeyboardInteractivity::None);
-        self.last_applied_bar_blur = None;
-        self.last_applied_bar_input = None;
-        self.sync_bar_regions(&[]);
-        self.bar_layer.commit();
-        self.dirty = true;
+        bar.last_applied_blur = None;
+        bar.last_applied_input = None;
+        Self::sync_bar_regions_for(compositor, bar, geom, &[]);
+        bar.layer.commit();
+        bar.dirty = true;
+    }
+
+    fn create_bar_surface(
+        &self,
+        output: &wl_output::WlOutput,
+        qh: &QueueHandle<Self>,
+    ) -> BarSurface {
+        let output_id = output.id().protocol_id();
+        let output_name = self.output_state.info(output).and_then(|i| i.name);
+        let init_scale = self
+            .output_state
+            .info(output)
+            .map(|i| i.scale_factor.max(1) as f32)
+            .unwrap_or(self.default_scale);
+        let wl_surface = self.compositor_state.create_surface(qh);
+        let bg_effect = self
+            .bg_effect_manager
+            .as_ref()
+            .map(|mgr| mgr.get_background_effect(&wl_surface, qh, ()));
+        let frac_scale = self
+            .frac_scale_manager
+            .as_ref()
+            .map(|mgr| mgr.get_fractional_scale(&wl_surface, qh, ScaleTarget::Bar(output_id)));
+        let viewport = self
+            .viewporter
+            .as_ref()
+            .map(|vp| vp.get_viewport(&wl_surface, qh, ()));
+        let layer = self.layer_shell.create_layer_surface(
+            qh,
+            wl_surface,
+            Layer::Top,
+            Some("sigv-bar"),
+            Some(output),
+        );
+        let gpu_surface = match self.gpu_ctx.create_surface(&self.conn, layer.wl_surface()) {
+            Ok(s) => Some(s),
+            Err(err) => {
+                eprintln!("[sigv-render] bar GPU surface error on output {output_id}: {err}");
+                None
+            }
+        };
+        let mut bar = BarSurface {
+            output_name,
+            gpu_surface,
+            layer,
+            bg_effect,
+            viewport,
+            _frac_scale: frac_scale,
+            logical_w: 0,
+            logical_h: 0,
+            scale: init_scale,
+            configured: false,
+            dirty: true,
+            frame_callback_pending: false,
+            scene: None,
+            c3: Concept3Tracker::default(),
+            last_applied_blur: None,
+            last_applied_input: None,
+        };
+        Self::apply_bar_layer_geometry_for(&self.compositor_state, &mut bar, self.bar_geom);
+        bar
+    }
+
+    fn sync_bars(&mut self, qh: &QueueHandle<Self>) {
+        let outputs: Vec<wl_output::WlOutput> = self.output_state.outputs().collect();
+        let live_ids: Vec<u32> = outputs.iter().map(|o| o.id().protocol_id()).collect();
+        self.bars.retain(|oid, _| live_ids.contains(oid));
+
+        for output in outputs {
+            let oid = output.id().protocol_id();
+            let info_name = self.output_state.info(&output).and_then(|i| i.name);
+            if let Some(bar) = self.bars.get_mut(&oid) {
+                if bar.output_name != info_name {
+                    bar.output_name = info_name;
+                    bar.dirty = true;
+                }
+            } else {
+                let bar = self.create_bar_surface(&output, qh);
+                self.bars.insert(oid, bar);
+            }
+        }
     }
 
     /// Synchronize exact per-island `ext_background_effect_v1` blur and click-through input
-    /// regions for `sigv-bar` (Form A unified rail vs Form B Tri-Island with live wallpaper gaps).
-    fn sync_bar_regions(&mut self, surface_regions: &[LogicalRect]) {
+    /// regions for one `sigv-bar` surface (Form A unified rail vs Form B Tri-Island).
+    fn sync_bar_regions_for(
+        compositor: &CompositorState,
+        bar: &mut BarSurface,
+        bar_geom: BarGeometry,
+        surface_regions: &[LogicalRect],
+    ) {
         let mut rects: Vec<(i32, i32, i32, i32)> = surface_regions
             .iter()
             .filter_map(|r| {
@@ -1357,18 +1584,18 @@ impl HostState {
                 (w > 0 && h > 0).then_some((x, y, w, h))
             })
             .collect();
-        if rects.is_empty() && self.logical_w > 0 && self.logical_h > 0 {
-            rects.push((0, 0, self.logical_w as i32, self.logical_h as i32));
+        if rects.is_empty() && bar.logical_w > 0 && bar.logical_h > 0 {
+            rects.push((0, 0, bar.logical_w as i32, bar.logical_h as i32));
         }
 
-        if let Some(effect) = &self.bar_bg_effect {
-            let desired_blur = if self.bar_geom.blur_enabled {
+        if let Some(effect) = &bar.bg_effect {
+            let desired_blur = if bar_geom.blur_enabled {
                 rects.clone()
             } else {
                 Vec::new()
             };
-            if self.last_applied_bar_blur.as_ref() != Some(&desired_blur)
-                && let Ok(region) = Region::new(&self.compositor_state)
+            if bar.last_applied_blur.as_ref() != Some(&desired_blur)
+                && let Ok(region) = Region::new(compositor)
             {
                 // Always submit an explicit wl_region (empty when blur is off) so Niri
                 // `layer-rule { blur true }` never blurs Matte mode or Form B transparent gaps.
@@ -1376,27 +1603,27 @@ impl HostState {
                     region.add(x, y, w, h);
                 }
                 effect.set_blur_region(Some(region.wl_region()));
-                self.last_applied_bar_blur = Some(desired_blur);
+                bar.last_applied_blur = Some(desired_blur);
             }
         }
 
-        let desired_input = if self.bar_geom.form == BarForm::TriIsland && !rects.is_empty() {
+        let desired_input = if bar_geom.form == BarForm::TriIsland && !rects.is_empty() {
             rects
         } else {
             Vec::new()
         };
-        if self.last_applied_bar_input.as_ref() != Some(&desired_input) {
+        if bar.last_applied_input.as_ref() != Some(&desired_input) {
             if desired_input.is_empty() {
-                self.bar_layer.wl_surface().set_input_region(None);
-                self.last_applied_bar_input = Some(Vec::new());
-            } else if let Ok(region) = Region::new(&self.compositor_state) {
+                bar.layer.wl_surface().set_input_region(None);
+                bar.last_applied_input = Some(Vec::new());
+            } else if let Ok(region) = Region::new(compositor) {
                 for &(x, y, w, h) in &desired_input {
                     region.add(x, y, w, h);
                 }
-                self.bar_layer
+                bar.layer
                     .wl_surface()
                     .set_input_region(Some(region.wl_region()));
-                self.last_applied_bar_input = Some(desired_input);
+                bar.last_applied_input = Some(desired_input);
             }
         }
     }
@@ -1490,19 +1717,36 @@ impl HostState {
         }
     }
 
-    fn sync_wallpaper_surface(&mut self, qh: &QueueHandle<Self>) {
+    fn sync_wallpaper_surfaces(&mut self, qh: &QueueHandle<Self>) {
         let desired = self.app.builtin_wallpaper_path();
         if desired != self.desired_wallpaper {
             self.desired_wallpaper = desired.clone();
         }
 
         let Some(_path) = desired else {
-            self.wallpaper_surface.take();
-            let _ = self.conn.flush();
+            if !self.wallpaper_surfaces.is_empty() {
+                self.wallpaper_surfaces.clear();
+                self.report_wallpaper_viewports();
+                let _ = self.conn.flush();
+            }
             return;
         };
 
-        if self.wallpaper_surface.is_none() {
+        let outputs: Vec<wl_output::WlOutput> = self.output_state.outputs().collect();
+        let live_ids: Vec<u32> = outputs.iter().map(|o| o.id().protocol_id()).collect();
+        self.wallpaper_surfaces.retain(|oid, _| live_ids.contains(oid));
+
+        let mut created_any = false;
+        for output in outputs {
+            let oid = output.id().protocol_id();
+            if self.wallpaper_surfaces.contains_key(&oid) {
+                continue;
+            }
+            let init_scale = self
+                .output_state
+                .info(&output)
+                .map(|i| i.scale_factor.max(1) as f32)
+                .unwrap_or(self.default_scale);
             let wl_surf = self.compositor_state.create_surface(qh);
             let viewport = self
                 .viewporter
@@ -1511,13 +1755,13 @@ impl HostState {
             let frac_scale = self
                 .frac_scale_manager
                 .as_ref()
-                .map(|mgr| mgr.get_fractional_scale(&wl_surf, qh, ScaleTarget::Wallpaper));
+                .map(|mgr| mgr.get_fractional_scale(&wl_surf, qh, ScaleTarget::Wallpaper(oid)));
             let layer = self.layer_shell.create_layer_surface(
                 qh,
                 wl_surf,
                 Layer::Background,
                 Some("sigv-wallpaper"),
-                None,
+                Some(&output),
             );
             layer.set_anchor(Anchor::TOP | Anchor::BOTTOM | Anchor::LEFT | Anchor::RIGHT);
             layer.set_size(0, 0);
@@ -1525,50 +1769,105 @@ impl HostState {
             layer.set_keyboard_interactivity(KeyboardInteractivity::None);
             layer.commit();
 
-            self.wallpaper_surface = Some(WallpaperSurface {
-                layer,
-                viewport,
-                _frac_scale: frac_scale,
-                pool: None,
-                logical_w: 0,
-                logical_h: 0,
-                scale: self.scale,
-                configured: false,
-                rendered_path: None,
-                rendered_phys: (0, 0),
-                rendered_logical: (0, 0),
-                rendered_sigma: None,
-            });
+            self.wallpaper_surfaces.insert(
+                oid,
+                WallpaperSurface {
+                    layer,
+                    viewport,
+                    _frac_scale: frac_scale,
+                    pool: None,
+                    logical_w: 0,
+                    logical_h: 0,
+                    scale: init_scale,
+                    configured: false,
+                    rendered_path: None,
+                    rendered_phys: (0, 0),
+                    rendered_logical: (0, 0),
+                    rendered_sigma: None,
+                },
+            );
+            created_any = true;
+        }
+        if created_any {
             let _ = self.conn.flush();
-        } else {
-            self.commit_ready_wallpaper_if_needed();
         }
+        self.commit_ready_wallpapers_if_needed();
     }
 
-    fn commit_ready_wallpaper_if_needed(&mut self) {
-        let ready = self.app.ready_wallpaper();
-        if let Some((w, h)) =
-            self.wallpaper_surface
-                .as_mut()
-                .and_then(|ws| ws.commit(ready, false, &self.shm, &self.conn))
+    fn report_wallpaper_viewports(&mut self) {
+        let mut sizes: Vec<(u32, u32)> = Vec::new();
+        for ws in self
+            .wallpaper_surfaces
+            .values()
+            .chain(self.backdrop_surfaces.values())
         {
-            self.app.on_wallpaper_viewport_size(w, h);
+            if ws.configured && ws.logical_w > 0 && ws.logical_h > 0 {
+                let pw = ((ws.logical_w as f32) * ws.scale).round().max(1.0) as u32;
+                let ph = ((ws.logical_h as f32) * ws.scale).round().max(1.0) as u32;
+                if !sizes.contains(&(pw, ph)) {
+                    sizes.push((pw, ph));
+                }
+            }
+        }
+        sizes.sort_unstable();
+        if sizes != self.last_reported_wall_sizes {
+            self.last_reported_wall_sizes = sizes.clone();
+            self.app.on_wallpaper_viewports(&sizes);
         }
     }
 
-    fn sync_backdrop_surface(&mut self, qh: &QueueHandle<Self>) {
+    fn commit_ready_wallpapers_if_needed(&mut self) {
+        let mut needs_viewport_report = false;
+        let oids: Vec<u32> = self.wallpaper_surfaces.keys().copied().collect();
+        for oid in oids {
+            let Some(ws) = self.wallpaper_surfaces.get_mut(&oid) else {
+                continue;
+            };
+            if !ws.configured || ws.logical_w == 0 || ws.logical_h == 0 {
+                continue;
+            }
+            let pw = ((ws.logical_w as f32) * ws.scale).round().max(1.0) as u32;
+            let ph = ((ws.logical_h as f32) * ws.scale).round().max(1.0) as u32;
+            let ready = self.app.ready_wallpaper_for(pw, ph);
+            if ws.commit(ready, false, &self.shm, &self.conn).is_some() {
+                needs_viewport_report = true;
+            }
+        }
+        if needs_viewport_report {
+            self.report_wallpaper_viewports();
+        }
+    }
+
+    fn sync_backdrop_surfaces(&mut self, qh: &QueueHandle<Self>) {
         let desired = self.app.builtin_backdrop_path();
         if desired != self.desired_backdrop {
             self.desired_backdrop = desired.clone();
         }
 
         let Some(_path) = desired else {
-            self.backdrop_surface.take();
-            let _ = self.conn.flush();
+            if !self.backdrop_surfaces.is_empty() {
+                self.backdrop_surfaces.clear();
+                self.report_wallpaper_viewports();
+                let _ = self.conn.flush();
+            }
             return;
         };
 
-        if self.backdrop_surface.is_none() {
+        let outputs: Vec<wl_output::WlOutput> = self.output_state.outputs().collect();
+        let live_ids: Vec<u32> = outputs.iter().map(|o| o.id().protocol_id()).collect();
+        self.backdrop_surfaces.retain(|oid, _| live_ids.contains(oid));
+
+        let mut created_any = false;
+        for output in outputs {
+            let oid = output.id().protocol_id();
+            if self.backdrop_surfaces.contains_key(&oid) {
+                continue;
+            }
+            let init_scale = self
+                .output_state
+                .info(&output)
+                .map(|i| i.scale_factor.max(1) as f32)
+                .unwrap_or(self.default_scale);
             let wl_surf = self.compositor_state.create_surface(qh);
             let viewport = self
                 .viewporter
@@ -1577,13 +1876,13 @@ impl HostState {
             let frac_scale = self
                 .frac_scale_manager
                 .as_ref()
-                .map(|mgr| mgr.get_fractional_scale(&wl_surf, qh, ScaleTarget::Backdrop));
+                .map(|mgr| mgr.get_fractional_scale(&wl_surf, qh, ScaleTarget::Backdrop(oid)));
             let layer = self.layer_shell.create_layer_surface(
                 qh,
                 wl_surf,
                 Layer::Background,
                 Some("sigv-backdrop"),
-                None,
+                Some(&output),
             );
             layer.set_anchor(Anchor::TOP | Anchor::BOTTOM | Anchor::LEFT | Anchor::RIGHT);
             layer.set_size(0, 0);
@@ -1591,34 +1890,50 @@ impl HostState {
             layer.set_keyboard_interactivity(KeyboardInteractivity::None);
             layer.commit();
 
-            self.backdrop_surface = Some(WallpaperSurface {
-                layer,
-                viewport,
-                _frac_scale: frac_scale,
-                pool: None,
-                logical_w: 0,
-                logical_h: 0,
-                scale: self.scale,
-                configured: false,
-                rendered_path: None,
-                rendered_phys: (0, 0),
-                rendered_logical: (0, 0),
-                rendered_sigma: None,
-            });
-            let _ = self.conn.flush();
-        } else {
-            self.commit_ready_backdrop_if_needed();
+            self.backdrop_surfaces.insert(
+                oid,
+                WallpaperSurface {
+                    layer,
+                    viewport,
+                    _frac_scale: frac_scale,
+                    pool: None,
+                    logical_w: 0,
+                    logical_h: 0,
+                    scale: init_scale,
+                    configured: false,
+                    rendered_path: None,
+                    rendered_phys: (0, 0),
+                    rendered_logical: (0, 0),
+                    rendered_sigma: None,
+                },
+            );
+            created_any = true;
         }
+        if created_any {
+            let _ = self.conn.flush();
+        }
+        self.commit_ready_backdrops_if_needed();
     }
 
-    fn commit_ready_backdrop_if_needed(&mut self) {
-        let ready = self.app.ready_wallpaper();
-        if let Some((w, h)) =
-            self.backdrop_surface
-                .as_mut()
-                .and_then(|ws| ws.commit(ready, true, &self.shm, &self.conn))
-        {
-            self.app.on_wallpaper_viewport_size(w, h);
+    fn commit_ready_backdrops_if_needed(&mut self) {
+        let mut needs_viewport_report = false;
+        let oids: Vec<u32> = self.backdrop_surfaces.keys().copied().collect();
+        for oid in oids {
+            let Some(ws) = self.backdrop_surfaces.get_mut(&oid) else {
+                continue;
+            };
+            if !ws.configured || ws.logical_w == 0 || ws.logical_h == 0 {
+                continue;
+            }
+            let pw = ((ws.logical_w as f32) * ws.scale).round().max(1.0) as u32;
+            let ph = ((ws.logical_h as f32) * ws.scale).round().max(1.0) as u32;
+            let ready = self.app.ready_wallpaper_for(pw, ph);
+            if ws.commit(ready, true, &self.shm, &self.conn).is_some() {
+                needs_viewport_report = true;
+            }
+        }
+        if needs_viewport_report {
+            self.report_wallpaper_viewports();
         }
     }
 
@@ -1632,8 +1947,26 @@ impl HostState {
             let _ = self.conn.flush();
             return;
         }
-        self.sync_wallpaper_surface(qh);
-        self.sync_backdrop_surface(qh);
+        self.sync_bars(qh);
+        self.sync_wallpaper_surfaces(qh);
+        self.sync_backdrop_surfaces(qh);
+
+        let primary_output = self.resolve_primary_output();
+        let primary_oid = primary_output.as_ref().map(|o| o.id().protocol_id());
+        if primary_oid != self.active_primary_output_id {
+            self.active_primary_output_id = primary_oid;
+            // Re-anchor desktop widgets onto the newly resolved primary output.
+            self.overlays.retain(|_, ov| ov.spec.layer != OverlayLayer::Bottom);
+            if let Some(ref po) = primary_output
+                && let Some(info) = self.output_state.info(po)
+                && let Some((w, h)) = info.logical_size
+                && w > 0
+                && h > 0
+            {
+                self.app
+                    .on_primary_output_logical_size(w as u32, h as u32);
+            }
+        }
 
         let desired_bar = self.app.bar_geometry();
         if desired_bar != self.bar_geom {
@@ -1643,10 +1976,14 @@ impl HostState {
                 || desired_bar.margin != self.bar_geom.margin;
             self.bar_geom = desired_bar;
             if layer_geom_changed {
-                self.apply_bar_layer_geometry(desired_bar);
-            } else {
-                // Force fresh scene layout & atomic per-island blur/input region sync in render_bar_if_dirty.
+                let compositor = &self.compositor_state;
+                for bar in self.bars.values_mut() {
+                    Self::apply_bar_layer_geometry_for(compositor, bar, desired_bar);
+                }
                 self.dirty = true;
+            } else {
+                // Force fresh scene layout & atomic per-island blur/input region sync in render_bars_if_dirty.
+                self.mark_all_bars_dirty();
             }
         }
 
@@ -1655,6 +1992,10 @@ impl HostState {
         let desired_list = self.app.desired_overlays(now);
         let desired_ids: Vec<SurfaceId> = desired_list.iter().map(|s| s.id.clone()).collect();
         self.overlays.retain(|id, _| desired_ids.contains(id));
+
+        let transient_target_out = self
+            .overlay_target_output
+            .and_then(|oid| self.output_by_id(oid));
 
         for spec in desired_list {
             if let Some(ov) = self.overlays.get_mut(&spec.id) {
@@ -1730,10 +2071,19 @@ impl HostState {
                     OverlayLayer::Top => Layer::Top,
                     OverlayLayer::Overlay => Layer::Overlay,
                 };
+                let target_output = if spec.layer == OverlayLayer::Bottom {
+                    primary_output.as_ref()
+                } else {
+                    transient_target_out.as_ref()
+                };
                 let ns = spec.id.layer_namespace();
-                let layer = self
-                    .layer_shell
-                    .create_layer_surface(qh, wl_surf, wlr_layer, Some(ns), None);
+                let layer = self.layer_shell.create_layer_surface(
+                    qh,
+                    wl_surf,
+                    wlr_layer,
+                    Some(ns),
+                    target_output,
+                );
                 layer.set_anchor(spec.anchor.to_wlr());
                 layer.set_size(spec.width, spec.height);
                 let (mt, mr, mb, ml) = spec.margin;
@@ -1758,6 +2108,11 @@ impl HostState {
                 };
                 layer.commit();
 
+                let init_scale = target_output
+                    .and_then(|o| self.bars.get(&o.id().protocol_id()))
+                    .map(|b| b.scale)
+                    .unwrap_or(self.default_scale);
+
                 let ov = OverlaySurface {
                     gpu_surface,
                     layer,
@@ -1766,7 +2121,7 @@ impl HostState {
                     _frac_scale: frac_scale,
                     logical_w: spec.width,
                     logical_h: spec.height,
-                    scale: self.scale,
+                    scale: init_scale,
                     configured: false,
                     layout_dirty: true,
                     paint_dirty: true,
@@ -1783,7 +2138,10 @@ impl HostState {
             }
         }
 
-        self.render_bar_if_dirty(qh);
+        // Consume one-shot bar click target after spawning any requested popover.
+        self.overlay_target_output = None;
+
+        self.render_bars_if_dirty(qh);
         let overlay_ids: Vec<SurfaceId> = self.overlays.keys().cloned().collect();
         for sid in overlay_ids {
             self.render_overlay_if_dirty(&sid, qh, now);
@@ -1980,51 +2338,6 @@ impl HostState {
         }
     }
 
-    /// Recreate `sigv-bar` on a surviving compositor output when the previous output disappears.
-    fn recreate_bar_layer(&mut self, qh: &QueueHandle<Self>) {
-        // Drop swapchain & protocol extensions strictly before replacing the layer surface.
-        self.bar_gpu_surface.take();
-        if let Some(effect) = self.bar_bg_effect.take() {
-            effect.destroy();
-        }
-        if let Some(vp) = self.bar_viewport.take() {
-            vp.destroy();
-        }
-        self._bar_frac_scale = None;
-
-        let wl_surface = self.compositor_state.create_surface(qh);
-        self.bar_bg_effect = self
-            .bg_effect_manager
-            .as_ref()
-            .map(|mgr| mgr.get_background_effect(&wl_surface, qh, ()));
-        self._bar_frac_scale = self
-            .frac_scale_manager
-            .as_ref()
-            .map(|mgr| mgr.get_fractional_scale(&wl_surface, qh, ScaleTarget::Bar));
-        self.bar_viewport = self
-            .viewporter
-            .as_ref()
-            .map(|vp| vp.get_viewport(&wl_surface, qh, ()));
-
-        let new_bar = self.layer_shell.create_layer_surface(
-            qh,
-            wl_surface,
-            Layer::Top,
-            Some("sigv-bar"),
-            None,
-        );
-        self.bar_gpu_surface = self
-            .gpu_ctx
-            .create_surface(&self.conn, new_bar.wl_surface())
-            .ok();
-        self.bar_layer = new_bar;
-        self.configured = false;
-        self.frame_callback_pending = false;
-        self.dirty = true;
-        self.apply_bar_layer_geometry(self.bar_geom);
-        let _ = self.conn.flush();
-    }
-
     fn rearm_deadline_timer(&mut self, qh: &QueueHandle<Self>, now: Instant) {
         if let Some(tok) = self.deadline_token.take() {
             self.loop_handle.remove(tok);
@@ -2042,7 +2355,7 @@ impl HostState {
                     if st.active_lock.is_some() {
                         st.lock_dirty = true;
                     } else {
-                        st.dirty = true;
+                        st.mark_all_bars_dirty();
                         // Deadline ticks (e.g. Control 1Hz telemetry, OSD auto-hide, Notify fade)
                         // only need to repaint non-Bottom active overlays or animating widgets;
                         // resting/occluded Layer::Bottom widgets stay asleep unless explicitly
@@ -2069,60 +2382,93 @@ impl HostState {
         }
     }
 
-    fn render_bar_if_dirty(&mut self, qh: &QueueHandle<Self>) {
+    fn render_bars_if_dirty(&mut self, qh: &QueueHandle<Self>) {
+        let global_dirty = self.dirty;
+        let oids: Vec<u32> = self.bars.keys().copied().collect();
+        for oid in oids {
+            if global_dirty
+                && let Some(bar) = self.bars.get_mut(&oid)
+            {
+                bar.dirty = true;
+            }
+            self.render_single_bar_if_dirty(oid, qh);
+        }
+        self.dirty = false;
+    }
+
+    fn render_single_bar_if_dirty(&mut self, oid: u32, qh: &QueueHandle<Self>) {
         let now = Instant::now();
         let motion_scale = self.app.interaction_motion_scale();
-        let (c3_sample, c3_anim, c3_settled) = self.bar_c3.sample(now, motion_scale);
-        let animating = self.app.bar_is_animating() || c3_anim;
-        if c3_settled {
-            self.dirty = true;
-        }
-        if !self.configured
-            || (!self.dirty && !animating)
-            || self.logical_w == 0
-            || self.logical_h == 0
-        {
-            return;
-        }
-        if self.frame_callback_pending {
-            return;
-        }
+        let app_anim = self.app.bar_is_animating();
+        let (c3_sample, animating, logical_w, logical_h, scale, output_name) = {
+            let Some(bar) = self.bars.get_mut(&oid) else {
+                return;
+            };
+            let (c3_sample, c3_anim, c3_settled) = bar.c3.sample(now, motion_scale);
+            let animating = app_anim || c3_anim;
+            if c3_settled {
+                bar.dirty = true;
+            }
+            if !bar.configured
+                || (!bar.dirty && !animating)
+                || bar.logical_w == 0
+                || bar.logical_h == 0
+                || bar.frame_callback_pending
+            {
+                return;
+            }
+            (
+                c3_sample,
+                animating,
+                bar.logical_w,
+                bar.logical_h,
+                bar.scale,
+                bar.output_name.clone(),
+            )
+        };
 
-        let phys_w = ((self.logical_w as f32) * self.scale).round().max(1.0) as u32;
-        let phys_h = ((self.logical_h as f32) * self.scale).round().max(1.0) as u32;
-
-        if let Some(vp) = &self.bar_viewport {
-            vp.set_destination(self.logical_w as i32, self.logical_h as i32);
-        } else {
-            self.bar_layer
-                .wl_surface()
-                .set_buffer_scale(self.scale.round().max(1.0) as i32);
-        }
+        let phys_w = ((logical_w as f32) * scale).round().max(1.0) as u32;
+        let phys_h = ((logical_h as f32) * scale).round().max(1.0) as u32;
 
         let colors = self.app.interaction_colors(&SurfaceId::Bar);
-        let root = self
-            .app
-            .build_bar(self.logical_w as f32, self.logical_h as f32, self.scale);
+        let root = self.app.build_bar(
+            output_name.as_deref(),
+            logical_w as f32,
+            logical_h as f32,
+            scale,
+        );
         let scene = compute_scene_interactive(
             root,
-            Some(self.logical_w as f32),
-            Some(self.logical_h as f32),
-            self.scale,
+            Some(logical_w as f32),
+            Some(logical_h as f32),
+            scale,
             c3_sample.as_interaction(colors),
             &mut self.text_engine,
         );
+
+        let bar_geom = self.bar_geom;
+        let Some(bar) = self.bars.get_mut(&oid) else {
+            return;
+        };
+        if let Some(vp) = &bar.viewport {
+            vp.set_destination(logical_w as i32, logical_h as i32);
+        } else {
+            bar.layer
+                .wl_surface()
+                .set_buffer_scale(scale.round().max(1.0) as i32);
+        }
         // Sync per-island blur & click-through input regions right before Vulkan present so
         // they commit atomically on the exact same wl_surface frame with zero 1-frame lag.
-        self.sync_bar_regions(&scene.surface_regions);
+        Self::sync_bar_regions_for(&self.compositor_state, bar, bar_geom, &scene.surface_regions);
 
         // Request next frame callback ONLY while bar animation (W4 glide or Concept 03) is active!
         if animating {
-            let wl_surf = self.bar_layer.wl_surface();
+            let wl_surf = bar.layer.wl_surface();
             wl_surf.frame(qh, FrameCallbackData(wl_surf.clone()));
-            self.frame_callback_pending = true;
+            bar.frame_callback_pending = true;
         }
 
-        if let Some(gpu_surface) = &mut self.bar_gpu_surface {
+        if let Some(gpu_surface) = &mut bar.gpu_surface {
             match self.gpu_ctx.render_commands(
                 gpu_surface,
                 phys_w,
@@ -2132,12 +2478,12 @@ impl HostState {
                 &mut self.text_engine,
             ) {
                 Ok(()) => self.telemetry.record_frame(),
-                Err(err) => eprintln!("[sigv-render] bar render error: {err}"),
+                Err(err) => eprintln!("[sigv-render] bar render error on output {oid}: {err}"),
             }
         }
 
-        self.bar_scene = Some(scene);
-        self.dirty = false;
+        bar.scene = Some(scene);
+        bar.dirty = false;
     }
 
     fn render_overlay_if_dirty(&mut self, id: &SurfaceId, qh: &QueueHandle<Self>, now: Instant) {
@@ -2343,26 +2689,10 @@ pub fn run_wayland_shell<A: ShellApp + 'static>(
         .bind::<ZwlrGammaControlManagerV1, _, _>(&qh, 1..=1, ())
         .ok();
 
-    let wl_surface = compositor_state.create_surface(&qh);
-    let bar_bg_effect = bg_effect_manager
-        .as_ref()
-        .map(|mgr| mgr.get_background_effect(&wl_surface, &qh, ()));
-    let bar_frac_scale = frac_scale_manager
-        .as_ref()
-        .map(|mgr| mgr.get_fractional_scale(&wl_surface, &qh, ScaleTarget::Bar));
-    let bar_viewport = viewporter
-        .as_ref()
-        .map(|vp| vp.get_viewport(&wl_surface, &qh, ()));
-
-    let bar_layer = layer_shell.create_layer_surface(
-        &qh,
-        wl_surface,
-        Layer::Top,
-        Some("sigv-bar"),
-        None,
-    );
-
-    let (gpu_ctx, bar_gpu_surface) = GpuContext::new(&conn, bar_layer.wl_surface())?;
+    let probe_surface = compositor_state.create_surface(&qh);
+    let (gpu_ctx, probe_gpu_surface) = GpuContext::new(&conn, &probe_surface)?;
+    drop(probe_gpu_surface);
+    probe_surface.destroy();
 
     let mut event_loop: EventLoop<HostState> =
         EventLoop::try_new().map_err(|e| WaylandError::EventLoop(e.to_string()))?;
@@ -2390,44 +2720,35 @@ pub fn run_wayland_shell<A: ShellApp + 'static>(
         loop_signal: loop_signal.clone(),
         deadline_token: None,
         bg_effect_manager,
-        bar_bg_effect,
         frac_scale_manager,
-        _bar_frac_scale: bar_frac_scale,
         viewporter,
-        bar_viewport,
         text_input_manager,
         text_input: None,
         ime_focused: false,
         ime_pending: PendingImeUpdate::default(),
         gpu_ctx,
-        bar_gpu_surface: Some(bar_gpu_surface),
-        bar_layer,
-        wallpaper_surface: None,
+        bars: BTreeMap::new(),
+        wallpaper_surfaces: BTreeMap::new(),
         desired_wallpaper: None,
-        backdrop_surface: None,
+        backdrop_surfaces: BTreeMap::new(),
         desired_backdrop: None,
+        last_reported_wall_sizes: Vec::new(),
         active_lock: None,
         overlays: BTreeMap::new(),
         text_engine: TextAndAtlasEngine::new(),
         bar_geom: initial_geom,
-        logical_w: 0,
-        logical_h: 0,
-        scale: 1.0,
-        configured: false,
+        default_scale: 1.0,
         dirty: false,
         overlays_dirty: true,
         lock_dirty: false,
-        frame_callback_pending: false,
+        overlay_target_output: None,
+        active_primary_output_id: None,
         telemetry,
-        bar_scene: None,
         pointer_pos: (0.0, 0.0),
         active_drag: None,
         pending_long_press: None,
         next_long_press_id: 1,
-        bar_c3: Concept3Tracker::default(),
         lock_c3: Concept3Tracker::default(),
-        last_applied_bar_blur: None,
-        last_applied_bar_input: None,
         gamma_manager,
         gamma_outputs: BTreeMap::new(),
         gamma_kelvin: f64::from(crate::gamma::NEUTRAL_KELVIN),
@@ -2442,7 +2763,6 @@ pub fn run_wayland_shell<A: ShellApp + 'static>(
         app: Box::new(app),
     };
 
-    state.apply_bar_layer_geometry(initial_geom);
     state.sync_all_surfaces(&qh, Instant::now());
     eprintln!(
         "[sigv-render] Wayland shell initialized (blur={}, frac_scale={}, viewporter={}, text_input_v3={})",
@@ -2465,9 +2785,10 @@ pub fn run_wayland_shell<A: ShellApp + 'static>(
         .insert_source(wake_rx, move |ev, _, st| match ev {
             ChannelEvent::Msg(WakeSignal::Redraw) => {
                 let now = Instant::now();
+                st.overlay_target_output = None;
                 st.app.tick(now);
                 if st.app.on_tick_or_wake() {
-                    st.dirty = true;
+                    st.mark_all_bars_dirty();
                     st.overlays_dirty = true;
                     st.lock_dirty = true;
                 }
@@ -2534,36 +2855,42 @@ impl CompositorHandler for HostState {
         new_factor: i32,
     ) {
         let factor = (new_factor.max(1)) as f32;
-        if surface.id() == self.bar_layer.wl_surface().id() {
-            if self._bar_frac_scale.is_none() {
-                self.scale = factor;
+        let surf_id = surface.id();
+        if let Some((&oid, bar)) = self
+            .bars
+            .iter_mut()
+            .find(|(_, b)| b.layer.wl_surface().id() == surf_id)
+        {
+            if bar._frac_scale.is_none() {
+                bar.scale = factor;
+                bar.dirty = true;
+                self.default_scale = factor;
                 self.app.on_surface_scale(&SurfaceId::Bar, factor);
-                self.dirty = true;
-                self.render_bar_if_dirty(qh);
+                self.render_single_bar_if_dirty(oid, qh);
             }
-        } else if let Some(ws) = &mut self.wallpaper_surface
-            && surface.id() == ws.layer.wl_surface().id()
+        } else if let Some(ws) = self
+            .wallpaper_surfaces
+            .values_mut()
+            .find(|w| w.layer.wl_surface().id() == surf_id)
             && ws._frac_scale.is_none()
         {
             ws.scale = factor;
-            let phys_w = ((ws.logical_w as f32) * ws.scale).round().max(1.0) as u32;
-            let phys_h = ((ws.logical_h as f32) * ws.scale).round().max(1.0) as u32;
-            self.app.on_wallpaper_viewport_size(phys_w, phys_h);
-            self.commit_ready_wallpaper_if_needed();
-        } else if let Some(ws) = &mut self.backdrop_surface
-            && surface.id() == ws.layer.wl_surface().id()
+            self.report_wallpaper_viewports();
+            self.commit_ready_wallpapers_if_needed();
+        } else if let Some(ws) = self
+            .backdrop_surfaces
+            .values_mut()
+            .find(|w| w.layer.wl_surface().id() == surf_id)
             && ws._frac_scale.is_none()
         {
             ws.scale = factor;
-            let phys_w = ((ws.logical_w as f32) * ws.scale).round().max(1.0) as u32;
-            let phys_h = ((ws.logical_h as f32) * ws.scale).round().max(1.0) as u32;
-            self.app.on_wallpaper_viewport_size(phys_w, phys_h);
-            self.commit_ready_backdrop_if_needed();
+            self.report_wallpaper_viewports();
+            self.commit_ready_backdrops_if_needed();
         } else if let Some(lock) = &mut self.active_lock
             && let Some(entry) = lock
                 .surfaces
                 .iter_mut()
-                .find(|e| e.lock_surface.wl_surface().id() == surface.id())
+                .find(|e| e.lock_surface.wl_surface().id() == surf_id)
             && entry._frac_scale.is_none()
         {
             entry.scale = factor;
@@ -2599,14 +2926,19 @@ impl CompositorHandler for HostState {
     ) {
         let now = Instant::now();
         self.telemetry.record_wakeup();
-        if surface.id() == self.bar_layer.wl_surface().id() {
-            self.frame_callback_pending = false;
-            self.dirty = true;
+        let surf_id = surface.id();
+        if let Some(bar) = self
+            .bars
+            .values_mut()
+            .find(|b| b.layer.wl_surface().id() == surf_id)
+        {
+            bar.frame_callback_pending = false;
+            bar.dirty = true;
         } else if let Some(lock) = &mut self.active_lock
             && let Some(entry) = lock
                 .surfaces
                 .iter_mut()
-                .find(|e| e.lock_surface.wl_surface().id() == surface.id())
+                .find(|e| e.lock_surface.wl_surface().id() == surf_id)
         {
             entry.frame_callback_pending = false;
             entry.paint_dirty = true;
@@ -2621,7 +2953,7 @@ impl CompositorHandler for HostState {
                 self.lock_dirty = true;
             } else {
                 if self.app.bar_is_animating() {
-                    self.dirty = true;
+                    self.mark_all_bars_dirty();
                 }
                 for ov in self.overlays.values_mut() {
                     if ov.spec.layer != OverlayLayer::Bottom || ov.spec.animating {
@@ -2661,15 +2993,19 @@ impl OutputHandler for HostState {
         if self.gamma_touched {
             self.setup_gamma_output(&output, qh);
         }
+        let new_id = output.id().protocol_id();
+        let primary_id = self
+            .resolve_primary_output()
+            .map(|o| o.id().protocol_id());
         if let Some(info) = self.output_state.info(&output)
             && let Some((w, h)) = info.logical_size
             && w > 0
             && h > 0
+            && (primary_id == Some(new_id) || self.bars.is_empty())
         {
-            self.app.on_output_logical_size(w as u32, h as u32);
+            self.app.on_primary_output_logical_size(w as u32, h as u32);
         }
         // Hotplug security: immediately cover newly connected monitors while session is locked.
-        let new_id = output.id().protocol_id();
         let already_covered = self
             .active_lock
             .as_ref()
@@ -2677,45 +3013,74 @@ impl OutputHandler for HostState {
         if !already_covered
             && let Some(session_lock) = self.active_lock.as_ref().map(|l| l.session_lock.clone())
         {
-            let is_primary = self
-                .active_lock
-                .as_ref()
-                .is_none_or(|l| l.surfaces.is_empty());
+            let is_primary = primary_id == Some(new_id)
+                || self
+                    .active_lock
+                    .as_ref()
+                    .is_none_or(|l| l.surfaces.is_empty());
             let entry = self.create_lock_surface_entry(&session_lock, output, is_primary, qh);
             if let Some(lock) = &mut self.active_lock {
                 lock.surfaces.push(entry);
             }
+            if self.rebalance_lock_primary() {
+                self.render_lock_surfaces_if_dirty(qh, Instant::now());
+            }
             let _ = self.conn.flush();
+            return;
         }
+        self.sync_all_surfaces(qh, Instant::now());
     }
-    fn update_output(&mut self, _: &Connection, _: &QueueHandle<Self>, output: wl_output::WlOutput) {
-        if let Some(info) = self.output_state.info(&output)
-            && let Some((w, h)) = info.logical_size
-            && w > 0
-            && h > 0
-        {
-            self.app.on_output_logical_size(w as u32, h as u32);
+    fn update_output(&mut self, _: &Connection, qh: &QueueHandle<Self>, output: wl_output::WlOutput) {
+        let oid = output.id().protocol_id();
+        self.app.on_outputs_changed();
+        let primary_id = self
+            .resolve_primary_output()
+            .map(|o| o.id().protocol_id());
+        if let Some(info) = self.output_state.info(&output) {
+            if let Some(bar) = self.bars.get_mut(&oid)
+                && bar.output_name != info.name
+            {
+                bar.output_name = info.name.clone();
+                bar.dirty = true;
+            }
+            if let Some((w, h)) = info.logical_size
+                && w > 0
+                && h > 0
+                && primary_id == Some(oid)
+            {
+                self.app.on_primary_output_logical_size(w as u32, h as u32);
+            }
         }
+        self.rebalance_lock_primary();
         // Mode/transform/scale changes can invalidate an existing gamma ramp; reapply if warm.
         self.gamma_apply_current();
+        self.sync_all_surfaces(qh, Instant::now());
     }
     fn output_destroyed(
         &mut self,
         _: &Connection,
-        _: &QueueHandle<Self>,
+        qh: &QueueHandle<Self>,
         output: wl_output::WlOutput,
     ) {
         let dead_id = output.id().protocol_id();
+        self.bars.remove(&dead_id);
+        self.wallpaper_surfaces.remove(&dead_id);
+        self.backdrop_surfaces.remove(&dead_id);
+        if self.overlay_target_output == Some(dead_id) {
+            self.overlay_target_output = None;
+        }
         if let Some(out) = self.gamma_outputs.remove(&dead_id) {
             out.control.destroy();
         }
         if let Some(lock) = &mut self.active_lock {
             lock.surfaces.retain(|s| s.output_id != dead_id);
-            if !lock.surfaces.is_empty() && !lock.surfaces.iter().any(|s| s.is_primary) {
-                lock.surfaces[0].is_primary = true;
-                lock.surfaces[0].paint_dirty = true;
-            }
         }
+        self.rebalance_lock_primary();
+        self.report_wallpaper_viewports();
+        if self.active_lock.is_some() {
+            self.render_lock_surfaces_if_dirty(qh, Instant::now());
+        }
+        let _ = self.conn.flush();
     }
 }
 
@@ -2774,21 +3139,31 @@ impl ShmHandler for HostState {
 }
 
 impl LayerShellHandler for HostState {
-    fn closed(&mut self, _conn: &Connection, qh: &QueueHandle<Self>, layer: &LayerSurface) {
+    fn closed(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, layer: &LayerSurface) {
         let wl_id = layer.wl_surface().id();
-        if wl_id == self.bar_layer.wl_surface().id() {
-            // Monitor hot-unplug / output close must recreate `sigv-bar` on surviving outputs
-            // rather than terminating `sigv-daemon`.
-            eprintln!("[sigv-render] bar layer closed by compositor; recreating on active output");
-            self.recreate_bar_layer(qh);
-        } else if let Some(ws) = &self.wallpaper_surface
-            && wl_id == ws.layer.wl_surface().id()
+        if let Some(&oid) = self
+            .bars
+            .iter()
+            .find(|(_, b)| b.layer.wl_surface().id() == wl_id)
+            .map(|(k, _)| k)
         {
-            self.wallpaper_surface.take();
-        } else if let Some(ws) = &self.backdrop_surface
-            && wl_id == ws.layer.wl_surface().id()
+            self.bars.remove(&oid);
+        } else if let Some(&oid) = self
+            .wallpaper_surfaces
+            .iter()
+            .find(|(_, w)| w.layer.wl_surface().id() == wl_id)
+            .map(|(k, _)| k)
         {
-            self.backdrop_surface.take();
+            self.wallpaper_surfaces.remove(&oid);
+            self.report_wallpaper_viewports();
+        } else if let Some(&oid) = self
+            .backdrop_surfaces
+            .iter()
+            .find(|(_, w)| w.layer.wl_surface().id() == wl_id)
+            .map(|(k, _)| k)
+        {
+            self.backdrop_surfaces.remove(&oid);
+            self.report_wallpaper_viewports();
         } else if let Some(sid) = self.surface_id_for_wl(layer.wl_surface()) {
             self.overlays.remove(&sid);
         }
@@ -2803,7 +3178,12 @@ impl LayerShellHandler for HostState {
         _serial: u32,
     ) {
         let wl_id = layer.wl_surface().id();
-        if wl_id == self.bar_layer.wl_surface().id() {
+        if let Some(&oid) = self
+            .bars
+            .iter()
+            .find(|(_, b)| b.layer.wl_surface().id() == wl_id)
+            .map(|(k, _)| k)
+        {
             let w = if configure.new_size.0 > 0 {
                 configure.new_size.0
             } else {
@@ -2814,37 +3194,44 @@ impl LayerShellHandler for HostState {
             } else {
                 self.bar_geom.height_px
             };
-            self.logical_w = w;
-            self.logical_h = h;
-            self.configured = true;
-            self.dirty = true;
-            self.render_bar_if_dirty(qh);
-        } else if let Some(ws) = &mut self.wallpaper_surface
-            && wl_id == ws.layer.wl_surface().id()
+            if let Some(bar) = self.bars.get_mut(&oid) {
+                bar.logical_w = w;
+                bar.logical_h = h;
+                bar.configured = true;
+                bar.dirty = true;
+            }
+            self.render_single_bar_if_dirty(oid, qh);
+        } else if let Some((&oid, ws)) = self
+            .wallpaper_surfaces
+            .iter_mut()
+            .find(|(_, w)| w.layer.wl_surface().id() == wl_id)
             && configure.new_size.0 > 0
             && configure.new_size.1 > 0
         {
             ws.logical_w = configure.new_size.0;
             ws.logical_h = configure.new_size.1;
             ws.configured = true;
-            self.app
-                .on_output_logical_size(ws.logical_w, ws.logical_h);
-            let phys_w = ((ws.logical_w as f32) * ws.scale).round().max(1.0) as u32;
-            let phys_h = ((ws.logical_h as f32) * ws.scale).round().max(1.0) as u32;
-            self.app.on_wallpaper_viewport_size(phys_w, phys_h);
-            self.commit_ready_wallpaper_if_needed();
-        } else if let Some(ws) = &mut self.backdrop_surface
-            && wl_id == ws.layer.wl_surface().id()
+            let (lw, lh) = (ws.logical_w, ws.logical_h);
+            let is_primary = self
+                .resolve_primary_output()
+                .is_none_or(|o| o.id().protocol_id() == oid);
+            if is_primary {
+                self.app.on_primary_output_logical_size(lw, lh);
+            }
+            self.report_wallpaper_viewports();
+            self.commit_ready_wallpapers_if_needed();
+        } else if let Some(ws) = self
+            .backdrop_surfaces
+            .values_mut()
+            .find(|w| w.layer.wl_surface().id() == wl_id)
             && configure.new_size.0 > 0
             && configure.new_size.1 > 0
         {
             ws.logical_w = configure.new_size.0;
             ws.logical_h = configure.new_size.1;
             ws.configured = true;
-            let phys_w = ((ws.logical_w as f32) * ws.scale).round().max(1.0) as u32;
-            let phys_h = ((ws.logical_h as f32) * ws.scale).round().max(1.0) as u32;
-            self.app.on_wallpaper_viewport_size(phys_w, phys_h);
-            self.commit_ready_backdrop_if_needed();
+            self.report_wallpaper_viewports();
+            self.commit_ready_backdrops_if_needed();
         } else if let Some(sid) = self.surface_id_for_wl(layer.wl_surface())
             && let Some(ov) = self.overlays.get_mut(&sid)
         {
@@ -3026,22 +3413,34 @@ impl PointerHandler for HostState {
     ) {
         let mut needs_sync = false;
         for ev in events {
-            let Some(sid) = self.surface_id_for_wl(&ev.surface) else {
+            let Some((sid, bar_oid)) = self.surface_target_for_wl(&ev.surface) else {
                 continue;
             };
             let (x, y) = (ev.position.0 as f32, ev.position.1 as f32);
             self.pointer_pos = (x, y);
 
+            let bar_out_name = if sid == SurfaceId::Bar {
+                bar_oid
+                    .and_then(|oid| self.bars.get(&oid))
+                    .and_then(|b| b.output_name.clone())
+            } else {
+                None
+            };
+            if sid == SurfaceId::Bar {
+                self.app.set_active_bar_output(bar_out_name.as_deref());
+            }
+
             let hit_for = |state: &HostState,
                            s: &SurfaceId,
+                           oid_opt: Option<u32>,
                            wl: &wl_surface::WlSurface,
                            px: f32,
                            py: f32|
              -> Option<(WidgetId, LogicalRect)> {
                 if *s == SurfaceId::Bar {
-                    state
-                        .bar_scene
-                        .as_ref()
+                    oid_opt
+                        .and_then(|oid| state.bars.get(&oid))
+                        .and_then(|b| b.scene.as_ref())
                         .and_then(|sc| sc.hit_test_with_rect(px, py))
                         .map(|(w, r)| (w.clone(), r))
                 } else if *s == SurfaceId::Lock
@@ -3138,12 +3537,15 @@ impl PointerHandler for HostState {
                         }
                         continue;
                     }
-                    let hit = hit_for(self, &sid, &ev.surface, x, y).map(|(w, _)| w);
+                    let hit = hit_for(self, &sid, bar_oid, &ev.surface, x, y).map(|(w, _)| w);
                     let now = Instant::now();
                     let motion_scale = self.app.interaction_motion_scale();
                     let changed = if sid == SurfaceId::Bar {
-                        if self.bar_c3.on_hover(hit.clone(), now, motion_scale) {
-                            self.dirty = true;
+                        if let Some(oid) = bar_oid
+                            && let Some(bar) = self.bars.get_mut(&oid)
+                            && bar.c3.on_hover(hit.clone(), now, motion_scale)
+                        {
+                            bar.dirty = true;
                             true
                         } else {
                             false
@@ -3184,8 +3586,11 @@ impl PointerHandler for HostState {
                     let now = Instant::now();
                     let motion_scale = self.app.interaction_motion_scale();
                     let changed = if sid == SurfaceId::Bar {
-                        if self.bar_c3.on_leave(now, motion_scale) {
-                            self.dirty = true;
+                        if let Some(oid) = bar_oid
+                            && let Some(bar) = self.bars.get_mut(&oid)
+                            && bar.c3.on_leave(now, motion_scale)
+                        {
+                            bar.dirty = true;
                             true
                         } else {
                             false
@@ -3217,12 +3622,30 @@ impl PointerHandler for HostState {
                     }
                 }
                 PointerEventKind::Press { button: 0x110, .. } => {
+                    if sid == SurfaceId::Lock
+                        && let Some(clicked_oid) = bar_oid
+                        && let Some(lock) = &mut self.active_lock
+                        && lock
+                            .surfaces
+                            .iter()
+                            .any(|e| e.output_id == clicked_oid && !e.is_primary)
+                    {
+                        for entry in &mut lock.surfaces {
+                            let next = entry.output_id == clicked_oid;
+                            if entry.is_primary != next {
+                                entry.is_primary = next;
+                                entry.paint_dirty = true;
+                            }
+                        }
+                        self.lock_dirty = true;
+                        needs_sync = true;
+                    }
                     if let Some(prev) = self.pending_long_press.take()
                         && let Some(tok) = prev.token
                     {
                         self.loop_handle.remove(tok);
                     }
-                    if let Some((widget, rect)) = hit_for(self, &sid, &ev.surface, x, y) {
+                    if let Some((widget, rect)) = hit_for(self, &sid, bar_oid, &ev.surface, x, y) {
                         let now = Instant::now();
                         let motion_scale = self.app.interaction_motion_scale();
                         let is_slider = matches!(
@@ -3294,8 +3717,21 @@ impl PointerHandler for HostState {
                         } else {
                             // Locked Concept 03 · Offset Wireframe Snap (80ms snap + 140ms micro-flash).
                             if sid == SurfaceId::Bar {
-                                self.bar_c3.on_press(widget.clone(), now, motion_scale);
-                                self.dirty = true;
+                                if let Some(oid) = bar_oid {
+                                    self.overlay_target_output = Some(oid);
+                                    if let Some(out) = self.output_by_id(oid)
+                                        && let Some(info) = self.output_state.info(&out)
+                                        && let Some((lw, lh)) = info.logical_size
+                                        && lw > 0
+                                        && lh > 0
+                                    {
+                                        self.app.on_output_logical_size(lw as u32, lh as u32);
+                                    }
+                                    if let Some(bar) = self.bars.get_mut(&oid) {
+                                        bar.c3.on_press(widget.clone(), now, motion_scale);
+                                        bar.dirty = true;
+                                    }
+                                }
                             } else if sid == SurfaceId::Lock && self.active_lock.is_some() {
                                 self.lock_c3.on_press(widget.clone(), now, motion_scale);
                                 self.lock_dirty = true;
@@ -3309,7 +3745,7 @@ impl PointerHandler for HostState {
                                 .app
                                 .on_interaction(ShellInteraction::Click { surface: sid, widget })
                             {
-                                self.dirty = true;
+                                self.mark_all_bars_dirty();
                                 self.overlays_dirty = true;
                                 self.lock_dirty = true;
                             }
@@ -3317,24 +3753,24 @@ impl PointerHandler for HostState {
                     }
                 }
                 PointerEventKind::Press { button: 0x111, .. } => {
-                    if let Some((widget, _)) = hit_for(self, &sid, &ev.surface, x, y)
+                    if let Some((widget, _)) = hit_for(self, &sid, bar_oid, &ev.surface, x, y)
                         && self
                             .app
                             .on_interaction(ShellInteraction::SecondaryClick { surface: sid, widget })
                     {
-                        self.dirty = true;
+                        self.mark_all_bars_dirty();
                         self.overlays_dirty = true;
                         self.lock_dirty = true;
                         needs_sync = true;
                     }
                 }
                 PointerEventKind::Press { button: 0x112, .. } => {
-                    if let Some((widget, _)) = hit_for(self, &sid, &ev.surface, x, y)
+                    if let Some((widget, _)) = hit_for(self, &sid, bar_oid, &ev.surface, x, y)
                         && self
                             .app
                             .on_interaction(ShellInteraction::MiddleClick { surface: sid, widget })
                     {
-                        self.dirty = true;
+                        self.mark_all_bars_dirty();
                         self.overlays_dirty = true;
                         self.lock_dirty = true;
                         needs_sync = true;
@@ -3373,9 +3809,11 @@ impl PointerHandler for HostState {
                     }
                     let now = Instant::now();
                     let motion_scale = self.app.interaction_motion_scale();
-                    if self.bar_c3.on_release(now, motion_scale) {
-                        self.dirty = true;
-                        needs_sync = true;
+                    for bar in self.bars.values_mut() {
+                        if bar.c3.on_release(now, motion_scale) {
+                            bar.dirty = true;
+                            needs_sync = true;
+                        }
                     }
                     if self.lock_c3.on_release(now, motion_scale) {
                         self.lock_dirty = true;
@@ -3403,6 +3841,7 @@ impl PointerHandler for HostState {
                         let target = hit_for(
                             self,
                             &sid,
+                            bar_oid,
                             &ev.surface,
                             self.pointer_pos.0,
                             self.pointer_pos.1,
@@ -3413,7 +3852,7 @@ impl PointerHandler for HostState {
                             target,
                             delta_y: delta,
                         }) {
-                            self.dirty = true;
+                            self.mark_all_bars_dirty();
                             if let Some(ov) = self.overlays.get_mut(&sid) {
                                 ov.layout_dirty = true;
                                 ov.paint_dirty = true;
@@ -3538,34 +3977,33 @@ impl Dispatch<WpFractionalScaleV1, ScaleTarget> for HostState {
         if let wp_fractional_scale_v1::Event::PreferredScale { scale } = event {
             let new_scale = (scale as f32 / 120.0).clamp(0.5, 4.0);
             match target {
-                ScaleTarget::Bar => {
-                    if (new_scale - state.scale).abs() > 0.001 {
-                        state.scale = new_scale;
+                ScaleTarget::Bar(oid) => {
+                    if let Some(bar) = state.bars.get_mut(oid)
+                        && (new_scale - bar.scale).abs() > 0.001
+                    {
+                        bar.scale = new_scale;
+                        bar.dirty = true;
+                        state.default_scale = new_scale;
                         state.app.on_surface_scale(&SurfaceId::Bar, new_scale);
-                        state.dirty = true;
-                        state.render_bar_if_dirty(qh);
+                        state.render_single_bar_if_dirty(*oid, qh);
                     }
                 }
-                ScaleTarget::Wallpaper => {
-                    if let Some(ws) = &mut state.wallpaper_surface
+                ScaleTarget::Wallpaper(oid) => {
+                    if let Some(ws) = state.wallpaper_surfaces.get_mut(oid)
                         && (new_scale - ws.scale).abs() > 0.001
                     {
                         ws.scale = new_scale;
-                        let phys_w = ((ws.logical_w as f32) * ws.scale).round().max(1.0) as u32;
-                        let phys_h = ((ws.logical_h as f32) * ws.scale).round().max(1.0) as u32;
-                        state.app.on_wallpaper_viewport_size(phys_w, phys_h);
-                        state.commit_ready_wallpaper_if_needed();
+                        state.report_wallpaper_viewports();
+                        state.commit_ready_wallpapers_if_needed();
                     }
                 }
-                ScaleTarget::Backdrop => {
-                    if let Some(ws) = &mut state.backdrop_surface
+                ScaleTarget::Backdrop(oid) => {
+                    if let Some(ws) = state.backdrop_surfaces.get_mut(oid)
                         && (new_scale - ws.scale).abs() > 0.001
                     {
                         ws.scale = new_scale;
-                        let phys_w = ((ws.logical_w as f32) * ws.scale).round().max(1.0) as u32;
-                        let phys_h = ((ws.logical_h as f32) * ws.scale).round().max(1.0) as u32;
-                        state.app.on_wallpaper_viewport_size(phys_w, phys_h);
-                        state.commit_ready_backdrop_if_needed();
+                        state.report_wallpaper_viewports();
+                        state.commit_ready_backdrops_if_needed();
                     }
                 }
                 ScaleTarget::Overlay(sid) => {

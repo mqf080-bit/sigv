@@ -29,7 +29,9 @@ use sigv_render::{PhysicalRect, snap_hairline_px};
 use sigv_sys::settings_sys::{BtDevice, bt_device_is_unnamed};
 
 use crate::btpair::BtPairPrompt;
-use crate::state::{BtPairUi, DomainId, InspectorMode, NAV_GROUPS, SettingsApp, WeatherField};
+use crate::state::{
+    BtPairUi, DomainId, InspectorMode, NAV_GROUPS, SettingsApp, SnapGuide, WeatherField,
+};
 
 fn cid(s: impl Into<String>) -> WidgetId {
     WidgetId::Custom(s.into())
@@ -449,7 +451,7 @@ fn build_domain_body(app: &SettingsApp, v2: &V2Tokens, col_w: f32, now: Instant)
         DomainId::Surfaces => build_surfaces_domain(app, v2),
         DomainId::Widgets => build_widgets_domain(app, v2),
         DomainId::Motion => build_motion_domain(app, v2, now),
-        DomainId::Displays => build_displays_domain(app, v2),
+        DomainId::Displays => build_displays_domain(app, v2, col_w),
         DomainId::Network => build_network_domain(app, v2),
         DomainId::Bluetooth => build_bluetooth_domain(app, v2),
         DomainId::Audio => build_audio_domain(app, v2),
@@ -1737,66 +1739,155 @@ fn build_motion_domain(app: &SettingsApp, v2: &V2Tokens, now: Instant) -> Elemen
     ])
 }
 
-fn build_displays_domain(app: &SettingsApp, v2: &V2Tokens) -> Element {
+fn build_displays_domain(app: &SettingsApp, v2: &V2Tokens, col_w: f32) -> Element {
+    const TOPO_H: f32 = 212.0;
+    let canvas_w = col_w.max(320.0);
+    app.topo_canvas_size.set((canvas_w, TOPO_H));
+    let proj = app.topology_projection(canvas_w, TOPO_H);
     let dot_col = v2.dot_grid;
-    let mut mon_row = row()
+    let guide_col = v2.sig_vivid;
+    let guides: Vec<SnapGuide> = app
+        .display_drag
+        .as_ref()
+        .map(|d| d.snap_guides.clone())
+        .unwrap_or_default();
+
+    let mut topo_canvas = col()
         .full_w()
-        .h(168.0)
-        .px(20.0)
-        .align_center()
-        .justify_center()
-        .gap(18.0)
+        .h(TOPO_H)
+        .clip()
         .bg(v2.zone_deep)
         .border_all(1.0, v2.border_hairline)
+        .id(cid("pad2d:displays_topology"))
         .bg_canvas(Arc::new(move |rect, scale, cmds| {
             push_dot_grid_16(cmds, rect, scale, dot_col);
+            let phys = rect.snap_physical(scale);
+            let line_t = snap_hairline_px(1.0, scale);
+            for g in &guides {
+                match *g {
+                    SnapGuide::Vertical(wx) => {
+                        let (cx, _) = proj.world_to_canvas(wx, 0.0);
+                        let px = ((rect.x + cx) * scale).round() as i32;
+                        if px >= phys.x && px < phys.x + phys.w {
+                            cmds.push(PaintCmd::SolidQuad {
+                                rect: PhysicalRect {
+                                    x: px,
+                                    y: phys.y,
+                                    w: line_t,
+                                    h: phys.h,
+                                },
+                                color: guide_col,
+                            });
+                        }
+                    }
+                    SnapGuide::Horizontal(wy) => {
+                        let (_, cy) = proj.world_to_canvas(0.0, wy);
+                        let py = ((rect.y + cy) * scale).round() as i32;
+                        if py >= phys.y && py < phys.y + phys.h {
+                            cmds.push(PaintCmd::SolidQuad {
+                                rect: PhysicalRect {
+                                    x: phys.x,
+                                    y: py,
+                                    w: phys.w,
+                                    h: line_t,
+                                },
+                                color: guide_col,
+                            });
+                        }
+                    }
+                }
+            }
         }));
 
-    for (idx, d) in app.displays.iter().enumerate() {
+    // Draw unselected displays first so the active/dragged monitor always renders on top.
+    let mut draw_order: Vec<usize> = (0..app.displays.len()).collect();
+    draw_order.sort_by_key(|&i| i == app.selected_display);
+    for idx in draw_order {
+        let d = &app.displays[idx];
         let active = idx == app.selected_display;
-        let w = if d.logical_w >= 2400 { 220.0 } else { 184.0 };
-        let h = if d.logical_h >= 1400 { 126.0 } else { 112.0 };
-        let card = col()
-            .w(w)
-            .h(h)
-            .p(10.0)
-            .gap(3.0)
-            .bg(if active { v2.tint } else { v2.surface_base_solid })
-            .border_all(1.0, if active { v2.sig_vivid } else { v2.border_hairline })
-            .id(cid(format!("disp:select:{idx}")))
+        let dragging = app
+            .display_drag
+            .as_ref()
+            .is_some_and(|st| st.idx == idx && st.moved);
+        let (rx, ry, rw, rh) = proj.rect_for(d);
+        let compact_card = rw < 142.0 || rh < 88.0;
+        let pad = if compact_card { 6.0 } else { 8.0 };
+
+        let badge = if d.primary {
+            row().align_center().gap(4.0).shrink(0.0).children([
+                square(5.0, v2.sig_vivid),
+                text("PRI", FontRole::Mono, 8.0, v2.sig_vivid).shrink(0.0),
+            ])
+        } else {
+            text("SEC", FontRole::Mono, 8.0, v2.text_muted).shrink(0.0)
+        };
+
+        let mut card_children: Vec<Element> = vec![row()
+            .full_w()
+            .min_w(0.0)
+            .align_center()
+            .gap(4.0)
             .children([
-                row().full_w().align_center().children([
-                    text(
-                        &d.name,
-                        FontRole::Mono,
-                        10.5,
-                        if active { v2.sig_vivid } else { v2.text_primary },
-                    ),
-                    spacer(),
-                    if d.primary {
-                        square(5.0, v2.sig_vivid)
-                    } else {
-                        text("SEC", FontRole::Mono, 8.5, v2.text_muted)
-                    },
-                ]),
-                text(&d.mode, FontRole::Mono, 9.5, v2.text_secondary),
                 text(
-                    format!(
-                        "SCALE {:.2}x · ROT {} · POS {},{}",
-                        d.scale,
-                        if d.transform == "normal" { "0°" } else { d.transform.as_str() },
-                        d.pos_x,
-                        d.pos_y
-                    ),
+                    &d.name,
                     FontRole::Mono,
-                    8.0,
-                    v2.text_muted,
-                ),
+                    if compact_card { 9.5 } else { 10.5 },
+                    if active { v2.sig_vivid } else { v2.text_primary },
+                )
+                .shrink(0.0),
                 spacer(),
-                // Bottom Floating Bar indicator inside blueprint monitor
-                row().full_w().h(3.0).bg(if active { v2.sig_vivid } else { v2.hair_soft }),
-            ]);
-        mon_row = mon_row.child(card);
+                badge,
+            ])];
+
+        if !compact_card {
+            card_children.push(
+                text(&d.mode, FontRole::Mono, 8.5, v2.text_secondary).shrink(0.0),
+            );
+        }
+        card_children.push(
+            text(
+                format!(
+                    "{:.2}x · {},{}",
+                    d.scale,
+                    d.pos_x,
+                    d.pos_y
+                ),
+                FontRole::Mono,
+                8.0,
+                if dragging { v2.sig_vivid } else { v2.text_muted },
+            )
+            .shrink(0.0),
+        );
+        card_children.push(spacer());
+        card_children.push(
+            row()
+                .full_w()
+                .h(3.0)
+                .bg(if active { v2.sig_vivid } else { v2.hair_soft }),
+        );
+
+        let card = col()
+            .abs_pos(rx, ry)
+            .w(rw)
+            .h(rh)
+            .p(pad)
+            .gap(2.0)
+            .clip()
+            .bg(if active {
+                v2.tint
+            } else {
+                v2.surface_base_solid
+            })
+            .border_all(
+                1.0,
+                if active {
+                    v2.sig_vivid
+                } else {
+                    v2.border_hairline
+                },
+            )
+            .children(card_children);
+        topo_canvas = topo_canvas.child(card);
     }
 
     let sel = app.displays.get(app.selected_display);
@@ -1805,6 +1896,7 @@ fn build_displays_domain(app: &SettingsApp, v2: &V2Tokens) -> Element {
     let sel_xform = sel.map_or("normal", |d| d.transform.as_str());
     let sel_mode = sel.map_or("", |d| d.mode.as_str());
     let sel_vrr_sup = sel.is_some_and(|d| d.vrr_supported);
+    let sel_primary = sel.is_some_and(|d| d.primary);
 
     let sel_title = match sel {
         Some(d) if !d.make_model.is_empty() => format!("SELECTED OUTPUT · {} · {}", d.name, d.make_model),
@@ -1825,23 +1917,95 @@ fn build_displays_domain(app: &SettingsApp, v2: &V2Tokens) -> Element {
                 text("NIRI/CONFIG.KDL", FontRole::Mono, 9.0, v2.text_muted),
                 action_chip("REFRESH", false, "disp:refresh".into(), v2),
             ]),
-        mon_row,
-        section_kicker("02", &sel_title, Some("LIVE IPC"), v2),
+        topo_canvas,
     ];
+
+    if app.displays.len() > 1 {
+        rows.push(
+            row()
+                .full_w()
+                .align_center()
+                .gap(8.0)
+                .children([
+                    text(
+                        "Drag monitors to arrange · snaps flush with zero gap · click to select",
+                        FontRole::Mono,
+                        8.5,
+                        v2.text_muted,
+                    ),
+                    spacer(),
+                    action_chip("LEFT", false, "disp:pos:left".into(), v2),
+                    action_chip("ABOVE", false, "disp:pos:above".into(), v2),
+                    action_chip("RIGHT", false, "disp:pos:right".into(), v2),
+                    action_chip("BELOW", false, "disp:pos:below".into(), v2),
+                ]),
+        );
+    }
+
+    rows.push(section_kicker("02", &sel_title, Some("LIVE IPC"), v2));
+
+    if app.displays.len() > 1 {
+        let primary_ctrl = if sel_primary {
+            row()
+                .h(24.0)
+                .px(10.0)
+                .align_center()
+                .gap(6.0)
+                .bg(v2.tint)
+                .border_all(1.0, v2.sig_vivid)
+                .shrink(0.0)
+                .children([
+                    square(5.0, v2.sig_vivid),
+                    text("PRIMARY · (0,0)", FontRole::Mono, 9.5, v2.sig_vivid).shrink(0.0),
+                ])
+        } else {
+            action_chip("SET AS PRIMARY", true, "disp:set_primary".into(), v2)
+        };
+        rows.push(hairline_row(
+            "Primary Display",
+            Some("Writes Niri `focus-at-startup`, anchors layout at (0,0), and hosts SIGV desktop widgets & lock prompt."),
+            false,
+            primary_ctrl,
+            v2,
+        ));
+    }
 
     if let Some(d) = sel
         && !d.available_modes.is_empty()
     {
+        let mode_labels: Vec<String> = d
+            .available_modes
+            .iter()
+            .take(4)
+            .map(|m| {
+                if d.custom_modeline_mode.as_deref() == Some(m.as_str()) {
+                    format!("{m}·ML")
+                } else {
+                    m.clone()
+                }
+            })
+            .collect();
         let items: Vec<(&str, bool, WidgetId)> = d
             .available_modes
             .iter()
             .take(4)
             .enumerate()
-            .map(|(mi, m)| (m.as_str(), m == sel_mode, cid(format!("disp:mode:{mi}"))))
+            .map(|(mi, m)| {
+                (
+                    mode_labels[mi].as_str(),
+                    m == sel_mode,
+                    cid(format!("disp:mode:{mi}")),
+                )
+            })
             .collect();
+        let mode_desc = if d.custom_modeline.is_some() {
+            "Applies live via Niri; `·ML` preserves your custom KDL `modeline` verbatim."
+        } else {
+            "Applies live via `niri msg output <name> mode <WxH@Hz>`."
+        };
         rows.push(hairline_row(
             "Resolution & Refresh Rate",
-            Some("Applies live via `niri msg output <name> mode <WxH@Hz>`."),
+            Some(mode_desc),
             false,
             seg_rail(&items, v2),
             v2,
@@ -2045,21 +2209,6 @@ fn build_displays_domain(app: &SettingsApp, v2: &V2Tokens) -> Element {
         ),
         v2,
     ));
-
-    if app.displays.len() > 1 {
-        rows.push(hairline_row(
-            "Multi-Monitor Position",
-            Some("Snap selected display relative to primary monitor via `niri msg output position set`."),
-            false,
-            row().gap(6.0).children([
-                action_chip("LEFT", false, "disp:pos:left".into(), v2),
-                action_chip("ABOVE", false, "disp:pos:above".into(), v2),
-                action_chip("RIGHT", false, "disp:pos:right".into(), v2),
-                action_chip("BELOW", false, "disp:pos:below".into(), v2),
-            ]),
-            v2,
-        ));
-    }
 
     rows.push(row().full_w().pt(6.0).child(recessed_fader_42(
         "DISPLAY BACKLIGHT",

@@ -371,6 +371,18 @@ impl Element {
         self
     }
 
+    /// Position this element absolutely within its parent container at `(left, top)` logical px.
+    pub fn abs_pos(mut self, left: f32, top: f32) -> Self {
+        self.style.position = Position::Absolute;
+        self.style.inset = Rect {
+            left: length(left),
+            top: length(top),
+            right: auto(),
+            bottom: auto(),
+        };
+        self
+    }
+
     pub fn id(mut self, id: WidgetId) -> Self {
         self.id = Some(id);
         self

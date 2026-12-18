@@ -876,7 +876,52 @@ pub mod niri_kdl {
         transform: &str,
         vrr_mode: &str,
     ) -> String {
-        let mode_line = if mode.contains('x') {
+        format_output_block_with_primary(name, mode, scale, pos_x, pos_y, transform, vrr_mode, false)
+    }
+
+    /// Generate a full Niri `output` KDL block with transform, VRR mode, and optional
+    /// `focus-at-startup` primary marker.
+    #[allow(clippy::too_many_arguments)]
+    pub fn format_output_block_with_primary(
+        name: &str,
+        mode: &str,
+        scale: f32,
+        pos_x: i32,
+        pos_y: i32,
+        transform: &str,
+        vrr_mode: &str,
+        focus_at_startup: bool,
+    ) -> String {
+        format_output_block_with_options(
+            name,
+            mode,
+            scale,
+            pos_x,
+            pos_y,
+            transform,
+            vrr_mode,
+            focus_at_startup,
+            None,
+        )
+    }
+
+    /// Generate a full Niri `output` KDL block, emitting a verbatim `modeline ...` line instead
+    /// of `mode "..."` when `custom_modeline` is `Some(...)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn format_output_block_with_options(
+        name: &str,
+        mode: &str,
+        scale: f32,
+        pos_x: i32,
+        pos_y: i32,
+        transform: &str,
+        vrr_mode: &str,
+        focus_at_startup: bool,
+        custom_modeline: Option<&str>,
+    ) -> String {
+        let mode_line = if let Some(ml) = custom_modeline.map(str::trim).filter(|s| !s.is_empty()) {
+            format!("    {ml}\n")
+        } else if mode.contains('x') {
             format!("    mode \"{mode}\"\n")
         } else {
             String::new()
@@ -891,9 +936,107 @@ pub mod niri_kdl {
             "on" => "    variable-refresh-rate\n",
             _ => "",
         };
+        let primary_line = if focus_at_startup {
+            "    focus-at-startup\n"
+        } else {
+            ""
+        };
         format!(
-            "output \"{name}\" {{\n{mode_line}    scale {scale}\n{xform_line}    position x={pos_x} y={pos_y}\n{vrr_line}}}\n"
+            "output \"{name}\" {{\n{mode_line}    scale {scale}\n{xform_line}    position x={pos_x} y={pos_y}\n{vrr_line}{primary_line}}}\n"
         )
+    }
+
+    /// Compute the canonical `"{w}x{h}@{hz:.2}"` mode string described by a Niri `modeline` line:
+    /// `modeline <pclk_mhz> <hdisp> <hsync_start> <hsync_end> <htotal> <vdisp> <vsync_start> <vsync_end> <vtotal> ...`
+    pub fn parse_modeline_mode(line: &str) -> Option<String> {
+        let mut toks = line.split_whitespace();
+        if toks.next()? != "modeline" {
+            return None;
+        }
+        let pclk_mhz: f64 = toks.next()?.parse().ok()?;
+        let hdisp: u32 = toks.next()?.parse().ok()?;
+        let _hsync_start: u32 = toks.next()?.parse().ok()?;
+        let _hsync_end: u32 = toks.next()?.parse().ok()?;
+        let htotal: u32 = toks.next()?.parse().ok()?;
+        let vdisp: u32 = toks.next()?.parse().ok()?;
+        let _vsync_start: u32 = toks.next()?.parse().ok()?;
+        let _vsync_end: u32 = toks.next()?.parse().ok()?;
+        let vtotal: u32 = toks.next()?.parse().ok()?;
+        if pclk_mhz <= 0.0 || hdisp == 0 || vdisp == 0 || htotal == 0 || vtotal == 0 {
+            return None;
+        }
+        let hz = (pclk_mhz * 1_000_000.0) / (f64::from(htotal) * f64::from(vtotal));
+        Some(format!("{hdisp}x{vdisp}@{hz:.2}"))
+    }
+
+    /// Collect the last active `modeline ...` directive inside each `output "<name>" { ... }`
+    /// block in a Niri `config.kdl` file, ignoring comments and slashdashed blocks.
+    pub fn read_custom_modelines_from_kdl(src: &str) -> std::collections::BTreeMap<String, String> {
+        let mut out = std::collections::BTreeMap::new();
+        let mut depth = 0i32;
+        let mut cur_output: Option<String> = None;
+        for line in scan_kdl_lines(src) {
+            let raw = line.active.as_str();
+            let code = line.structure.as_str();
+            let trimmed = raw.trim();
+            if depth == 0
+                && trimmed.starts_with("output ")
+                && let Some(q1) = trimmed.find('"')
+                && let Some(q2_rel) = trimmed[q1 + 1..].find('"')
+            {
+                let name = &trimmed[q1 + 1..q1 + 1 + q2_rel];
+                if !name.is_empty() {
+                    cur_output = Some(name.to_string());
+                }
+            }
+            if let Some(ref name) = cur_output
+                && trimmed.starts_with("modeline ")
+                && parse_modeline_mode(trimmed).is_some()
+            {
+                out.insert(name.clone(), trimmed.to_string());
+            }
+            depth += code.matches('{').count() as i32 - code.matches('}').count() as i32;
+            if depth <= 0 {
+                cur_output = None;
+                depth = 0;
+            }
+        }
+        out
+    }
+
+    /// Return the name of the first active `output "<name>" { ... focus-at-startup ... }`
+    /// block in a Niri `config.kdl` file, ignoring comments and slashdashed blocks.
+    pub fn read_primary_output_from_kdl(src: &str) -> Option<String> {
+        let mut depth = 0i32;
+        let mut cur_output: Option<String> = None;
+        for line in scan_kdl_lines(src) {
+            let raw = line.active.as_str();
+            let code = line.structure.as_str();
+            let trimmed = raw.trim();
+            if depth == 0
+                && trimmed.starts_with("output ")
+                && let Some(q1) = trimmed.find('"')
+                && let Some(q2_rel) = trimmed[q1 + 1..].find('"')
+            {
+                let name = &trimmed[q1 + 1..q1 + 1 + q2_rel];
+                if !name.is_empty() {
+                    cur_output = Some(name.to_string());
+                }
+            }
+            if cur_output.is_some()
+                && raw
+                    .split_whitespace()
+                    .any(|tok| tok == "focus-at-startup")
+            {
+                return cur_output;
+            }
+            depth += code.matches('{').count() as i32 - code.matches('}').count() as i32;
+            if depth <= 0 {
+                cur_output = None;
+                depth = 0;
+            }
+        }
+        None
     }
 
     /// Generate a Niri `input {}` KDL block managed by SIGV Settings.
@@ -1911,5 +2054,62 @@ include "sigv-theme.kdl" optional=true
         let commented_in = "// include optional=true \"sigv-input.kdl\"\nprefer-no-csd\n";
         let fixed_in = ensure_input_include(commented_in);
         assert!(fixed_in.ends_with("include optional=true \"sigv-input.kdl\"\n"));
+
+        // 4. Primary output (`focus-at-startup`) formatting and scanning.
+        let kdl = format!(
+            "{}{}",
+            niri_kdl::format_output_block_with_primary(
+                "HDMI-A-1",
+                "1920x1080@60.00",
+                1.0,
+                1552,
+                0,
+                "normal",
+                "off",
+                false,
+            ),
+            niri_kdl::format_output_block_with_primary(
+                "eDP-1",
+                "2560x1600@120.00",
+                1.65,
+                0,
+                0,
+                "normal",
+                "on-demand",
+                true,
+            )
+        );
+        assert_eq!(
+            niri_kdl::read_primary_output_from_kdl(&kdl).as_deref(),
+            Some("eDP-1")
+        );
+        let commented_primary = "// output \"HDMI-A-1\" { focus-at-startup }\n/- output \"DP-1\" {\n    focus-at-startup\n}\n";
+        assert_eq!(niri_kdl::read_primary_output_from_kdl(commented_primary), None);
+
+        // 5. Custom `modeline` parsing, KDL extraction, and block preservation.
+        let ml = "modeline 587.52 2560 2608 2640 2720 1600 1603 1609 1800 \"-hsync\" \"-vsync\"";
+        assert_eq!(
+            niri_kdl::parse_modeline_mode(ml).as_deref(),
+            Some("2560x1600@120.00")
+        );
+        let ml_kdl = format!(
+            "output \"eDP-1\" {{\n    {ml}\n}}\n/- output \"HDMI-A-1\" {{\n    {ml}\n}}\n"
+        );
+        let found = niri_kdl::read_custom_modelines_from_kdl(&ml_kdl);
+        assert_eq!(found.get("eDP-1").map(String::as_str), Some(ml));
+        assert!(!found.contains_key("HDMI-A-1"));
+        let emitted = niri_kdl::format_output_block_with_options(
+            "eDP-1",
+            "2560x1600@120.00",
+            1.65,
+            0,
+            0,
+            "normal",
+            "on-demand",
+            true,
+            Some(ml),
+        );
+        assert!(emitted.contains(ml));
+        assert!(!emitted.contains("mode \"2560x1600@120.00\""));
     }
 }

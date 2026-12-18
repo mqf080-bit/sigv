@@ -559,7 +559,28 @@ fn apply_active_trigger(el: Element, edge: BarEdge, tint: Rgba8, blade_col: Rgba
     }))
 }
 
+/// Filter a compositor workspace snapshot to a single Wayland output when known.
+/// Falls back to the full list when `output_name` is `None` or has no matching workspaces
+/// (e.g. headless `--mock-niri` tests).
+pub fn workspaces_for_output(
+    workspaces: &[WorkspaceInfo],
+    output_name: Option<&str>,
+) -> Vec<WorkspaceInfo> {
+    if let Some(name) = output_name {
+        let filtered: Vec<WorkspaceInfo> = workspaces
+            .iter()
+            .filter(|w| w.output == name)
+            .cloned()
+            .collect();
+        if !filtered.is_empty() {
+            return filtered;
+        }
+    }
+    workspaces.to_vec()
+}
+
 /// Build the full declarative SIGV v2.0 Floating `sigv-bar` tree (Form A Rail or Form B Tri-Island).
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub fn build_sigv_bar(
     config: &SigvConfig,
@@ -574,6 +595,47 @@ pub fn build_sigv_bar(
     w4_motion: &W4MotionState,
     motion: MotionSpec,
     unread_count: usize,
+    logical_w: f32,
+    logical_h: f32,
+    now: Instant,
+) -> Element {
+    build_sigv_bar_for_output(
+        config,
+        tokens,
+        album_tokens,
+        compositor,
+        sys,
+        tray_icons,
+        volume_pct,
+        muted,
+        mapped_surfaces,
+        w4_motion,
+        motion,
+        unread_count,
+        None,
+        logical_w,
+        logical_h,
+        now,
+    )
+}
+
+/// Build `sigv-bar` scoped to a specific Wayland output (so multi-monitor setups show
+/// independent per-output workspace strips and active windows).
+#[allow(clippy::too_many_arguments)]
+pub fn build_sigv_bar_for_output(
+    config: &SigvConfig,
+    tokens: &PolarityTokens,
+    album_tokens: &PolarityTokens,
+    compositor: &CompositorSnapshot,
+    sys: &SystemSnapshot,
+    tray_icons: &TrayIconMap,
+    volume_pct: u32,
+    muted: bool,
+    mapped_surfaces: &BTreeSet<String>,
+    w4_motion: &W4MotionState,
+    motion: MotionSpec,
+    unread_count: usize,
+    output_name: Option<&str>,
     logical_w: f32,
     logical_h: f32,
     now: Instant,
@@ -643,9 +705,20 @@ pub fn build_sigv_bar(
     }
 
     // 2. W4 Sliding Leica Vernier Aperture (160ms SIGV Expo blade glide + overflow step buttons)
-    let vernier = compute_vernier_window(&compositor.workspaces, config.bar.vernier_slots);
+    let bar_workspaces = workspaces_for_output(&compositor.workspaces, output_name);
+    let output_is_focused = output_name.is_none() || bar_workspaces.iter().any(|w| w.is_focused);
+    let vernier = compute_vernier_window(&bar_workspaces, config.bar.vernier_slots);
     let blade_slot_f = w4_motion.current_blade_slot_offset(motion, now);
-    let blade_col = v2.sig_vivid;
+    let blade_col = if output_is_focused {
+        v2.sig_vivid
+    } else {
+        v2.sig_vivid.with_alpha_f32(0.42)
+    };
+    let active_ws_label_col = if output_is_focused {
+        v2.text_primary
+    } else {
+        v2.text_secondary
+    };
 
     let mut ws_wrap = if vertical {
         col()
@@ -739,7 +812,7 @@ pub fn build_sigv_bar(
                     .id(WidgetId::WorkspaceSlot(ws.idx))
                     .children([
                         blade_canvas,
-                        text(label, FontRole::Mono, 11.5, v2.text_primary),
+                        text(label, FontRole::Mono, 11.5, active_ws_label_col),
                     ])
             } else {
                 let tick_w = if occupied { 12.0 } else { 6.0 };
@@ -787,7 +860,7 @@ pub fn build_sigv_bar(
                 .id(WidgetId::WorkspaceSlot(ws.idx))
                 .children([
                     blade_canvas,
-                    text(label, FontRole::Mono, 11.5, v2.text_primary),
+                    text(label, FontRole::Mono, 11.5, active_ws_label_col),
                 ])
         } else {
             let tick_h = if occupied { 12.0 } else { 6.0 };
@@ -1111,19 +1184,44 @@ pub fn build_sigv_bar(
     // Screen width <= 1360px corresponds to bar width <= 1332px after 2x14px outer margins.
     let compact_vp = logical_w <= 1340.0;
     let max_focus_w = if compact_vp { 188.0 } else { 252.0 };
-    let app_name = clean_app_label(compositor.focused_window_app_id.as_deref());
+    let (win_app_id, win_title_raw): (Option<&str>, Option<&str>) = if output_is_focused {
+        (
+            compositor.focused_window_app_id.as_deref(),
+            compositor.focused_window_title.as_deref(),
+        )
+    } else {
+        let active_ws = bar_workspaces.iter().find(|w| w.is_active);
+        let output_win = active_ws.and_then(|ws| {
+            ws.active_window_id
+                .and_then(|wid| compositor.windows.iter().find(|w| w.id == wid))
+                .or_else(|| {
+                    compositor
+                        .windows
+                        .iter()
+                        .find(|w| w.workspace_id == Some(ws.id))
+                })
+        });
+        match output_win {
+            Some(w) => (Some(w.app_id.as_str()), Some(w.title.as_str())),
+            None => (None, None),
+        }
+    };
+    let app_name = clean_app_label(win_app_id);
     let app_chars = app_name.chars().count();
     let max_title_chars = if compact_vp {
         22_usize.saturating_sub(app_chars).max(8)
     } else {
         34_usize.saturating_sub(app_chars).max(12)
     };
-    let win_title = compositor
-        .focused_window_title
-        .as_deref()
+    let win_title = win_title_raw
         .filter(|t| !t.trim().is_empty())
         .map(|t| truncate_chars(t, max_title_chars))
         .unwrap_or_else(|| "Desktop".to_string());
+    let app_label_col = if output_is_focused {
+        v2.text_primary
+    } else {
+        v2.text_secondary
+    };
 
     let focus_el = row()
         .h(logical_h)
@@ -1134,7 +1232,7 @@ pub fn build_sigv_bar(
         .gap(7.0)
         .clip()
         .children([
-            text(app_name, FontRole::SansMedium, 12.0, v2.text_primary).shrink(0.0),
+            text(app_name, FontRole::SansMedium, 12.0, app_label_col).shrink(0.0),
             text(win_title, FontRole::SansRegular, 12.0, v2.text_muted).shrink(0.0),
         ]);
 
@@ -1571,6 +1669,7 @@ mod tests {
                 is_active: idx == focused,
                 is_focused: idx == focused,
                 window_count: 1,
+                active_window_id: None,
             })
             .collect()
     }
@@ -1854,5 +1953,59 @@ mod tests {
         assert!(q15[5].0 < q50[5].0 && q50[5].0 < q100[5].0);
         assert_eq!(q15[5].1, v2.sig_tertiary, "low battery uses alert color");
         assert_eq!(q_chg[5].1, v2.sig_vivid, "charging uses vivid accent");
+    }
+
+    #[test]
+    fn multi_output_bar_filters_workspaces_per_monitor() {
+        let workspaces = vec![
+            WorkspaceInfo {
+                id: 1,
+                idx: 1,
+                name: None,
+                output: "HDMI-A-1".into(),
+                is_active: true,
+                is_focused: false,
+                window_count: 1,
+                active_window_id: Some(10),
+            },
+            WorkspaceInfo {
+                id: 2,
+                idx: 2,
+                name: None,
+                output: "HDMI-A-1".into(),
+                is_active: false,
+                is_focused: false,
+                window_count: 0,
+                active_window_id: None,
+            },
+            WorkspaceInfo {
+                id: 3,
+                idx: 1,
+                name: None,
+                output: "eDP-1".into(),
+                is_active: false,
+                is_focused: false,
+                window_count: 1,
+                active_window_id: Some(20),
+            },
+            WorkspaceInfo {
+                id: 4,
+                idx: 2,
+                name: None,
+                output: "eDP-1".into(),
+                is_active: true,
+                is_focused: true,
+                window_count: 1,
+                active_window_id: Some(21),
+            },
+        ];
+
+        let edp = workspaces_for_output(&workspaces, Some("eDP-1"));
+        assert_eq!(edp.iter().map(|w| w.id).collect::<Vec<_>>(), vec![3, 4]);
+        assert_eq!(edp.iter().filter(|w| w.is_active).count(), 1);
+
+        let hdmi = workspaces_for_output(&workspaces, Some("HDMI-A-1"));
+        assert_eq!(hdmi.iter().map(|w| w.id).collect::<Vec<_>>(), vec![1, 2]);
+        assert_eq!(hdmi.iter().filter(|w| w.is_active).count(), 1);
     }
 }

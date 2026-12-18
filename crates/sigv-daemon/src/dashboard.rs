@@ -2,7 +2,8 @@
 //!
 //! Invoked via `Mod+A` / `Mod+G` (`sigv toggle dashboard`):
 //! - Full-viewport `OverlayLayer::Overlay` (`exclusive_zone = -1`, `keyboard_exclusive = true`)
-//!   with calm translucent veil (`0.52` Dark / `0.62` Light) or 100% opaque Gallery Paper (Matte)
+//!   with calm translucent veil (`0.52` Dark / `0.62` Light) in both Blur and Matte modes
+//!   (keeping the 5 module cards 100% opaque Matte in Matte mode)
 //! - Strict 90% Deterministic 12-Column Swiss Order (`5 + 7` top row, `4 + 4 + 4` bottom row):
 //!   0. Editorial Hero Header (`col-5`, user `display_font` default `01 · Editorial Serif`)
 //!   1. Featured Media Stage (`col-7`, independent Per-Track Album Chroma, `kit::pixel_aperture_artwork`,
@@ -314,13 +315,10 @@ impl DashboardController {
         let row1_h = target_row_h.min(((max_grid_h - gap) * 0.50).floor());
         let row2_h = target_row_h.min((max_grid_h - gap - row1_h).floor());
 
-        // Calm wallpaper veil (Blur mode) or 100% opaque Gallery Paper (Matte Solid)
-        let veil_bg = if ctx.config.theme.material == Material::Matte {
-            v2.surface_base_solid
-        } else {
-            let alpha = if v2.dark { 0.52 } else { 0.62 };
-            v2.surface_base_solid.with_alpha_f32(alpha)
-        };
+        // Calm translucent veil so the desktop breathes behind the 5 Swiss-grid cards in both
+        // Blur and Matte modes (the cards themselves remain 100% opaque Matte when blur is off).
+        let alpha = if v2.dark { 0.52 } else { 0.62 };
+        let veil_bg = v2.surface_base_solid.with_alpha_f32(alpha);
 
         // Top Perimeter Registration Frame
         let top_perim = row()
@@ -1370,9 +1368,21 @@ impl DashboardController {
     ) -> Element {
         let head = self.module_header("WORKSPACES", "NIRI", v2.sig_vivid, v2);
 
-        // Select up to 4 priority workspaces (focused + occupied, padded to 4)
+        // Select up to 4 priority workspaces on the focused output (focused + occupied, padded to 4)
+        let focused_output = ctx
+            .comp
+            .workspaces
+            .iter()
+            .find(|w| w.is_focused)
+            .map(|w| w.output.as_str());
+        let scoped_ws: Vec<&sigv_ipc::WorkspaceInfo> = ctx
+            .comp
+            .workspaces
+            .iter()
+            .filter(|w| focused_output.is_none_or(|out| w.output == out))
+            .collect();
         let mut ws_picks: Vec<(u8, bool, String)> = Vec::new();
-        for ws in &ctx.comp.workspaces {
+        for ws in &scoped_ws {
             if ws.is_focused || ws.is_active || ws.window_count > 0 {
                 let label = workspace_card_label(ws.idx, ws.name.as_deref(), &ctx.comp.windows);
                 ws_picks.push((ws.idx, ws.is_focused || ws.is_active, label));
@@ -1381,7 +1391,7 @@ impl DashboardController {
                 break;
             }
         }
-        for ws in &ctx.comp.workspaces {
+        for ws in &scoped_ws {
             if ws_picks.len() >= 4 {
                 break;
             }
@@ -1894,5 +1904,42 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn matte_dashboard_keeps_translucent_backdrop_veil() {
+        let mut config = SigvConfig::default();
+        config.theme.material = Material::Matte;
+        let tokens = sigv_chroma::static_preset(sigv_chroma::ChromaScheme::Obsidian)
+            .for_polarity(sigv_chroma::ChromaPolarity::Dark)
+            .clone();
+        let comp = CompositorSnapshot::default();
+        let sys = SystemSnapshot::default();
+        let telemetry = TelemetrySnapshot::default();
+        let ctx = DashboardContext {
+            config: &config,
+            tokens: &tokens,
+            album_tokens: &tokens,
+            comp: &comp,
+            sys: &sys,
+            telemetry: &telemetry,
+            weather: WeatherData::default(),
+            agenda: &[],
+            album_art: None,
+            fft_levels: [0.0; 32],
+            fft_peaks: [0.0; 32],
+            seek_frac: 0.0,
+            unread_count: 0,
+            dnd_enabled: false,
+            performance_mode: false,
+        };
+        let dash = DashboardController::default();
+        let root = dash.build_element(&ctx, 1600.0, 1000.0);
+        let bg = root.bg.expect("dashboard root veil bg");
+        assert!(
+            bg.a < 200 && bg.a > 80,
+            "Matte dashboard veil must stay translucent to reveal desktop behind cards, got alpha={}",
+            bg.a
+        );
     }
 }

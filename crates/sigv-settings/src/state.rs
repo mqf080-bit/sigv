@@ -246,6 +246,113 @@ pub struct DisplayOutputInfo {
     pub vrr_mode: String,
     pub vrr_supported: bool,
     pub primary: bool,
+    /// Verbatim `modeline ...` directive discovered in Niri's `config.kdl` for this output.
+    pub custom_modeline: Option<String>,
+    /// Canonical `WxH@Hz` label computed from `custom_modeline`, if present.
+    pub custom_modeline_mode: Option<String>,
+    /// When `true`, persist `custom_modeline` verbatim instead of `mode "..."`.
+    pub use_custom_modeline: bool,
+}
+
+/// Proportional projection mapping Niri logical display coordinates into the Blueprint Topology canvas.
+#[derive(Debug, Clone, Copy)]
+pub struct TopologyProjection {
+    pub world_cx: f32,
+    pub world_cy: f32,
+    pub scale: f32,
+    pub canvas_w: f32,
+    pub canvas_h: f32,
+}
+
+impl TopologyProjection {
+    pub fn from_displays(displays: &[DisplayOutputInfo], canvas_w: f32, canvas_h: f32) -> Self {
+        let cw = canvas_w.max(200.0);
+        let ch = canvas_h.max(120.0);
+        if displays.is_empty() {
+            return Self {
+                world_cx: 960.0,
+                world_cy: 540.0,
+                scale: 0.08,
+                canvas_w: cw,
+                canvas_h: ch,
+            };
+        }
+        let mut min_x = f32::INFINITY;
+        let mut min_y = f32::INFINITY;
+        let mut max_x = f32::NEG_INFINITY;
+        let mut max_y = f32::NEG_INFINITY;
+        let mut max_dw = 1280.0_f32;
+        let mut max_dh = 720.0_f32;
+        for d in displays {
+            let x0 = d.pos_x as f32;
+            let y0 = d.pos_y as f32;
+            let dw = (d.logical_w.max(320)) as f32;
+            let dh = (d.logical_h.max(200)) as f32;
+            min_x = min_x.min(x0);
+            min_y = min_y.min(y0);
+            max_x = max_x.max(x0 + dw);
+            max_y = max_y.max(y0 + dh);
+            max_dw = max_dw.max(dw);
+            max_dh = max_dh.max(dh);
+        }
+        // Reserve generous margin around the current monitors so the user can drag a monitor
+        // smoothly to the left, right, above, or below without hitting the canvas boundary.
+        let pad_x = max_dw * 0.42;
+        let pad_y = max_dh * 0.42;
+        let span_w = ((max_x - min_x) + pad_x * 2.0).max(max_dw * 1.6);
+        let span_h = ((max_y - min_y) + pad_y * 2.0).max(max_dh * 1.6);
+        let inner_w = (cw - 24.0).max(120.0);
+        let inner_h = (ch - 24.0).max(80.0);
+        let scale = (inner_w / span_w).min(inner_h / span_h).clamp(0.015, 0.14);
+        Self {
+            world_cx: (min_x + max_x) * 0.5,
+            world_cy: (min_y + max_y) * 0.5,
+            scale,
+            canvas_w: cw,
+            canvas_h: ch,
+        }
+    }
+
+    pub fn world_to_canvas(&self, wx: f32, wy: f32) -> (f32, f32) {
+        (
+            self.canvas_w * 0.5 + (wx - self.world_cx) * self.scale,
+            self.canvas_h * 0.5 + (wy - self.world_cy) * self.scale,
+        )
+    }
+
+    pub fn canvas_to_world(&self, cx: f32, cy: f32) -> (f32, f32) {
+        (
+            self.world_cx + (cx - self.canvas_w * 0.5) / self.scale,
+            self.world_cy + (cy - self.canvas_h * 0.5) / self.scale,
+        )
+    }
+
+    pub fn rect_for(&self, d: &DisplayOutputInfo) -> (f32, f32, f32, f32) {
+        let (x, y) = self.world_to_canvas(d.pos_x as f32, d.pos_y as f32);
+        let w = (d.logical_w.max(320) as f32 * self.scale).max(72.0);
+        let h = (d.logical_h.max(200) as f32 * self.scale).max(46.0);
+        (x, y, w, h)
+    }
+}
+
+/// Active magnetic alignment guide drawn in world coordinates during a topology drag.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum SnapGuide {
+    Vertical(f32),
+    Horizontal(f32),
+}
+
+/// Interactive drag state for the Multi-Monitor Blueprint Topology canvas.
+#[derive(Debug, Clone)]
+pub struct DisplayDragState {
+    pub idx: usize,
+    pub grab_offset_x: f32,
+    pub grab_offset_y: f32,
+    pub start_x: i32,
+    pub start_y: i32,
+    pub moved: bool,
+    pub projection: TopologyProjection,
+    pub snap_guides: Vec<SnapGuide>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -390,6 +497,8 @@ pub struct SettingsApp {
 
     pub displays: Vec<DisplayOutputInfo>,
     pub selected_display: usize,
+    pub topo_canvas_size: Cell<(f32, f32)>,
+    pub display_drag: Option<DisplayDragState>,
     pub niri_kdl_health: niri_kdl::NiriKdlHealth,
     pub wallpapers: Vec<WallpaperThumb>,
     pub wall_page: usize,
@@ -508,6 +617,8 @@ impl SettingsApp {
             motion_preview_started: None,
             displays,
             selected_display: 0,
+            topo_canvas_size: Cell::new((760.0, 212.0)),
+            display_drag: None,
             niri_kdl_health,
             wallpapers,
             wall_page: 0,
@@ -1343,7 +1454,7 @@ impl SettingsApp {
                     .displays
                     .get(self.selected_display)
                     .map_or(0.0, |d| if !d.available_modes.is_empty() { 64.0 } else { 0.0 });
-                let pos_extra = if self.displays.len() > 1 { 64.0 } else { 0.0 };
+                let pos_extra = if self.displays.len() > 1 { 128.0 } else { 0.0 };
                 // 24px safety covers subtitle re-wrapping on narrower settings windows
                 // (e.g. the "Ease-in-out Fade" caption grows to two lines).
                 let nightlight_extra = match self.config.nightlight.schedule {
@@ -1351,7 +1462,7 @@ impl SettingsApp {
                     NightLightSchedule::Solar => 65.0,
                     NightLightSchedule::Off => 0.0,
                 };
-                1071.0 + modes_extra + pos_extra + nightlight_extra
+                1140.0 + modes_extra + pos_extra + nightlight_extra
             }
             DomainId::Network => {
                 let pass_h = if self.wifi_pass_ssid.is_some() { 112.0 } else { 0.0 };
@@ -1532,12 +1643,43 @@ impl SettingsApp {
             .join("niri/config.kdl")
     }
 
+    /// Return the active Blueprint Topology projection (frozen while a drag is in flight).
+    pub fn topology_projection(&self, canvas_w: f32, canvas_h: f32) -> TopologyProjection {
+        if let Some(drag) = &self.display_drag {
+            drag.projection
+        } else {
+            TopologyProjection::from_displays(&self.displays, canvas_w, canvas_h)
+        }
+    }
+
+    fn apply_all_display_positions(&self) {
+        for d in &self.displays {
+            let _ = self
+                .niri_command()
+                .args([
+                    "msg",
+                    "output",
+                    &d.name,
+                    "position",
+                    "set",
+                    &d.pos_x.to_string(),
+                    &d.pos_y.to_string(),
+                ])
+                .spawn();
+        }
+    }
+
     /// Upsert all Niri output blocks into the managed `sigv-outputs` section. In an
     /// isolated sandbox this is only allowed inside the sandbox `XDG_CONFIG_HOME`.
     fn save_display_kdl(&mut self, reload: bool) -> Result<PathBuf, String> {
         let mut body = String::new();
         for d in &self.displays {
-            body.push_str(&niri_kdl::format_output_block_full(
+            let modeline = if d.use_custom_modeline {
+                d.custom_modeline.as_deref()
+            } else {
+                None
+            };
+            body.push_str(&niri_kdl::format_output_block_with_options(
                 &d.name,
                 &d.mode,
                 d.scale,
@@ -1545,6 +1687,8 @@ impl SettingsApp {
                 d.pos_y,
                 &d.transform,
                 &d.vrr_mode,
+                d.primary,
+                modeline,
             ));
         }
         let kdl_path = self.niri_kdl_path();
@@ -2260,6 +2404,7 @@ impl SettingsApp {
         if action == "disp:refresh" {
             let kdl_path = self.niri_kdl_path();
             self.displays = discover_displays(&kdl_path);
+            self.display_drag = None;
             if self.selected_display >= self.displays.len() {
                 self.selected_display = 0;
             }
@@ -2283,16 +2428,27 @@ impl SettingsApp {
             && let Some(mode_str) = d.available_modes.get(m_idx).cloned()
         {
             d.mode = mode_str.clone();
+            let picked_modeline = d.custom_modeline.is_some()
+                && d.custom_modeline_mode.as_deref() == Some(mode_str.as_str());
+            d.use_custom_modeline = picked_modeline;
+            recompute_logical_dims(d);
             let name = d.name.clone();
-            let _ = self.niri_command()
-                .args(["msg", "output", &name, "mode", &mode_str])
-                .spawn();
-            match self.save_display_kdl(false) {
+            if !picked_modeline {
+                let _ = self
+                    .niri_command()
+                    .args(["msg", "output", &name, "mode", &mode_str])
+                    .spawn();
+            }
+            match self.save_display_kdl(picked_modeline) {
                 Ok(path) => {
-                    self.status_banner = Some(format!(
-                        "Requested {name} mode {mode_str} · saved {}",
-                        path.display()
-                    ));
+                    self.status_banner = Some(if picked_modeline {
+                        format!(
+                            "Applied {name} custom modeline ({mode_str}) · saved {}",
+                            path.display()
+                        )
+                    } else {
+                        format!("Requested {name} mode {mode_str} · saved {}", path.display())
+                    });
                     self.status_tag = "NIRI KDL";
                 }
                 Err(err) => {
@@ -2311,6 +2467,7 @@ impl SettingsApp {
                 return false;
             };
             d.scale = clamped;
+            recompute_logical_dims(d);
             let name = d.name.clone();
             let _ = self.niri_command()
                 .args(["msg", "output", &name, "scale", &format!("{clamped}")])
@@ -2339,6 +2496,7 @@ impl SettingsApp {
             };
             let next = (((d.scale + delta).clamp(0.75, 3.0) * 20.0).round()) / 20.0;
             d.scale = next;
+            recompute_logical_dims(d);
             let name = d.name.clone();
             let _ = self.niri_command()
                 .args(["msg", "output", &name, "scale", &format!("{next:.2}")])
@@ -2363,6 +2521,7 @@ impl SettingsApp {
             && let Some(d) = self.displays.get_mut(self.selected_display)
         {
             d.transform = xform.to_string();
+            recompute_logical_dims(d);
             let name = d.name.clone();
             let _ = self.niri_command()
                 .args(["msg", "output", &name, "transform", xform])
@@ -2417,48 +2576,81 @@ impl SettingsApp {
             }
             return true;
         }
-        if let Some(pos_dir) = action.strip_prefix("disp:pos:")
-            && self.displays.len() > 1
-            && self.selected_display < self.displays.len()
-        {
-            let anchor_idx = if self.selected_display == 0 { 1 } else { 0 };
-            let (ax, ay, aw, ah) = {
-                let a = &self.displays[anchor_idx];
-                (a.pos_x, a.pos_y, a.logical_w as i32, a.logical_h as i32)
-            };
-            let d = &mut self.displays[self.selected_display];
-            let (nx, ny) = match pos_dir {
-                "left" => (ax - d.logical_w as i32, ay),
-                "right" => (ax + aw, ay),
-                "above" => (ax, ay - d.logical_h as i32),
-                "below" => (ax, ay + ah),
-                _ => (0, 0),
-            };
-            d.pos_x = nx;
-            d.pos_y = ny;
-            let name = d.name.clone();
-            let _ = self.niri_command()
-                .args([
-                    "msg",
-                    "output",
-                    &name,
-                    "position",
-                    "set",
-                    &nx.to_string(),
-                    &ny.to_string(),
-                ])
-                .spawn();
-            match self.save_display_kdl(false) {
+        if action == "disp:set_primary" && self.selected_display < self.displays.len() {
+            let name = self.displays[self.selected_display].name.clone();
+            for (i, d) in self.displays.iter_mut().enumerate() {
+                d.primary = i == self.selected_display;
+            }
+            normalize_display_positions(&mut self.displays);
+            self.apply_all_display_positions();
+            match self.save_display_kdl(true) {
                 Ok(path) => {
                     self.status_banner = Some(format!(
-                        "Moved {name} to ({nx}, {ny}) · saved {}",
+                        "Primary set to {name} (0,0 + focus-at-startup) · saved {}",
                         path.display()
                     ));
                     self.status_tag = "NIRI KDL";
                 }
                 Err(err) => {
                     self.status_banner =
-                        Some(format!("Moved {name} to ({nx}, {ny}); KDL: {err}"));
+                        Some(format!("Primary set to {name}; KDL: {err}"));
+                    self.status_tag = "ERROR";
+                }
+            }
+            return true;
+        }
+        if let Some(pos_dir) = action.strip_prefix("disp:pos:")
+            && self.displays.len() > 1
+            && self.selected_display < self.displays.len()
+        {
+            let primary_idx = self
+                .displays
+                .iter()
+                .position(|d| d.primary)
+                .unwrap_or(0);
+            let anchor_idx = if self.selected_display == primary_idx {
+                self.displays
+                    .iter()
+                    .enumerate()
+                    .find(|(i, _)| *i != self.selected_display)
+                    .map(|(i, _)| i)
+                    .unwrap_or(0)
+            } else {
+                primary_idx
+            };
+            let (ax, ay, aw, ah) = {
+                let a = &self.displays[anchor_idx];
+                (a.pos_x, a.pos_y, a.logical_w as i32, a.logical_h as i32)
+            };
+            {
+                let d = &mut self.displays[self.selected_display];
+                let (nx, ny) = match pos_dir {
+                    "left" => (ax - d.logical_w as i32, ay),
+                    "right" => (ax + aw, ay),
+                    "above" => (ax, ay - d.logical_h as i32),
+                    "below" => (ax, ay + ah),
+                    _ => (d.pos_x, d.pos_y),
+                };
+                d.pos_x = nx;
+                d.pos_y = ny;
+            }
+            normalize_display_positions(&mut self.displays);
+            self.apply_all_display_positions();
+            let (name, nx, ny) = {
+                let d = &self.displays[self.selected_display];
+                (d.name.clone(), d.pos_x, d.pos_y)
+            };
+            match self.save_display_kdl(false) {
+                Ok(path) => {
+                    self.status_banner = Some(format!(
+                        "Placed {name} at ({nx}, {ny}) · saved {}",
+                        path.display()
+                    ));
+                    self.status_tag = "NIRI KDL";
+                }
+                Err(err) => {
+                    self.status_banner =
+                        Some(format!("Placed {name} at ({nx}, {ny}); KDL: {err}"));
                     self.status_tag = "ERROR";
                 }
             }
@@ -3655,6 +3847,67 @@ impl XdgWindowApp for SettingsApp {
             }
             return false;
         }
+        if name == "pad2d:displays_topology" {
+            if self.displays.is_empty() {
+                return false;
+            }
+            let (cw, ch) = self.topo_canvas_size.get();
+            let cx = fraction_x.clamp(0.0, 1.0) * cw;
+            let cy = fraction_y.clamp(0.0, 1.0) * ch;
+            if is_press {
+                let proj = TopologyProjection::from_displays(&self.displays, cw, ch);
+                // Prefer hitting the currently selected display on edge tie; otherwise check all.
+                let mut hit_idx: Option<usize> = None;
+                for i in (0..self.displays.len()).rev() {
+                    let (rx, ry, rw, rh) = proj.rect_for(&self.displays[i]);
+                    if cx >= rx && cx <= rx + rw && cy >= ry && cy <= ry + rh {
+                        hit_idx = Some(i);
+                        break;
+                    }
+                }
+                let Some(idx) = hit_idx else {
+                    self.display_drag = None;
+                    return false;
+                };
+                self.selected_display = idx;
+                let (wx, wy) = proj.canvas_to_world(cx, cy);
+                let d = &self.displays[idx];
+                self.display_drag = Some(DisplayDragState {
+                    idx,
+                    grab_offset_x: wx - d.pos_x as f32,
+                    grab_offset_y: wy - d.pos_y as f32,
+                    start_x: d.pos_x,
+                    start_y: d.pos_y,
+                    moved: false,
+                    projection: proj,
+                    snap_guides: Vec::new(),
+                });
+                return true;
+            }
+            let Some(drag) = self.display_drag.as_mut() else {
+                return false;
+            };
+            let idx = drag.idx;
+            if idx >= self.displays.len() || self.displays.len() <= 1 {
+                return false;
+            }
+            let (wx, wy) = drag.projection.canvas_to_world(cx, cy);
+            let raw_x = (wx - drag.grab_offset_x).round() as i32;
+            let raw_y = (wy - drag.grab_offset_y).round() as i32;
+            let (snapped_x, snapped_y, guides) =
+                snap_display_candidate(&self.displays, idx, raw_x, raw_y);
+            if (snapped_x - drag.start_x).abs() > 8 || (snapped_y - drag.start_y).abs() > 8 {
+                drag.moved = true;
+            }
+            drag.snap_guides = guides;
+            let d = &mut self.displays[idx];
+            if d.pos_x != snapped_x || d.pos_y != snapped_y {
+                d.pos_x = snapped_x;
+                d.pos_y = snapped_y;
+                return true;
+            }
+            return false;
+        }
         if name != "pad2d:motion_bezier" {
             return false;
         }
@@ -3692,6 +3945,36 @@ impl XdgWindowApp for SettingsApp {
             return false;
         };
         match name.as_str() {
+            "pad2d:displays_topology" => {
+                let Some(drag) = self.display_drag.take() else {
+                    return false;
+                };
+                if !drag.moved || self.displays.len() <= 1 || drag.idx >= self.displays.len() {
+                    return true;
+                }
+                settle_display_adjacent(&mut self.displays, drag.idx);
+                normalize_display_positions(&mut self.displays);
+                self.apply_all_display_positions();
+                let (name, nx, ny) = {
+                    let d = &self.displays[drag.idx];
+                    (d.name.clone(), d.pos_x, d.pos_y)
+                };
+                match self.save_display_kdl(false) {
+                    Ok(path) => {
+                        self.status_banner = Some(format!(
+                            "Arranged {name} at ({nx}, {ny}) · saved {}",
+                            path.display()
+                        ));
+                        self.status_tag = "NIRI KDL";
+                    }
+                    Err(err) => {
+                        self.status_banner =
+                            Some(format!("Arranged {name} at ({nx}, {ny}); KDL: {err}"));
+                        self.status_tag = "ERROR";
+                    }
+                }
+                true
+            }
             "pad2d:motion_bezier"
             | "fader:motion_enter_ms"
             | "fader:motion_exit_ms"
@@ -4387,7 +4670,10 @@ fn read_persisted_vrr_modes(kdl_path: &Path) -> std::collections::HashMap<String
 }
 
 fn discover_displays(kdl_path: &Path) -> Vec<DisplayOutputInfo> {
+    let kdl_src = std::fs::read_to_string(kdl_path).unwrap_or_default();
     let persisted_vrr = read_persisted_vrr_modes(kdl_path);
+    let kdl_modelines = niri_kdl::read_custom_modelines_from_kdl(&kdl_src);
+    let kdl_primary = niri_kdl::read_primary_output_from_kdl(&kdl_src);
     if let Ok(out) = Command::new("niri").args(["msg", "--json", "outputs"]).output()
         && out.status.success()
         && let Ok(val) = serde_json::from_slice::<serde_json::Value>(&out.stdout)
@@ -4469,7 +4755,24 @@ fn discover_displays(kdl_path: &Path) -> Vec<DisplayOutputInfo> {
                     }
                 }
             }
-            let mode = active_mode_str.unwrap_or_else(|| format!("{lw}x{lh}"));
+            let custom_modeline = kdl_modelines.get(name).cloned();
+            let custom_modeline_mode = custom_modeline
+                .as_deref()
+                .and_then(niri_kdl::parse_modeline_mode);
+            if let Some(ref ml_mode) = custom_modeline_mode
+                && !available_modes.contains(ml_mode)
+            {
+                available_modes.insert(0, ml_mode.clone());
+            }
+            let use_custom_modeline = match (&custom_modeline_mode, &active_mode_str) {
+                (Some(ml_mode), Some(act)) => act == ml_mode,
+                // Niri reports `current_mode: null` when a custom `modeline` is active.
+                (Some(_), None) => true,
+                _ => false,
+            };
+            let mode = active_mode_str
+                .or_else(|| custom_modeline_mode.clone())
+                .unwrap_or_else(|| format!("{lw}x{lh}"));
             list.push(DisplayOutputInfo {
                 name: name.clone(),
                 make_model,
@@ -4484,25 +4787,42 @@ fn discover_displays(kdl_path: &Path) -> Vec<DisplayOutputInfo> {
                 vrr_mode: vrr,
                 vrr_supported,
                 primary: idx == 0,
+                custom_modeline,
+                custom_modeline_mode,
+                use_custom_modeline,
             });
         }
         if !list.is_empty() {
+            choose_primary_and_sort_displays(&mut list, kdl_primary.as_deref());
             return list;
         }
     }
 
-    vec![
+    let edp_ml = kdl_modelines.get("eDP-1").cloned();
+    let edp_ml_mode = edp_ml.as_deref().and_then(niri_kdl::parse_modeline_mode);
+    let mut edp_modes = vec![
+        "1920x1080@144.00".into(),
+        "1920x1080@120.00".into(),
+        "1920x1080@60.00".into(),
+    ];
+    if let Some(ref ml_mode) = edp_ml_mode
+        && !edp_modes.contains(ml_mode)
+    {
+        edp_modes.insert(0, ml_mode.clone());
+    }
+    let edp_use_ml = edp_ml_mode.is_some();
+    let edp_active_mode = edp_ml_mode
+        .clone()
+        .unwrap_or_else(|| "1920x1080@144.00".into());
+
+    let mut fallback = vec![
         DisplayOutputInfo {
             name: "eDP-1".into(),
             make_model: "Built-in Panel".into(),
-            mode: "1920x1080@144.00".into(),
-            available_modes: vec![
-                "1920x1080@144.00".into(),
-                "1920x1080@120.00".into(),
-                "1920x1080@60.00".into(),
-            ],
-            logical_w: 1920,
-            logical_h: 1080,
+            mode: edp_active_mode,
+            available_modes: edp_modes,
+            logical_w: 1536,
+            logical_h: 864,
             pos_x: 0,
             pos_y: 0,
             scale: 1.25,
@@ -4513,6 +4833,9 @@ fn discover_displays(kdl_path: &Path) -> Vec<DisplayOutputInfo> {
                 .unwrap_or_else(|| "on-demand".into()),
             vrr_supported: true,
             primary: true,
+            custom_modeline: edp_ml,
+            custom_modeline_mode: edp_ml_mode,
+            use_custom_modeline: edp_use_ml,
         },
         DisplayOutputInfo {
             name: "DP-1".into(),
@@ -4535,8 +4858,240 @@ fn discover_displays(kdl_path: &Path) -> Vec<DisplayOutputInfo> {
                 .unwrap_or_else(|| "on-demand".into()),
             vrr_supported: true,
             primary: false,
+            custom_modeline: None,
+            custom_modeline_mode: None,
+            use_custom_modeline: false,
         },
-    ]
+    ];
+    choose_primary_and_sort_displays(&mut fallback, kdl_primary.as_deref());
+    fallback
+}
+
+/// Recompute a display's logical `(w, h)` from its `WxH@Hz` mode, scale factor, and rotation.
+fn recompute_logical_dims(d: &mut DisplayOutputInfo) {
+    let base = d.mode.split('@').next().unwrap_or("");
+    let Some((ws, hs)) = base.split_once('x') else {
+        return;
+    };
+    let (Ok(pw), Ok(ph)) = (ws.parse::<f32>(), hs.parse::<f32>()) else {
+        return;
+    };
+    let sc = d.scale.max(0.5);
+    let (lw, lh) = if matches!(d.transform.as_str(), "90" | "270") {
+        ((ph / sc).round() as u32, (pw / sc).round() as u32)
+    } else {
+        ((pw / sc).round() as u32, (ph / sc).round() as u32)
+    };
+    d.logical_w = lw.max(320);
+    d.logical_h = lh.max(200);
+}
+
+/// Pick the primary display deterministically (KDL `focus-at-startup` -> `(0,0)` / `eDP-*` ->
+/// first `eDP-*` -> top-left output) and sort primary first, then left-to-right.
+pub(crate) fn choose_primary_and_sort_displays(
+    list: &mut [DisplayOutputInfo],
+    kdl_primary: Option<&str>,
+) {
+    if list.is_empty() {
+        return;
+    }
+    let primary_idx = kdl_primary
+        .and_then(|name| list.iter().position(|d| d.name == name))
+        .or_else(|| {
+            list.iter()
+                .position(|d| d.pos_x == 0 && d.pos_y == 0 && d.name.starts_with("eDP"))
+        })
+        .or_else(|| list.iter().position(|d| d.pos_x == 0 && d.pos_y == 0))
+        .or_else(|| list.iter().position(|d| d.name.starts_with("eDP")))
+        .or_else(|| {
+            list.iter()
+                .enumerate()
+                .min_by_key(|(_, d)| (d.pos_x, d.pos_y, d.name.clone()))
+                .map(|(i, _)| i)
+        })
+        .unwrap_or(0);
+    for (i, d) in list.iter_mut().enumerate() {
+        d.primary = i == primary_idx;
+    }
+    list.sort_by(|a, b| {
+        (!a.primary)
+            .cmp(&(!b.primary))
+            .then_with(|| a.pos_x.cmp(&b.pos_x))
+            .then_with(|| a.pos_y.cmp(&b.pos_y))
+            .then_with(|| a.name.cmp(&b.name))
+    });
+}
+
+/// Shift all display coordinates together so the Primary monitor is anchored at `(0, 0)`.
+pub(crate) fn normalize_display_positions(displays: &mut [DisplayOutputInfo]) {
+    if displays.is_empty() {
+        return;
+    }
+    let p_idx = displays.iter().position(|d| d.primary).unwrap_or(0);
+    let ox = displays[p_idx].pos_x;
+    let oy = displays[p_idx].pos_y;
+    if ox == 0 && oy == 0 {
+        return;
+    }
+    for d in displays.iter_mut() {
+        d.pos_x -= ox;
+        d.pos_y -= oy;
+    }
+}
+
+/// Magnetically snap a dragged display's candidate `(raw_x, raw_y)` to nearby edges/centers
+/// of other displays within 80 logical pixels and return visual snap guide coordinates.
+pub(crate) fn snap_display_candidate(
+    displays: &[DisplayOutputInfo],
+    drag_idx: usize,
+    raw_x: i32,
+    raw_y: i32,
+) -> (i32, i32, Vec<SnapGuide>) {
+    const THRESH: i32 = 80;
+    let dw = displays[drag_idx].logical_w as i32;
+    let dh = displays[drag_idx].logical_h as i32;
+
+    let mut best_dx: Option<(i32, i32, f32)> = None; // (dist, snapped_x, guide_x)
+    let mut best_dy: Option<(i32, i32, f32)> = None; // (dist, snapped_y, guide_y)
+
+    for (i, o) in displays.iter().enumerate() {
+        if i == drag_idx {
+            continue;
+        }
+        let ox = o.pos_x;
+        let oy = o.pos_y;
+        let ow = o.logical_w as i32;
+        let oh = o.logical_h as i32;
+
+        let x_candidates = [
+            (ox + ow, (ox + ow) as f32),           // flush right of o
+            (ox - dw, ox as f32),                  // flush left of o
+            (ox, ox as f32),                       // left-align
+            (ox + ow - dw, (ox + ow) as f32),      // right-align
+            (ox + (ow - dw) / 2, (ox + ow / 2) as f32), // center-x align
+        ];
+        for (cx, gx) in x_candidates {
+            let dist = (raw_x - cx).abs();
+            if dist <= THRESH && best_dx.is_none_or(|b| dist < b.0) {
+                best_dx = Some((dist, cx, gx));
+            }
+        }
+
+        let y_candidates = [
+            (oy + oh, (oy + oh) as f32),           // flush below o
+            (oy - dh, oy as f32),                  // flush above o
+            (oy, oy as f32),                       // top-align
+            (oy + oh - dh, (oy + oh) as f32),      // bottom-align
+            (oy + (oh - dh) / 2, (oy + oh / 2) as f32), // center-y align
+        ];
+        for (cy, gy) in y_candidates {
+            let dist = (raw_y - cy).abs();
+            if dist <= THRESH && best_dy.is_none_or(|b| dist < b.0) {
+                best_dy = Some((dist, cy, gy));
+            }
+        }
+    }
+
+    let mut guides = Vec::new();
+    let final_x = match best_dx {
+        Some((_, sx, gx)) => {
+            guides.push(SnapGuide::Vertical(gx));
+            sx
+        }
+        None => raw_x,
+    };
+    let final_y = match best_dy {
+        Some((_, sy, gy)) => {
+            guides.push(SnapGuide::Horizontal(gy));
+            sy
+        }
+        None => raw_y,
+    };
+    (final_x, final_y, guides)
+}
+
+/// Ensure a released display touches its nearest neighbor flush with zero gap and zero overlap
+/// so the Wayland pointer always crosses smoothly between screens.
+pub(crate) fn settle_display_adjacent(displays: &mut [DisplayOutputInfo], drag_idx: usize) {
+    if displays.len() <= 1 || drag_idx >= displays.len() {
+        return;
+    }
+    let dx = displays[drag_idx].pos_x;
+    let dy = displays[drag_idx].pos_y;
+    let dw = displays[drag_idx].logical_w as i32;
+    let dh = displays[drag_idx].logical_h as i32;
+
+    let overlaps = |ax: i32, ay: i32, aw: i32, ah: i32, bx: i32, by: i32, bw: i32, bh: i32| {
+        ax < bx + bw && ax + aw > bx && ay < by + bh && ay + ah > by
+    };
+    let touches_edge = |ax: i32, ay: i32, aw: i32, ah: i32, bx: i32, by: i32, bw: i32, bh: i32| {
+        let touch_h = (ax + aw == bx || bx + bw == ax) && ay < by + bh && ay + ah > by;
+        let touch_v = (ay + ah == by || by + bh == ay) && ax < bx + bw && ax + aw > bx;
+        touch_h || touch_v
+    };
+
+    let any_overlap = displays
+        .iter()
+        .enumerate()
+        .any(|(i, o)| i != drag_idx && overlaps(dx, dy, dw, dh, o.pos_x, o.pos_y, o.logical_w as i32, o.logical_h as i32));
+    let any_touch = displays
+        .iter()
+        .enumerate()
+        .any(|(i, o)| i != drag_idx && touches_edge(dx, dy, dw, dh, o.pos_x, o.pos_y, o.logical_w as i32, o.logical_h as i32));
+
+    if !any_overlap && any_touch {
+        return;
+    }
+
+    let mut best: Option<(i64, i32, i32)> = None;
+    for (i, o) in displays.iter().enumerate() {
+        if i == drag_idx {
+            continue;
+        }
+        let ox = o.pos_x;
+        let oy = o.pos_y;
+        let ow = o.logical_w as i32;
+        let oh = o.logical_h as i32;
+        // Clamp orthogonal axis so the two screens share at least 20% of the smaller edge.
+        let min_ov_y = (dh.min(oh) / 5).max(40);
+        let min_ov_x = (dw.min(ow) / 5).max(40);
+        let clamped_y = dy.clamp(oy - dh + min_ov_y, oy + oh - min_ov_y);
+        let clamped_x = dx.clamp(ox - dw + min_ov_x, ox + ow - min_ov_x);
+
+        let sides = [
+            (ox - dw, clamped_y), // Left
+            (ox + ow, clamped_y), // Right
+            (clamped_x, oy - dh), // Above
+            (clamped_x, oy + oh), // Below
+        ];
+        for (cx, cy) in sides {
+            let collides = displays.iter().enumerate().any(|(j, other)| {
+                j != drag_idx
+                    && overlaps(
+                        cx,
+                        cy,
+                        dw,
+                        dh,
+                        other.pos_x,
+                        other.pos_y,
+                        other.logical_w as i32,
+                        other.logical_h as i32,
+                    )
+            });
+            if collides {
+                continue;
+            }
+            let dist_sq = i64::from(cx - dx).pow(2) + i64::from(cy - dy).pow(2);
+            if best.is_none_or(|b| dist_sq < b.0) {
+                best = Some((dist_sq, cx, cy));
+            }
+        }
+    }
+
+    if let Some((_, nx, ny)) = best {
+        displays[drag_idx].pos_x = nx;
+        displays[drag_idx].pos_y = ny;
+    }
 }
 
 fn inspect_local_niri_kdl() -> niri_kdl::NiriKdlHealth {

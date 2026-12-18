@@ -131,7 +131,7 @@ struct WallpaperJob {
     generation: u64,
     path: PathBuf,
     tuning: ChromaTuning,
-    raster_size: Option<(u32, u32)>,
+    raster_sizes: Vec<(u32, u32)>,
     /// `Some(sigma)` when the built-in blurred backdrop copy should be rasterized too.
     backdrop_sigma: Option<f32>,
 }
@@ -143,10 +143,11 @@ struct DaemonState {
     cached_extraction: Option<(PathBuf, ChromaTuning, ExtractionResult)>,
     tokens: PolarityTokens,
     theme_epoch: u64,
-    ready_wallpaper: Option<ReadyWallpaper>,
+    ready_wallpapers: BTreeMap<(u32, u32), ReadyWallpaper>,
     backdrop_rule_ok: bool,
+    primary_output_from_kdl: Option<String>,
     lock_wallpaper_rgba: Option<(String, u32, u32, Arc<Vec<u8>>)>,
-    wallpaper_viewport_phys: Option<(u32, u32)>,
+    wallpaper_viewports_phys: Vec<(u32, u32)>,
     wallpaper_gen: Arc<AtomicU64>,
     wallpaper_tx: Option<mpsc::Sender<WallpaperJob>>,
     headless: bool,
@@ -155,6 +156,8 @@ struct DaemonState {
     telemetry: Arc<RenderTelemetry>,
     mapped_surfaces: BTreeSet<String>,
     w4_motion: W4MotionState,
+    w4_motion_by_output: BTreeMap<String, W4MotionState>,
+    active_bar_output: Option<String>,
     osd: OsdController,
     notify: NotifyController,
     notify_emitter: NotificationEmitter,
@@ -1149,7 +1152,12 @@ impl DaemonState {
         let motion = self.motion_spec();
         let sys = self.sys_bus.snapshot();
         let mut count = 0_u32;
-        if self.w4_motion.is_gliding(motion, now) {
+        if self.w4_motion.is_gliding(motion, now)
+            || self
+                .w4_motion_by_output
+                .values()
+                .any(|m| m.is_gliding(motion, now))
+        {
             count += 1;
         }
         if self.osd.is_animating(motion, now) {
@@ -1207,6 +1215,11 @@ impl DaemonState {
             self.backdrop_rule_ok = backdrop_rule_ok;
             self.notify_ui(WakeSignal::Redraw);
         }
+        let next_primary = niri_primary_output_from_kdl();
+        if self.primary_output_from_kdl != next_primary {
+            self.primary_output_from_kdl = next_primary;
+            self.notify_ui(WakeSignal::Redraw);
+        }
         self.tokens = resolve_tokens_cached(&self.config, self.cached_extraction.as_ref());
         self.theme_epoch = self.theme_epoch.wrapping_add(1);
         let sys_for_tray = self.sys_bus.snapshot();
@@ -1221,7 +1234,7 @@ impl DaemonState {
         ecosystem_bridge::sync_ecosystem_themes(&self.config, &self.config_dir, &self.tokens);
 
         let Some(wall_path) = self.config.theme.wallpaper.clone() else {
-            self.ready_wallpaper = None;
+            self.ready_wallpapers.clear();
             return;
         };
 
@@ -1233,10 +1246,10 @@ impl DaemonState {
 
         let builtin = !self.headless
             && self.config.theme.wallpaper_backend == WallpaperBackend::Builtin;
-        let want_raster = if builtin {
-            self.wallpaper_viewport_phys
+        let want_sizes: Vec<(u32, u32)> = if builtin {
+            self.wallpaper_viewports_phys.clone()
         } else {
-            None
+            Vec::new()
         };
         let backdrop_sigma = if builtin && self.config.theme.backdrop_blur {
             Some(self.config.theme.backdrop_blur_sigma.clamp(2.0, 64.0))
@@ -1244,15 +1257,16 @@ impl DaemonState {
             None
         };
 
-        let need_raster = match want_raster {
-            Some((rw, rh)) => self.ready_wallpaper.as_ref().is_none_or(|r| {
+        self.ready_wallpapers
+            .retain(|sz, _| want_sizes.contains(sz));
+        let need_raster = want_sizes.iter().any(|&(rw, rh)| {
+            self.ready_wallpapers.get(&(rw, rh)).is_none_or(|r| {
                 r.path != wall_path
                     || r.phys_w != rw
                     || r.phys_h != rh
                     || r.blur_sigma != backdrop_sigma
-            }),
-            None => false,
-        };
+            })
+        });
 
         if !need_chroma && !need_raster {
             return;
@@ -1264,36 +1278,57 @@ impl DaemonState {
                 generation,
                 path: wall_path,
                 tuning,
-                raster_size: want_raster,
+                raster_sizes: want_sizes,
                 backdrop_sigma,
             });
         }
     }
 
-    fn step_workspace(&mut self, delta: i8, now: Instant) -> bool {
+    fn observe_workspaces_all(&mut self, workspaces: &[sigv_ipc::WorkspaceInfo], now: Instant) {
+        let slots = self.config.bar.vernier_slots;
+        let motion = self.motion_spec();
+        self.w4_motion
+            .observe_workspaces(workspaces, slots, motion, now);
+
+        let mut outputs: BTreeSet<String> = BTreeSet::new();
+        for ws in workspaces {
+            if !ws.output.is_empty() {
+                outputs.insert(ws.output.clone());
+            }
+        }
+        self.w4_motion_by_output
+            .retain(|out, _| outputs.contains(out));
+        for out in outputs {
+            let scoped = bar::workspaces_for_output(workspaces, Some(&out));
+            self.w4_motion_by_output
+                .entry(out)
+                .or_default()
+                .observe_workspaces(&scoped, slots, motion, now);
+        }
+    }
+
+    fn step_workspace(&mut self, output_name: Option<&str>, delta: i8, now: Instant) -> bool {
         let snap = self.compositor.snapshot();
-        if snap.workspaces.is_empty() {
+        let scoped = bar::workspaces_for_output(&snap.workspaces, output_name);
+        if scoped.is_empty() {
             return false;
         }
-        let cur_pos = snap
-            .workspaces
+        let cur_pos = scoped
             .iter()
             .position(|w| w.is_focused || w.is_active)
             .unwrap_or(0);
         let next_pos = if delta > 0 {
-            (cur_pos + 1).min(snap.workspaces.len() - 1)
+            (cur_pos + 1).min(scoped.len() - 1)
         } else {
             cur_pos.saturating_sub(1)
         };
         if next_pos == cur_pos {
             return false;
         }
-        let target_idx = snap.workspaces[next_pos].idx;
-        let _ = self.compositor.focus_workspace(target_idx);
+        let target = &scoped[next_pos];
+        let _ = self.compositor.focus_workspace_id(target.id);
         let snap_after = self.compositor.snapshot();
-        let motion = self.motion_spec();
-        self.w4_motion
-            .observe_workspaces(&snap_after.workspaces, self.config.bar.vernier_slots, motion, now);
+        self.observe_workspaces_all(&snap_after.workspaces, now);
         true
     }
 
@@ -1612,7 +1647,7 @@ impl DaemonState {
 /// Read the live Niri config and confirm the `sigv-backdrop` layer rule is present.
 /// Without it, a second background surface would cover the sharp wallpaper, so the
 /// daemon refuses to create the backdrop surface in that case.
-fn niri_backdrop_rule_present() -> bool {
+fn read_niri_config_source() -> Option<String> {
     let path = std::env::var_os("NIRI_CONFIG")
         .map(PathBuf::from)
         .or_else(|| {
@@ -1626,7 +1661,14 @@ fn niri_backdrop_rule_present() -> bool {
                 .map(|p| p.join(".config/niri/config.kdl"))
         });
     path.and_then(|p| fs::read_to_string(p).ok())
-        .is_some_and(|src| niri_kdl::has_sigv_backdrop_rule(&src))
+}
+
+fn niri_backdrop_rule_present() -> bool {
+    read_niri_config_source().is_some_and(|src| niri_kdl::has_sigv_backdrop_rule(&src))
+}
+
+fn niri_primary_output_from_kdl() -> Option<String> {
+    read_niri_config_source().and_then(|src| niri_kdl::read_primary_output_from_kdl(&src))
 }
 
 fn spawn_wallpaper_worker(
@@ -1654,34 +1696,37 @@ fn spawn_wallpaper_worker(
                 }
 
                 let extraction = extract_from_dynamic_image(&img, job.tuning).ok();
-                let ready_wall = job.raster_size.and_then(|(w, h)| {
-                    rasterize_dynamic_image_xrgb8888(&img, w, h)
-                        .ok()
-                        .map(|bytes| {
-                            let blurred = job.backdrop_sigma.and_then(|sigma| {
-                                rasterize_dynamic_image_blurred_xrgb8888(&img, w, h, sigma)
-                                    .map_err(|err| {
-                                        eprintln!("[sigv-backdrop] {err}");
-                                    })
-                                    .ok()
-                                    .map(Arc::new)
-                            });
-                            ReadyWallpaper {
-                                path: job.path.clone(),
-                                phys_w: w,
-                                phys_h: h,
-                                xrgb8888: Arc::new(bytes),
-                                blurred_xrgb8888: blurred,
-                                blur_sigma: if job.backdrop_sigma.is_some() {
-                                    job.backdrop_sigma
-                                } else {
-                                    None
-                                },
-                            }
-                        })
-                });
+                let mut ready_walls: Vec<ReadyWallpaper> = Vec::with_capacity(job.raster_sizes.len());
+                for &(w, h) in &job.raster_sizes {
+                    if job.generation < gen_counter.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    if let Ok(bytes) = rasterize_dynamic_image_xrgb8888(&img, w, h) {
+                        let blurred = job.backdrop_sigma.and_then(|sigma| {
+                            rasterize_dynamic_image_blurred_xrgb8888(&img, w, h, sigma)
+                                .map_err(|err| {
+                                    eprintln!("[sigv-backdrop] {err}");
+                                })
+                                .ok()
+                                .map(Arc::new)
+                        });
+                        ready_walls.push(ReadyWallpaper {
+                            path: job.path.clone(),
+                            phys_w: w,
+                            phys_h: h,
+                            xrgb8888: Arc::new(bytes),
+                            blurred_xrgb8888: blurred,
+                            blur_sigma: job.backdrop_sigma,
+                        });
+                    }
+                }
                 let lock_wall_rgba = {
-                    let (lw, lh) = job.raster_size.unwrap_or((1920, 1080));
+                    let (lw, lh) = job
+                        .raster_sizes
+                        .iter()
+                        .copied()
+                        .max_by_key(|&(w, h)| u64::from(w) * u64::from(h))
+                        .unwrap_or((1920, 1080));
                     let max_dim = 1920_u32;
                     let scale = (f64::from(max_dim) / f64::from(lw.max(1)))
                         .min(f64::from(max_dim) / f64::from(lh.max(1)))
@@ -1718,15 +1763,18 @@ fn spawn_wallpaper_worker(
                             &guard.tokens,
                         );
                     }
-                    if let Some(rw) = ready_wall {
-                        guard.ready_wallpaper = Some(rw);
+                    if !ready_walls.is_empty() {
+                        for rw in ready_walls {
+                            guard.ready_wallpapers.insert((rw.phys_w, rw.phys_h), rw);
+                        }
                     }
                     if let Some(lrgba) = lock_wall_rgba {
                         guard.lock_wallpaper_rgba = Some(lrgba);
                     }
                     eprintln!(
-                        "[sigv-wallpaper] decoded + extracted + rasterized {} in {:.1}ms",
+                        "[sigv-wallpaper] decoded + extracted + rasterized {} ({} output size(s)) in {:.1}ms",
                         job.path.display(),
+                        job.raster_sizes.len(),
                         elapsed_ms
                     );
                     guard.notify_ui(WakeSignal::Redraw);
@@ -1783,6 +1831,10 @@ impl ShellApp for DaemonShellApp {
         let now = Instant::now();
         guard.w4_motion.is_gliding(motion, now)
             || guard.w4_motion.is_marquee_scrolling(motion, now)
+            || guard
+                .w4_motion_by_output
+                .values()
+                .any(|m| m.is_gliding(motion, now) || m.is_marquee_scrolling(motion, now))
     }
 
     fn builtin_wallpaper_path(&self) -> Option<PathBuf> {
@@ -1806,13 +1858,13 @@ impl ShellApp for DaemonShellApp {
         }
     }
 
-    fn on_wallpaper_viewport_size(&mut self, phys_w: u32, phys_h: u32) {
+    fn on_wallpaper_viewports(&mut self, sizes: &[(u32, u32)]) {
         if let Ok(mut guard) = self.state.lock()
-            && guard.wallpaper_viewport_phys != Some((phys_w, phys_h))
+            && guard.wallpaper_viewports_phys.as_slice() != sizes
         {
-            guard.wallpaper_viewport_phys = Some((phys_w, phys_h));
+            guard.wallpaper_viewports_phys = sizes.to_vec();
             // Invalidate any stale in-flight wallpaper decode job from a transient pre-configure
-            // fractional scale event so an older dimension never overwrites the settled viewport.
+            // fractional scale event so an older dimension never overwrites settled viewports.
             guard.wallpaper_gen.fetch_add(1, Ordering::SeqCst);
             guard.sync_theme_and_wallpaper();
         }
@@ -1822,7 +1874,33 @@ impl ShellApp for DaemonShellApp {
         if let Ok(mut guard) = self.state.lock() {
             guard.inbox.set_output_logical_height(logical_h);
             guard.launcher.set_output_logical_size(logical_w, logical_h);
+        }
+    }
+
+    fn on_primary_output_logical_size(&mut self, logical_w: u32, logical_h: u32) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.inbox.set_output_logical_height(logical_h);
+            guard.launcher.set_output_logical_size(logical_w, logical_h);
             guard.widgets.set_output_logical_width(logical_w);
+        }
+    }
+
+    fn primary_output_name(&self) -> Option<String> {
+        self.state
+            .lock()
+            .ok()
+            .and_then(|g| g.primary_output_from_kdl.clone())
+    }
+
+    fn on_outputs_changed(&mut self) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.primary_output_from_kdl = niri_primary_output_from_kdl();
+        }
+    }
+
+    fn set_active_bar_output(&mut self, output_name: Option<&str>) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.active_bar_output = output_name.map(str::to_string);
         }
     }
 
@@ -1844,14 +1922,20 @@ impl ShellApp for DaemonShellApp {
         }
     }
 
-    fn ready_wallpaper(&self) -> Option<ReadyWallpaper> {
+    fn ready_wallpaper_for(&self, phys_w: u32, phys_h: u32) -> Option<ReadyWallpaper> {
         self.state
             .lock()
             .ok()
-            .and_then(|g| g.ready_wallpaper.clone())
+            .and_then(|g| g.ready_wallpapers.get(&(phys_w, phys_h)).cloned())
     }
 
-    fn build_bar(&self, logical_w: f32, logical_h: f32, _scale: f32) -> Element {
+    fn build_bar(
+        &self,
+        output_name: Option<&str>,
+        logical_w: f32,
+        logical_h: f32,
+        _scale: f32,
+    ) -> Element {
         let now = Instant::now();
         let guard = self.state.lock().expect("state lock");
         let comp = guard.compositor.snapshot();
@@ -1862,7 +1946,10 @@ impl ShellApp for DaemonShellApp {
             .media
             .album_tokens(guard.config.theme.polarity, &guard.tokens);
         let unread = guard.notify.active_count() + guard.inbox.history_count();
-        bar::build_sigv_bar(
+        let w4_motion = output_name
+            .and_then(|out| guard.w4_motion_by_output.get(out))
+            .unwrap_or(&guard.w4_motion);
+        bar::build_sigv_bar_for_output(
             &guard.config,
             &guard.tokens,
             album_tokens,
@@ -1872,9 +1959,10 @@ impl ShellApp for DaemonShellApp {
             guard.control.volume_pct,
             guard.control.muted,
             &guard.mapped_surfaces,
-            &guard.w4_motion,
+            w4_motion,
             motion,
             unread,
+            output_name,
             logical_w,
             logical_h,
             now,
@@ -1888,10 +1976,7 @@ impl ShellApp for DaemonShellApp {
         let motion = guard.motion_spec();
         let comp = guard.compositor.snapshot();
         let sys = guard.sys_bus.snapshot();
-        let slots = guard.config.bar.vernier_slots;
-        guard
-            .w4_motion
-            .observe_workspaces(&comp.workspaces, slots, motion, now);
+        guard.observe_workspaces_all(&comp.workspaces, now);
         let bar_edge = guard.config.bar.edge;
         let media_playing = sys.media.is_actively_playing();
         guard.w4_motion.observe_media(
@@ -1901,6 +1986,15 @@ impl ShellApp for DaemonShellApp {
             bar_edge,
             now,
         );
+        for m in guard.w4_motion_by_output.values_mut() {
+            m.observe_media(
+                &sys.media.title,
+                &sys.media.artist,
+                media_playing,
+                bar_edge,
+                now,
+            );
+        }
         guard.media.sync_album_art(&sys.media);
         if let Some(position_us) = guard.media.take_pending_seek(now) {
             guard
@@ -1940,6 +2034,9 @@ impl ShellApp for DaemonShellApp {
 
         let mut changed = false;
         changed |= guard.w4_motion.tick(motion, now);
+        for m in guard.w4_motion_by_output.values_mut() {
+            changed |= m.tick(motion, now);
+        }
         changed |= guard.osd.tick(motion, now);
         let (notify_changed, expired_ids) = guard.notify.tick_with_expired(motion, now);
         changed |= notify_changed;
@@ -2274,12 +2371,24 @@ impl ShellApp for DaemonShellApp {
                         guard.launcher.close(motion, now);
                         guard.sync_mapped_flags();
                     }
-                    let _ = guard.compositor.focus_workspace(idx);
+                    let snap_before = guard.compositor.snapshot();
+                    let active_out = guard.active_bar_output.clone();
+                    let target_id = active_out
+                        .as_deref()
+                        .and_then(|out| {
+                            snap_before
+                                .workspaces
+                                .iter()
+                                .find(|w| w.output == out && w.idx == idx)
+                        })
+                        .map(|w| w.id);
+                    if let Some(ws_id) = target_id {
+                        let _ = guard.compositor.focus_workspace_id(ws_id);
+                    } else {
+                        let _ = guard.compositor.focus_workspace(idx);
+                    }
                     let snap = guard.compositor.snapshot();
-                    let slots = guard.config.bar.vernier_slots;
-                    guard
-                        .w4_motion
-                        .observe_workspaces(&snap.workspaces, slots, motion, now);
+                    guard.observe_workspaces_all(&snap.workspaces, now);
                     true
                 }
                 WidgetId::WorkspaceStep(delta) => {
@@ -2287,7 +2396,8 @@ impl ShellApp for DaemonShellApp {
                         guard.launcher.close(motion, now);
                         guard.sync_mapped_flags();
                     }
-                    guard.step_workspace(delta, now)
+                    let active_out = guard.active_bar_output.clone();
+                    guard.step_workspace(active_out.as_deref(), delta, now)
                 }
                 WidgetId::DistroMenu => {
                     let _ = guard.toggle_surface("launcher");
@@ -2750,10 +2860,7 @@ impl ShellApp for DaemonShellApp {
                 WidgetId::DashboardWorkspace(idx) => {
                     let _ = guard.compositor.focus_workspace(idx);
                     let snap = guard.compositor.snapshot();
-                    let slots = guard.config.bar.vernier_slots;
-                    guard
-                        .w4_motion
-                        .observe_workspaces(&snap.workspaces, slots, motion, now);
+                    guard.observe_workspaces_all(&snap.workspaces, now);
                     guard.dashboard.close(motion, now);
                     guard.sync_mapped_flags();
                     guard.sync_helper_visibility();
@@ -2949,7 +3056,8 @@ impl ShellApp for DaemonShellApp {
             } => {
                 let step = guard.w4_motion.consume_wheel_delta(delta_y, now);
                 if step != 0 {
-                    guard.step_workspace(step, now)
+                    let active_out = guard.active_bar_output.clone();
+                    guard.step_workspace(active_out.as_deref(), step, now)
                 } else {
                     false
                 }
@@ -3978,10 +4086,11 @@ fn main() {
         cached_extraction: None,
         tokens: initial_tokens,
         theme_epoch: 1,
-        ready_wallpaper: None,
+        ready_wallpapers: BTreeMap::new(),
         backdrop_rule_ok: false,
+        primary_output_from_kdl: None,
         lock_wallpaper_rgba: None,
-        wallpaper_viewport_phys: None,
+        wallpaper_viewports_phys: Vec::new(),
         wallpaper_gen: Arc::clone(&wallpaper_gen),
         wallpaper_tx: None,
         headless: !use_wayland,
@@ -3990,6 +4099,8 @@ fn main() {
         telemetry: Arc::clone(&telemetry),
         mapped_surfaces,
         w4_motion: W4MotionState::default(),
+        w4_motion_by_output: BTreeMap::new(),
+        active_bar_output: None,
         osd: OsdController::default(),
         notify: NotifyController::default(),
         notify_emitter: NotificationEmitter::default(),
@@ -4244,6 +4355,7 @@ mod v2_phase1_snapshots {
                 is_active: idx == 3,
                 is_focused: idx == 3,
                 window_count: if matches!(idx, 1 | 2 | 3 | 5 | 6) { 2 } else { 0 },
+                active_window_id: None,
             })
             .collect()
     }
