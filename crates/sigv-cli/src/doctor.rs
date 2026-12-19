@@ -278,6 +278,14 @@ fn parse_busctl_service_state(output: &str, service: &str) -> BusServiceState {
     }
 }
 
+fn parse_busctl_u32_property(stdout: &str) -> Option<u32> {
+    let mut parts = stdout.split_whitespace();
+    if parts.next()? != "u" {
+        return None;
+    }
+    parts.next()?.parse::<u32>().ok()
+}
+
 fn check_dbus(report: &mut Report) {
     report.section("D-Bus services");
     let Some(user) = run_command("busctl", &["--user", "list", "--no-legend"]) else {
@@ -285,6 +293,7 @@ fn check_dbus(report: &mut Report) {
         return;
     };
     let user_names = String::from_utf8_lossy(&user.stdout);
+    let mut portal_active = false;
     for (name, required) in [
         ("org.freedesktop.Notifications", true),
         ("org.kde.StatusNotifierWatcher", true),
@@ -292,6 +301,9 @@ fn check_dbus(report: &mut Report) {
     ] {
         match parse_busctl_service_state(&user_names, name) {
             BusServiceState::Active => {
+                if name == "org.freedesktop.portal.Desktop" {
+                    portal_active = true;
+                }
                 report.ok(format!("user {name}"), "active");
             }
             BusServiceState::Activatable if required => {
@@ -308,6 +320,35 @@ fn check_dbus(report: &mut Report) {
             }
             BusServiceState::Missing => {
                 report.warn(format!("user {name}"), "not running (optional)");
+            }
+        }
+    }
+    if portal_active {
+        let screencast_types = run_command(
+            "busctl",
+            &[
+                "--user",
+                "get-property",
+                "org.freedesktop.portal.Desktop",
+                "/org/freedesktop/portal/desktop",
+                "org.freedesktop.portal.ScreenCast",
+                "AvailableSourceTypes",
+            ],
+        )
+        .filter(|out| out.status.success())
+        .and_then(|out| parse_busctl_u32_property(&String::from_utf8_lossy(&out.stdout)));
+        match screencast_types {
+            Some(mask) if mask > 0 => {
+                report.ok(
+                    "portal ScreenCast",
+                    format!("ready (AvailableSourceTypes={mask})"),
+                );
+            }
+            _ => {
+                report.warn(
+                    "portal ScreenCast",
+                    "AvailableSourceTypes=0 (OBS/screen sharing will fail); set org.freedesktop.impl.portal.ScreenCast=gnome in ~/.config/xdg-desktop-portal/niri-portals.conf and restart xdg-desktop-portal",
+                );
             }
         }
     }
@@ -455,5 +496,13 @@ org.freedesktop.NetworkManager             701 NetworkManager root  :1.5        
             parse_busctl_service_state(sample, "org.freedesktop.NetworkManager"),
             BusServiceState::Active
         );
+    }
+
+    #[test]
+    fn parses_busctl_u32_property_values() {
+        assert_eq!(parse_busctl_u32_property("u 7\n"), Some(7));
+        assert_eq!(parse_busctl_u32_property("u 0\n"), Some(0));
+        assert_eq!(parse_busctl_u32_property("s \"ok\"\n"), None);
+        assert_eq!(parse_busctl_u32_property(""), None);
     }
 }

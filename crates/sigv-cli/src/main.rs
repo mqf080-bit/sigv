@@ -190,16 +190,28 @@ enum OsdAction {
     },
     /// Show display brightness OSD (`0..=100`).
     Bri { value: u32 },
-    /// Raise the default sink by 10% and show the volume OSD.
-    VolUp,
-    /// Lower the default sink by 10% and show the volume OSD.
-    VolDown,
+    /// Raise the default sink by 5% (or `--step`) and show the volume OSD.
+    VolUp {
+        #[arg(long, default_value_t = 5)]
+        step: u8,
+    },
+    /// Lower the default sink by 5% (or `--step`) and show the volume OSD.
+    VolDown {
+        #[arg(long, default_value_t = 5)]
+        step: u8,
+    },
     /// Toggle default sink mute and show the volume OSD.
     VolMute,
-    /// Raise backlight by 10% and show the brightness OSD.
-    BriUp,
-    /// Lower backlight by 10% (never below 1%) and show the brightness OSD.
-    BriDown,
+    /// Raise backlight by 5% (or `--step`) and show the brightness OSD.
+    BriUp {
+        #[arg(long, default_value_t = 5)]
+        step: u8,
+    },
+    /// Lower backlight by 5% (or `--step`, never below 1%) and show the brightness OSD.
+    BriDown {
+        #[arg(long, default_value_t = 5)]
+        step: u8,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -493,43 +505,7 @@ fn main() {
         Command::Widget { action } => match action {
             WidgetAction::Style { value } => CliRequest::SetWidgetStyle { style: value },
         },
-        Command::Osd { action } => match action {
-            OsdAction::Vol { value, muted } => CliRequest::ShowOsd {
-                kind: "volume".into(),
-                value,
-                muted,
-            },
-            OsdAction::Bri { value } => CliRequest::ShowOsd {
-                kind: "brightness".into(),
-                value: value.min(100),
-                muted: false,
-            },
-            OsdAction::VolUp => CliRequest::AdjustOsd {
-                kind: "volume".into(),
-                delta: 10,
-                mute_toggle: false,
-            },
-            OsdAction::VolDown => CliRequest::AdjustOsd {
-                kind: "volume".into(),
-                delta: -10,
-                mute_toggle: false,
-            },
-            OsdAction::VolMute => CliRequest::AdjustOsd {
-                kind: "volume".into(),
-                delta: 0,
-                mute_toggle: true,
-            },
-            OsdAction::BriUp => CliRequest::AdjustOsd {
-                kind: "brightness".into(),
-                delta: 10,
-                mute_toggle: false,
-            },
-            OsdAction::BriDown => CliRequest::AdjustOsd {
-                kind: "brightness".into(),
-                delta: -10,
-                mute_toggle: false,
-            },
-        },
+        Command::Osd { action } => osd_action_to_request(action),
         Command::Notify { action } => match action {
             NotifyAction::Send {
                 title,
@@ -626,5 +602,110 @@ fn main() {
             eprintln!("error: {err}");
             std::process::exit(1);
         }
+    }
+}
+
+fn osd_action_to_request(action: OsdAction) -> CliRequest {
+    match action {
+        OsdAction::Vol { value, muted } => CliRequest::ShowOsd {
+            kind: "volume".into(),
+            value,
+            muted,
+        },
+        OsdAction::Bri { value } => CliRequest::ShowOsd {
+            kind: "brightness".into(),
+            value: value.min(100),
+            muted: false,
+        },
+        OsdAction::VolUp { step } => CliRequest::AdjustOsd {
+            kind: "volume".into(),
+            delta: i32::from(step.clamp(1, 50)),
+            mute_toggle: false,
+        },
+        OsdAction::VolDown { step } => CliRequest::AdjustOsd {
+            kind: "volume".into(),
+            delta: -i32::from(step.clamp(1, 50)),
+            mute_toggle: false,
+        },
+        OsdAction::VolMute => CliRequest::AdjustOsd {
+            kind: "volume".into(),
+            delta: 0,
+            mute_toggle: true,
+        },
+        OsdAction::BriUp { step } => CliRequest::AdjustOsd {
+            kind: "brightness".into(),
+            delta: i32::from(step.clamp(1, 50)),
+            mute_toggle: false,
+        },
+        OsdAction::BriDown { step } => CliRequest::AdjustOsd {
+            kind: "brightness".into(),
+            delta: -i32::from(step.clamp(1, 50)),
+            mute_toggle: false,
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn osd_adjust_defaults_to_five_percent_and_honors_step_override() {
+        let parse_osd = |argv: &[&str]| -> CliRequest {
+            let cli = Args::try_parse_from(argv).expect("cli parse");
+            match cli.command {
+                Command::Osd { action } => osd_action_to_request(action),
+                other => panic!("expected osd command, got {other:?}"),
+            }
+        };
+
+        assert!(matches!(
+            parse_osd(&["sigv", "osd", "vol-up"]),
+            CliRequest::AdjustOsd {
+                ref kind,
+                delta: 5,
+                mute_toggle: false
+            } if kind == "volume"
+        ));
+        assert!(matches!(
+            parse_osd(&["sigv", "osd", "vol-down"]),
+            CliRequest::AdjustOsd {
+                ref kind,
+                delta: -5,
+                mute_toggle: false
+            } if kind == "volume"
+        ));
+        assert!(matches!(
+            parse_osd(&["sigv", "osd", "bri-up"]),
+            CliRequest::AdjustOsd {
+                ref kind,
+                delta: 5,
+                mute_toggle: false
+            } if kind == "brightness"
+        ));
+        assert!(matches!(
+            parse_osd(&["sigv", "osd", "bri-down"]),
+            CliRequest::AdjustOsd {
+                ref kind,
+                delta: -5,
+                mute_toggle: false
+            } if kind == "brightness"
+        ));
+        assert!(matches!(
+            parse_osd(&["sigv", "osd", "vol-up", "--step", "2"]),
+            CliRequest::AdjustOsd {
+                ref kind,
+                delta: 2,
+                mute_toggle: false
+            } if kind == "volume"
+        ));
+        assert!(matches!(
+            parse_osd(&["sigv", "osd", "bri-down", "--step", "0"]),
+            CliRequest::AdjustOsd {
+                ref kind,
+                delta: -1,
+                mute_toggle: false
+            } if kind == "brightness"
+        ));
     }
 }

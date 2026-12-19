@@ -681,16 +681,27 @@ write_portal_conf() {
     local path="$CONFIG_HOME/xdg-desktop-portal/niri-portals.conf"
     if detect_kde && [[ -f "$src" ]]; then
         write_generated "$path" < "$src"
-        return 0
-    fi
-    # No KDE backend: keep FileChooser/OpenURI/Settings on xdg-desktop-portal-gtk.
-    write_generated "$path" <<'EOF'
+    else
+        # No KDE backend: route ScreenCast/Screenshot through xdg-desktop-portal-gnome
+        # (Niri's org.gnome.Mutter.ScreenCast) and keep FileChooser/OpenURI/Settings on GTK.
+        write_generated "$path" <<'EOF'
 [preferred]
-default=gtk
+default=gnome;gtk
+org.freedesktop.impl.portal.ScreenCast=gnome
+org.freedesktop.impl.portal.Screenshot=gnome
 org.freedesktop.impl.portal.FileChooser=gtk
 org.freedesktop.impl.portal.OpenURI=gtk
+org.freedesktop.impl.portal.Access=gtk
+org.freedesktop.impl.portal.Notification=gtk
 org.freedesktop.impl.portal.Settings=gtk
+org.freedesktop.impl.portal.Secret=gnome-keyring;kwallet
 EOF
+    fi
+    if [[ "${SIGV_ISOLATED:-}" != "1" ]] \
+        && command -v systemctl >/dev/null 2>&1 \
+        && systemctl --user is-active --quiet xdg-desktop-portal.service 2>/dev/null; then
+        systemctl --user restart xdg-desktop-portal.service 2>/dev/null || true
+    fi
 }
 
 write_qt_env() {
