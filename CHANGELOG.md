@@ -3,6 +3,30 @@
 All notable changes to SIGV are documented here. This project follows
 [Semantic Versioning](https://semver.org/).
 
+## [0.1.12] - 2026-12-19
+
+### Added
+
+- **Portal ScreenCast diagnostics (`sigv doctor`)**: checks `org.freedesktop.portal.ScreenCast`
+  `AvailableSourceTypes` when `org.freedesktop.portal.Desktop` is active and flags misrouted
+  portal configurations with an actionable remediation hint.
+- **Configurable OSD step (`--step`)**: `sigv osd vol-up`, `vol-down`, `bri-up`, and `bri-down`
+  now accept an optional `--step <1..=50>` flag for custom keybind increments.
+
+### Changed
+
+- **5% default OSD volume & brightness step**: changed `sigv osd vol-up` / `vol-down` /
+  `bri-up` / `bri-down` default increment from `10%` to `5%` for finer hardware-key control.
+
+### Fixed
+
+- **OBS / PipeWire ScreenCast under Niri (`niri-portals.conf`)**: routed `default=gnome;gtk`,
+  `org.freedesktop.impl.portal.ScreenCast=gnome`, and `Screenshot=gnome` in both
+  `contrib/niri/niri-portals.conf` and the non-KDE fallback in `contrib/install/install.sh` (while
+  preserving Dolphin `FileChooser`/`OpenURI` on KDE hosts and GTK `Access`/`Notification`/`Settings`
+  for SIGV theme sync), and automatically restarted `xdg-desktop-portal.service` after writing the
+  portal config during session installs.
+
 ## [0.1.11] - 2026-12-18
 
 ### Added
