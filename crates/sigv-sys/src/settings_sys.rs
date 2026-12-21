@@ -1168,7 +1168,25 @@ fn codec_sort_rank(label: &str) -> u8 {
     }
 }
 
-/* ---------------------------------------------------------------- Power & Battery (powerprofilesctl + sysfs) */
+/* ---------------------------------------------------------------- Power & Battery (PowerProfiles D-Bus + powerprofilesctl fallback + sysfs) */
+
+/// Well-known D-Bus `(destination, object_path, interface)` triples for power profiles,
+/// preferring the current `UPower` name (served by `power-profiles-daemon` and `tuned-ppd`)
+/// with fallback to the legacy `net.hadess` name.
+pub(crate) const POWER_PROFILE_ENDPOINTS: &[(&str, &str, &str)] = &[
+    (
+        "org.freedesktop.UPower.PowerProfiles",
+        "/org/freedesktop/UPower/PowerProfiles",
+        "org.freedesktop.UPower.PowerProfiles",
+    ),
+    (
+        "net.hadess.PowerProfiles",
+        "/net/hadess/PowerProfiles",
+        "net.hadess.PowerProfiles",
+    ),
+];
+
+const POWER_DBUS_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct PowerSysState {
@@ -1200,27 +1218,37 @@ pub fn mock_power_state() -> PowerSysState {
     }
 }
 
-/// Query active power profile (`powerprofilesctl`) and sysfs battery charge conservation limit.
+/// Query active power profile (D-Bus `PowerProfiles` with `powerprofilesctl` fallback) and
+/// sysfs battery charge conservation limit.
 pub fn query_power_state() -> PowerSysState {
     if !HardwarePolicy::from_env().is_live(LiveDomain::Power) {
         return mock_power_state();
     }
 
-    let active_profile = run_cmd_stdout("powerprofilesctl", &["get"])
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
+    let (dbus_active, dbus_available) = query_power_profiles_dbus();
+
+    let active_profile = dbus_active
+        .or_else(|| {
+            run_cmd_stdout_timeout("powerprofilesctl", &["get"], POWER_DBUS_TIMEOUT)
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
         .unwrap_or_else(|| "balanced".into());
 
-    let available_profiles = run_cmd_stdout("powerprofilesctl", &["list"])
-        .map(|raw| parse_powerprofilesctl_list(&raw))
-        .filter(|v| !v.is_empty())
-        .unwrap_or_else(|| {
-            vec![
-                "power-saver".into(),
-                "balanced".into(),
-                "performance".into(),
-            ]
-        });
+    let available_profiles = if !dbus_available.is_empty() {
+        dbus_available
+    } else {
+        run_cmd_stdout_timeout("powerprofilesctl", &["list"], POWER_DBUS_TIMEOUT)
+            .map(|raw| parse_powerprofilesctl_list(&raw))
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| {
+                vec![
+                    "power-saver".into(),
+                    "balanced".into(),
+                    "performance".into(),
+                ]
+            })
+    };
 
     let (battery_name, battery_pct, battery_status, charge_threshold_path, charge_threshold_pct) =
         inspect_sysfs_battery();
@@ -1237,6 +1265,7 @@ pub fn query_power_state() -> PowerSysState {
     }
 }
 
+/// Set the system power profile via D-Bus `PowerProfiles` first, falling back to `powerprofilesctl`.
 pub fn set_power_profile_sys(profile: &str) -> bool {
     if !HardwarePolicy::from_env().is_live(LiveDomain::Power) {
         return false;
@@ -1244,7 +1273,127 @@ pub fn set_power_profile_sys(profile: &str) -> bool {
     if !matches!(profile, "power-saver" | "balanced" | "performance") {
         return false;
     }
+    if set_power_profile_dbus(profile) {
+        return true;
+    }
+    set_power_profile_cli_fallback(profile)
+}
+
+pub(crate) fn set_power_profile_cli_fallback(profile: &str) -> bool {
+    if !matches!(profile, "power-saver" | "balanced" | "performance") {
+        return false;
+    }
     run_status_timeout("powerprofilesctl", &["set", profile], CMD_TIMEOUT)
+}
+
+fn query_power_profiles_dbus() -> (Option<String>, Vec<String>) {
+    futures_lite::future::block_on(async {
+        let Ok(builder) = zbus::connection::Builder::system() else {
+            return (None, Vec::new());
+        };
+        let Ok(conn) = builder.method_timeout(POWER_DBUS_TIMEOUT).build().await else {
+            return (None, Vec::new());
+        };
+        query_power_profiles_dbus_on_endpoints(&conn, POWER_PROFILE_ENDPOINTS).await
+    })
+}
+
+fn set_power_profile_dbus(profile: &str) -> bool {
+    futures_lite::future::block_on(async {
+        let Ok(builder) = zbus::connection::Builder::system() else {
+            return false;
+        };
+        let Ok(conn) = builder.method_timeout(POWER_DBUS_TIMEOUT).build().await else {
+            return false;
+        };
+        set_power_profile_dbus_on_endpoints(&conn, POWER_PROFILE_ENDPOINTS, profile).await
+    })
+}
+
+async fn query_power_profiles_dbus_on_endpoints(
+    conn: &zbus::Connection,
+    endpoints: &[(&str, &str, &str)],
+) -> (Option<String>, Vec<String>) {
+    let mut active: Option<String> = None;
+    let mut available: Vec<String> = Vec::new();
+    for &(dest, path, iface) in endpoints {
+        if active.is_none()
+            && let Ok(reply) = conn
+                .call_method(
+                    Some(dest),
+                    path,
+                    Some("org.freedesktop.DBus.Properties"),
+                    "Get",
+                    &(iface, "ActiveProfile"),
+                )
+                .await
+            && let Ok(val) = reply.body().deserialize::<OwnedValue>()
+            && let Ok(s) = String::try_from(val)
+        {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                active = Some(trimmed.to_string());
+            }
+        }
+        if available.is_empty()
+            && let Ok(reply) = conn
+                .call_method(
+                    Some(dest),
+                    path,
+                    Some("org.freedesktop.DBus.Properties"),
+                    "Get",
+                    &(iface, "Profiles"),
+                )
+                .await
+            && let Ok(val) = reply.body().deserialize::<OwnedValue>()
+        {
+            available = parse_dbus_power_profiles(val);
+        }
+        if active.is_some() && !available.is_empty() {
+            break;
+        }
+    }
+    (active, available)
+}
+
+async fn set_power_profile_dbus_on_endpoints(
+    conn: &zbus::Connection,
+    endpoints: &[(&str, &str, &str)],
+    profile: &str,
+) -> bool {
+    for &(dest, path, iface) in endpoints {
+        if conn
+            .call_method(
+                Some(dest),
+                path,
+                Some("org.freedesktop.DBus.Properties"),
+                "Set",
+                &(iface, "ActiveProfile", Value::from(profile)),
+            )
+            .await
+            .is_ok()
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn parse_dbus_power_profiles(val: OwnedValue) -> Vec<String> {
+    let Ok(entries) = Vec::<HashMap<String, OwnedValue>>::try_from(val) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in entries {
+        if let Some(prof_val) = entry.get("Profile")
+            && let Ok(name) = String::try_from(prof_val.clone())
+            && matches!(name.as_str(), "power-saver" | "balanced" | "performance")
+            && !out.iter().any(|p| p == &name)
+        {
+            out.push(name);
+        }
+    }
+    out
 }
 
 /// Validate that `path` is a strict, non-traversing sysfs battery charge-threshold file.
@@ -2074,6 +2223,110 @@ mod tests {
 
         let hidden = "[Desktop Entry]\nName=Internal\nNoDisplay=true\nMimeType=image/png;\n";
         assert!(parse_desktop_entry_info(hidden).is_none());
+    }
+
+    #[test]
+    fn power_profiles_dbus_queries_sets_and_falls_back_across_endpoints() {
+        struct MockPowerProfiles {
+            active: std::sync::Mutex<String>,
+        }
+
+        #[zbus::interface(name = "net.hadess.PowerProfiles")]
+        impl MockPowerProfiles {
+            #[zbus(property)]
+            fn active_profile(&self) -> String {
+                self.active.lock().unwrap().clone()
+            }
+
+            #[zbus(property)]
+            fn set_active_profile(&self, value: String) {
+                *self.active.lock().unwrap() = value;
+            }
+
+            #[zbus(property)]
+            fn profiles(&self) -> Vec<HashMap<String, OwnedValue>> {
+                ["power-saver", "balanced", "performance", "balanced", "custom"]
+                    .into_iter()
+                    .map(|p| {
+                        let mut m = HashMap::new();
+                        m.insert(
+                            "Profile".to_string(),
+                            OwnedValue::try_from(Value::from(p)).expect("profile value"),
+                        );
+                        m.insert(
+                            "Driver".to_string(),
+                            OwnedValue::try_from(Value::from("tuned")).expect("driver value"),
+                        );
+                        m
+                    })
+                    .collect()
+            }
+        }
+
+        let service_name = format!("org.sigv.TestPowerProfiles.p{}", std::process::id());
+        let obj_path = "/net/hadess/PowerProfiles";
+        let iface_name = "net.hadess.PowerProfiles";
+
+        let server_conn = match futures_lite::future::block_on(async {
+            zbus::connection::Builder::session()
+                .ok()?
+                .name(service_name.as_str())
+                .ok()?
+                .serve_at(
+                    obj_path,
+                    MockPowerProfiles {
+                        active: std::sync::Mutex::new("balanced".into()),
+                    },
+                )
+                .ok()?
+                .build()
+                .await
+                .ok()
+        }) {
+            Some(c) => c,
+            None => {
+                eprintln!("skipping D-Bus PowerProfiles test: session bus unavailable");
+                return;
+            }
+        };
+
+        let client_conn = futures_lite::future::block_on(async {
+            zbus::connection::Builder::session()
+                .expect("session builder")
+                .method_timeout(POWER_DBUS_TIMEOUT)
+                .build()
+                .await
+                .expect("client session connection")
+        });
+
+        let endpoints = [
+            (
+                "org.sigv.MissingPowerProfiles",
+                "/org/freedesktop/UPower/PowerProfiles",
+                "org.freedesktop.UPower.PowerProfiles",
+            ),
+            (service_name.as_str(), obj_path, iface_name),
+        ];
+
+        let (active, avail) = futures_lite::future::block_on(
+            query_power_profiles_dbus_on_endpoints(&client_conn, &endpoints),
+        );
+        assert_eq!(active.as_deref(), Some("balanced"));
+        assert_eq!(avail, vec!["power-saver", "balanced", "performance"]);
+
+        let ok = futures_lite::future::block_on(set_power_profile_dbus_on_endpoints(
+            &client_conn,
+            &endpoints,
+            "performance",
+        ));
+        assert!(ok, "set should fall back to second endpoint and succeed");
+
+        let (after, _) = futures_lite::future::block_on(query_power_profiles_dbus_on_endpoints(
+            &client_conn,
+            &endpoints,
+        ));
+        assert_eq!(after.as_deref(), Some("performance"));
+        drop(server_conn);
     }
 
     #[test]

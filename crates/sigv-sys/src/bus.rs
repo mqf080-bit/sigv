@@ -1500,18 +1500,7 @@ async fn handle_command(
             if routes.policy.is_live(LiveDomain::Power) {
                 let mut set_ok = false;
                 if let Some(sys_bus) = &routes.real_system {
-                    for (dest, path, iface) in [
-                        (
-                            "org.freedesktop.UPower.PowerProfiles",
-                            "/org/freedesktop/UPower/PowerProfiles",
-                            "org.freedesktop.UPower.PowerProfiles",
-                        ),
-                        (
-                            "net.hadess.PowerProfiles",
-                            "/net/hadess/PowerProfiles",
-                            "net.hadess.PowerProfiles",
-                        ),
-                    ] {
+                    for &(dest, path, iface) in crate::settings_sys::POWER_PROFILE_ENDPOINTS {
                         if sys_bus
                             .call_method(
                                 Some(dest),
@@ -1529,7 +1518,9 @@ async fn handle_command(
                     }
                 }
                 if !set_ok {
-                    let _ = crate::settings_sys::set_power_profile_sys(profile.as_dbus_str());
+                    let _ = crate::settings_sys::set_power_profile_cli_fallback(
+                        profile.as_dbus_str(),
+                    );
                 }
             }
             if let Ok(mut guard) = snapshot.lock()
@@ -2714,18 +2705,7 @@ async fn read_bluez(hw_bus: &Connection) -> Option<BluetoothSnapshot> {
 }
 
 async fn read_power_profile(hw_bus: &Connection, is_live: bool) -> Option<PowerProfile> {
-    for (dest, path, iface) in [
-        (
-            "org.freedesktop.UPower.PowerProfiles",
-            "/org/freedesktop/UPower/PowerProfiles",
-            "org.freedesktop.UPower.PowerProfiles",
-        ),
-        (
-            "net.hadess.PowerProfiles",
-            "/net/hadess/PowerProfiles",
-            "net.hadess.PowerProfiles",
-        ),
-    ] {
+    for &(dest, path, iface) in crate::settings_sys::POWER_PROFILE_ENDPOINTS {
         if let Some(val) = get_prop(hw_bus, dest, path, iface, "ActiveProfile").await
             && let Ok(s) = String::try_from(val)
         {
