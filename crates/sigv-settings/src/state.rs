@@ -1454,7 +1454,7 @@ impl SettingsApp {
                     .displays
                     .get(self.selected_display)
                     .map_or(0.0, |d| if !d.available_modes.is_empty() { 64.0 } else { 0.0 });
-                let pos_extra = if self.displays.len() > 1 { 128.0 } else { 0.0 };
+                let pos_extra = if self.displays.len() > 1 { 115.0 } else { 0.0 };
                 // 24px safety covers subtitle re-wrapping on narrower settings windows
                 // (e.g. the "Ease-in-out Fade" caption grows to two lines).
                 let nightlight_extra = match self.config.nightlight.schedule {
@@ -1462,7 +1462,7 @@ impl SettingsApp {
                     NightLightSchedule::Solar => 65.0,
                     NightLightSchedule::Off => 0.0,
                 };
-                1140.0 + modes_extra + pos_extra + nightlight_extra
+                1067.0 + modes_extra + pos_extra + nightlight_extra
             }
             DomainId::Network => {
                 let pass_h = if self.wifi_pass_ssid.is_some() { 112.0 } else { 0.0 };
